@@ -20,13 +20,24 @@ from src.config import (
 )
 
 
+def _normalize_service_account_info(sa_info: dict) -> dict:
+    """Normalize private_key newlines in case Secrets UI double-escaped '\\n'."""
+    normalized = dict(sa_info)
+    pk = normalized.get("private_key")
+    if isinstance(pk, str):
+        normalized["private_key"] = (
+            pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n")
+        )
+    return normalized
+
+
 def _get_streamlit_service_account_info() -> dict | None:
     """Return service account dict from st.secrets['gcp_service_account'] if available."""
     try:
         import streamlit as st
 
         if "gcp_service_account" in st.secrets:
-            return dict(st.secrets["gcp_service_account"])
+            return _normalize_service_account_info(dict(st.secrets["gcp_service_account"]))
     except Exception:
         return None
     return None

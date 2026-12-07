@@ -7,6 +7,7 @@ env/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 secrets/
 credentials.json
 authorized_user.json

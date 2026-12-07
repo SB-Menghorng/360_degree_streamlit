@@ -24,7 +24,7 @@ from src.monitoring_dashboard import (
     run_live_monitoring_scan,
     verify_access_password,
 )
-from src.sheets_client import get_authenticated_gspread_client
+from src.sheets_client import _normalize_service_account_info, get_authenticated_gspread_client
 
 
 def _create_synthetic_snapshot(reports_dir: Path) -> Path:
@@ -242,6 +242,10 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             self.assertTrue(out["local_paths"]["summary"].exists())
 
     def test_cloud_service_account_and_sheets_snapshot_and_account_sheet(self):
+        # 0. Escaped newlines in private_key from Streamlit Secrets UI are normalized
+        norm = _normalize_service_account_info({"private_key": "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n"})
+        self.assertEqual(norm["private_key"], "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n")
+
         # 1. Service account auth via st.secrets dict
         with (
             patch("src.sheets_client._get_streamlit_service_account_info", return_value={"type": "service_account"}),
