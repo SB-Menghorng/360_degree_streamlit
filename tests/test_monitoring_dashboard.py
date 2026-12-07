@@ -29,6 +29,22 @@ from src.sheets_client import (
     _normalize_service_account_info,
     get_authenticated_gspread_client,
 )
+from src.ui.components import require_admin
+from src.ui.tab_configure import render_configure_tab
+from src.ui.tab_formalize import render_formalize_tab
+from src.ui.tab_monitor import (
+    TRACKER_CURATED_COLUMNS,
+    apply_tracker_preset_filter,
+    build_publish_impact_plan,
+    execute_verified_publish,
+    filter_detail_frames_for_team,
+    is_team_visible_in_tracker,
+    resolve_selected_team_state,
+    select_tracker_display_columns,
+    sort_project_tracker_exception_first,
+    summarize_publish_result,
+)
+from src.ui.theme import TAB_CONFIGURE, TAB_FORMALIZE, TAB_MONITOR, format_status_badge
 
 
 def _create_synthetic_snapshot(reports_dir: Path) -> Path:
@@ -195,6 +211,7 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             rdir = Path(tmpdir)
             with (
                 patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.get_dashboard_setting", return_value=""),
                 patch(
                     "src.monitoring_dashboard.load_account_employees",
                     return_value={"working_ids": {"EMP01", "SUP01"}, "source_file": "EmployeeList-test.xlsx"},
@@ -359,23 +376,374 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 self.assertEqual(len(at.metric), 0)
                 self.assertTrue(any("Invalid password" in e.value for e in at.error))
 
-                # 3. Viewer password unlocks metrics & read-only tabs without admin scan/publish buttons
+                # 3. Viewer password unlocks metrics & read-only Tab 3 without admin tabs or controls
                 at.text_input(key="login_password").set_value("view-pass")
                 at.button[0].click().run()
                 self.assertEqual(len(at.metric), 6)
-                sidebar_btn_labels = [b.label for b in at.sidebar.button]
-                self.assertNotIn("Run Live Google Drive Scan", sidebar_btn_labels)
-                self.assertNotIn("Publish to Google Sheets", sidebar_btn_labels)
+                all_viewer_btn_labels = [b.label for b in at.button]
+                self.assertNotIn("Run Live Google Drive Scan", all_viewer_btn_labels)
+                self.assertNotIn("Publish to Google Sheets", all_viewer_btn_labels)
+                viewer_tab_labels = [t.label for t in at.tabs]
+                self.assertNotIn(TAB_CONFIGURE, viewer_tab_labels)
+                self.assertNotIn(TAB_FORMALIZE, viewer_tab_labels)
 
-                # 4. Admin password unlocks live scan & publish buttons
+                # 4. Admin password unlocks all 3 lifecycle tabs (Tab 3 default first) & inline toolbar (not sidebar)
                 at_admin = AppTest.from_file(app_path, default_timeout=10)
                 at_admin.run()
                 at_admin.text_input(key="login_password").set_value("admin-pass")
                 at_admin.button[0].click().run()
                 self.assertEqual(len(at_admin.metric), 6)
-                admin_btn_labels = [b.label for b in at_admin.sidebar.button]
-                self.assertIn("Run Live Google Drive Scan", admin_btn_labels)
-                self.assertIn("Publish to Google Sheets", admin_btn_labels)
+                sidebar_admin_btns = [b.label for b in at_admin.sidebar.button]
+                main_admin_btns = [b.label for b in at_admin.main.button]
+                self.assertNotIn("Run Live Google Drive Scan", sidebar_admin_btns)
+                self.assertNotIn("Publish to Google Sheets", sidebar_admin_btns)
+                self.assertIn("Run Live Google Drive Scan", main_admin_btns)
+                self.assertIn("Publish to Google Sheets", main_admin_btns)
+                admin_tab_labels = [t.label for t in at_admin.tabs]
+                self.assertEqual(admin_tab_labels[0], TAB_MONITOR)
+                self.assertTrue({TAB_MONITOR, TAB_CONFIGURE, TAB_FORMALIZE}.issubset(set(admin_tab_labels)))
+                self.assertLess(admin_tab_labels.index(TAB_MONITOR), admin_tab_labels.index(TAB_CONFIGURE))
+                self.assertLess(admin_tab_labels.index(TAB_CONFIGURE), admin_tab_labels.index(TAB_FORMALIZE))
+
+    def test_phase1_theme_badges_and_operation_level_rbac(self):
+        self.assertEqual(format_status_badge("COMPLETED"), ":green-badge[COMPLETED]")
+        self.assertEqual(format_status_badge("INSPECTION_FAILED"), ":red-badge[INSPECTION_FAILED]")
+        self.assertEqual(format_status_badge("UNKNOWN_CUSTOM"), ":gray-badge[UNKNOWN_CUSTOM]")
+
+        require_admin("admin", "unit test")
+        for bad_role in ("viewer", "", None):
+            with self.assertRaises(PermissionError):
+                require_admin(bad_role, "unit test")
+            with self.assertRaises(PermissionError):
+                render_configure_tab(bad_role)
+            with self.assertRaises(PermissionError):
+                render_formalize_tab(bad_role)
+
+    def test_task_2a_exception_first_sorting_presets_and_column_selection(self):
+        raw_df = pd.DataFrame([
+            {
+                "Team Name": "DoneTeam",
+                "Team Progress Status": "COMPLETED",
+                "Progress (%)": 100.0,
+                "Completed Members": "5",
+                "Working Members": "5",
+                "Members With Issues": "0",
+                "Ready To Add": "0",
+                "Missing From Team Member": "0",
+                "Spreadsheet URL": "https://example.com/done",
+                "Extra Column": "keep-me",
+            },
+            {
+                "Team Name": "MidTeam",
+                "Team Progress Status": "IN_PROGRESS",
+                "Progress (%)": 80.0,
+                "Completed Members": "4",
+                "Working Members": "5",
+                "Members With Issues": "1",
+                "Ready To Add": "0",
+                "Missing From Team Member": "0",
+                "Spreadsheet URL": "https://example.com/mid",
+                "Extra Column": "keep-me",
+            },
+            {
+                "Team Name": "LowTeam",
+                "Team Progress Status": "IN_PROGRESS",
+                "Progress (%)": 20.0,
+                "Completed Members": "1",
+                "Working Members": "5",
+                "Members With Issues": "4",
+                "Ready To Add": "2",
+                "Missing From Team Member": "2",
+                "Spreadsheet URL": "https://example.com/low",
+                "Extra Column": "keep-me",
+            },
+            {
+                "Team Name": "FailTeam",
+                "Team Progress Status": "INSPECTION_FAILED",
+                "Progress (%)": float("nan"),
+                "Completed Members": "0",
+                "Working Members": "0",
+                "Members With Issues": "0",
+                "Ready To Add": "0",
+                "Missing From Team Member": "0",
+                "Spreadsheet URL": "https://example.com/fail",
+                "Extra Column": "keep-me",
+            },
+            {
+                "Team Name": "NotStartedTeam",
+                "Team Progress Status": "NOT_STARTED",
+                "Progress (%)": 0.0,
+                "Completed Members": "0",
+                "Working Members": "3",
+                "Members With Issues": "3",
+                "Ready To Add": "0",
+                "Missing From Team Member": "0",
+                "Spreadsheet URL": "https://example.com/ns",
+                "Extra Column": "keep-me",
+            },
+        ])
+        original_cols = list(raw_df.columns)
+
+        sorted_df = sort_project_tracker_exception_first(raw_df)
+        self.assertEqual(
+            list(sorted_df["Team Name"]),
+            ["FailTeam", "NotStartedTeam", "LowTeam", "MidTeam", "DoneTeam"],
+        )
+
+        # Presets filter deterministically without mutating original DataFrame
+        self.assertEqual(len(apply_tracker_preset_filter(raw_df, "All")), 5)
+        self.assertEqual(
+            set(apply_tracker_preset_filter(raw_df, "Needs Attention")["Team Name"]),
+            {"FailTeam", "NotStartedTeam", "LowTeam", "MidTeam"},
+        )
+        self.assertEqual(
+            list(apply_tracker_preset_filter(raw_df, "Completed")["Team Name"]),
+            ["DoneTeam"],
+        )
+        self.assertEqual(
+            list(apply_tracker_preset_filter(raw_df, "Has Sync Candidates")["Team Name"]),
+            ["LowTeam"],
+        )
+
+        # Curated vs All Columns toggle preserves source dataset
+        curated = select_tracker_display_columns(sorted_df, show_all_columns=False)
+        self.assertEqual(list(curated.columns), TRACKER_CURATED_COLUMNS)
+        self.assertNotIn("Extra Column", curated.columns)
+
+        restored = select_tracker_display_columns(sorted_df, show_all_columns=True)
+        self.assertEqual(list(restored.columns), original_cols)
+        self.assertIn("Extra Column", restored.columns)
+
+        # Empty dataset safety
+        empty_df = pd.DataFrame(columns=original_cols)
+        self.assertTrue(sort_project_tracker_exception_first(empty_df).empty)
+        self.assertTrue(apply_tracker_preset_filter(empty_df, "Needs Attention").empty)
+        self.assertEqual(
+            list(select_tracker_display_columns(empty_df, show_all_columns=False).columns),
+            TRACKER_CURATED_COLUMNS,
+        )
+
+    def test_task_2a_app_curated_columns_toggle_and_preset_ui(self):
+        st.cache_data.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rdir = Path(tmpdir)
+            _create_synthetic_snapshot(rdir)
+            with (
+                patch("src.config.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.read_dashboard_passwords", return_value=("view-pass", "admin-pass")),
+            ):
+                app_path = str(Path(__file__).resolve().parent.parent / "app.py")
+                at = AppTest.from_file(app_path, default_timeout=10).run()
+                at.text_input(key="login_password").set_value("view-pass")
+                at.button[0].click().run()
+                self.assertEqual(at.exception, [])
+
+                # Default: curated 8 columns in Project_Tracker dataframe
+                tracker_df_default = at.dataframe[0].value
+                self.assertEqual(list(tracker_df_default.columns), TRACKER_CURATED_COLUMNS)
+
+                # Toggle All Columns -> restores full 24 columns (incl. Progress (%))
+                at.toggle(key="tracker_show_all_cols").set_value(True).run()
+                self.assertEqual(at.exception, [])
+                tracker_df_all = at.dataframe[0].value
+                self.assertGreater(len(tracker_df_all.columns), len(TRACKER_CURATED_COLUMNS))
+                self.assertIn("Evaluation Year", tracker_df_all.columns)
+
+    def test_task_2b_publish_plan_verification_rbac_and_ui_flows(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rdir = Path(tmpdir)
+            summary_path = _create_synthetic_snapshot(rdir)
+            snap = load_monitoring_snapshot(summary_path=summary_path, reports_dir=rdir)
+            self.assertIsNotNone(snap)
+
+            # 1. Operation-level authorization blocks Viewer publish
+            with self.assertRaises(PermissionError):
+                execute_verified_publish("viewer", snap, "rep_123", gc=MagicMock())
+
+            # 2. Impact plan distinguishes Replace Snapshot vs Append (Run ID Dedup)
+            plan = build_publish_impact_plan(snap, "rep_123")
+            self.assertEqual(len(plan), 5)
+            ops_by_ws = {row["Worksheet"]: row["Operation"] for row in plan}
+            self.assertEqual(ops_by_ws["Project_Tracker"], "Replace Snapshot")
+            self.assertEqual(ops_by_ws["Monitoring_Run_History"], "Append (Run ID Dedup)")
+
+            # 3. Result classification: success, duplicate skip, and failure
+            ok_summary = summarize_publish_result(
+                {
+                    "status": "PUBLISHED",
+                    "worksheets": {
+                        "project_tracker": {"status": "replaced", "rows_written": 2},
+                        "member_progress": {"status": "replaced", "rows_written": 2},
+                        "issue_details": {"status": "replaced", "rows_written": 1},
+                        "team_member_sync": {"status": "replaced", "rows_written": 0},
+                        "run_history": {"status": "appended", "rows_appended": 1},
+                    },
+                },
+                snap["run_id"],
+            )
+            self.assertTrue(ok_summary["verified"])
+            self.assertEqual(len(ok_summary["replaced"]), 4)
+            self.assertEqual(ok_summary["appended"], ["Monitoring_Run_History"])
+
+            dup_summary = summarize_publish_result(
+                {
+                    "status": "PUBLISHED",
+                    "worksheets": {
+                        "project_tracker": {"status": "replaced", "rows_written": 2},
+                        "member_progress": {"status": "replaced", "rows_written": 2},
+                        "issue_details": {"status": "replaced", "rows_written": 1},
+                        "team_member_sync": {"status": "replaced", "rows_written": 0},
+                        "run_history": {"status": "skipped_duplicate_run_id", "rows_appended": 0},
+                    },
+                },
+                snap["run_id"],
+            )
+            self.assertTrue(dup_summary["verified"])
+            self.assertEqual(dup_summary["skipped_duplicate"], ["Monitoring_Run_History"])
+
+            fail_summary = summarize_publish_result(
+                {"status": "PUBLISHED", "worksheets": {"project_tracker": {"status": "replaced", "rows_written": 2}}},
+                snap["run_id"],
+            )
+            self.assertFalse(fail_summary["verified"])
+            self.assertEqual(len(fail_summary["failed"]), 4)
+
+            # 4. execute_verified_publish passes authenticated gc cleanly
+            mock_gc = MagicMock()
+            with patch(
+                "src.ui.tab_monitor.publish_monitoring_reports_to_sheets",
+                return_value={
+                    "status": "PUBLISHED",
+                    "worksheets": {
+                        "project_tracker": {"status": "replaced", "rows_written": 2},
+                        "member_progress": {"status": "replaced", "rows_written": 2},
+                        "issue_details": {"status": "replaced", "rows_written": 1},
+                        "team_member_sync": {"status": "replaced", "rows_written": 0},
+                        "run_history": {"status": "initialized", "rows_appended": 1},
+                    },
+                },
+            ) as mock_pub:
+                verified = execute_verified_publish("admin", snap, "rep_123", gc=mock_gc)
+            self.assertTrue(verified["verified"])
+            mock_pub.assert_called_once()
+            self.assertIs(mock_pub.call_args.kwargs["gc"], mock_gc)
+
+            # 5. AppTest: Live scan failure preserves diagnostics & Publish dialog cancel writes nothing
+            st.cache_data.clear()
+            with (
+                patch("src.config.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.read_dashboard_passwords", return_value=("view-pass", "admin-pass")),
+                patch("src.ui.tab_monitor.run_live_monitoring_scan", side_effect=RuntimeError("Quota test error")),
+                patch("src.ui.tab_monitor.publish_monitoring_reports_to_sheets") as mock_pub_ui,
+            ):
+                app_path = str(Path(__file__).resolve().parent.parent / "app.py")
+                at_admin = AppTest.from_file(app_path, default_timeout=10).run()
+                at_admin.text_input(key="login_password").set_value("admin-pass")
+                at_admin.button[0].click().run()
+
+                # Trigger failing live scan
+                at_admin.button(key="live_scan_btn").click().run()
+                self.assertEqual(at_admin.exception, [])
+                self.assertIn("Quota test error", at_admin.session_state["last_scan_error"])
+
+                # Open Publish dialog and click Cancel -> zero publish calls
+                at_admin.button(key="publish_sheets_btn").click().run()
+                self.assertEqual(at_admin.exception, [])
+                at_admin.button(key="cancel_publish_dialog_btn").click().run()
+                self.assertEqual(at_admin.exception, [])
+                mock_pub_ui.assert_not_called()
+
+    def test_task_2c_master_detail_helpers_duplicate_names_and_empty_states(self):
+        tracker_df = pd.DataFrame([
+            {"Team Name": "Alpha", "Spreadsheet ID": "sid_1", "Team Progress Status": "COMPLETED", "Progress (%)": 100.0},
+            {"Team Name": "Alpha", "Spreadsheet ID": "sid_2", "Team Progress Status": "IN_PROGRESS", "Progress (%)": 50.0},
+            {"Team Name": "Beta", "Spreadsheet ID": "sid_beta", "Team Progress Status": "NOT_STARTED", "Progress (%)": 0.0},
+        ])
+        sorted_df = sort_project_tracker_exception_first(tracker_df)
+        # Worst-first puts Beta first, then Alpha (sid_2, 50%), then Alpha (sid_1, 100%)
+        self.assertEqual(list(sorted_df["Spreadsheet ID"]), ["sid_beta", "sid_2", "sid_1"])
+
+        # Duplicate team names are disambiguated by Spreadsheet ID
+        sid, tname = resolve_selected_team_state(sorted_df, [1])
+        self.assertEqual((sid, tname), ("sid_2", "Alpha"))
+
+        # Filtering out the selected team detects non-visibility cleanly
+        only_completed = apply_tracker_preset_filter(sorted_df, "Completed")
+        self.assertFalse(is_team_visible_in_tracker(only_completed, "sid_2", "Alpha"))
+        self.assertTrue(is_team_visible_in_tracker(only_completed, "sid_1", "Alpha"))
+
+        # Detail framing scopes members, issues, and sync by team / spreadsheet ID
+        df_m = pd.DataFrame([{"Team": "Alpha", "Employee ID": "EMP01"}, {"Team": "Gamma", "Employee ID": "EMP02"}])
+        df_i = pd.DataFrame([{"Team": "Alpha", "Issue Type": "INSUFFICIENT_PEERS", "Employee ID": "EMP01"}])
+        df_s = pd.DataFrame([
+            {"Team": "Alpha", "Spreadsheet ID": "sid_1", "Employee ID": "EMP01"},
+            {"Team": "Alpha", "Spreadsheet ID": "sid_2", "Employee ID": "EMP09"},
+        ])
+        sm, si, ss = filter_detail_frames_for_team(df_m, df_i, df_s, team_name="Alpha", spreadsheet_id="sid_2")
+        self.assertEqual(list(sm["Employee ID"]), ["EMP01"])
+        self.assertEqual(list(si["Employee ID"]), ["EMP01"])
+        self.assertEqual(list(ss["Employee ID"]), ["EMP09"])
+
+        # Team with 0 members/issues/sync returns empty detail frames cleanly
+        bm, bi, bs = filter_detail_frames_for_team(df_m, df_i, df_s, team_name="Beta", spreadsheet_id="sid_beta")
+        self.assertTrue(bm.empty)
+        self.assertTrue(bi.empty)
+        self.assertTrue(bs.empty)
+
+        # Deselecting restores complete datasets
+        am, ai, as_ = filter_detail_frames_for_team(df_m, df_i, df_s, team_name="", spreadsheet_id="")
+        self.assertEqual(len(am), 2)
+        self.assertEqual(len(ai), 1)
+        self.assertEqual(len(as_), 2)
+
+    def test_task_2c_app_master_detail_selection_deselection_and_filter_reset(self):
+        st.cache_data.clear()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rdir = Path(tmpdir)
+            _create_synthetic_snapshot(rdir)
+            with (
+                patch("src.config.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.read_dashboard_passwords", return_value=("view-pass", "admin-pass")),
+            ):
+                app_path = str(Path(__file__).resolve().parent.parent / "app.py")
+                at = AppTest.from_file(app_path, default_timeout=10).run()
+                at.text_input(key="login_password").set_value("view-pass")
+                at.button[0].click().run()
+                self.assertEqual(at.exception, [])
+                self.assertIn("All Teams Details", [s.value for s in at.subheader])
+
+                # In sorted view: row 0 is Beta (INSPECTION_FAILED), row 1 is Alpha (IN_PROGRESS, 50%)
+                # Select row 1 (Alpha) -> detail header updates to 'Team Details: Alpha'
+                at.session_state["tracker_table"] = {"selection": {"rows": [1], "columns": [], "cells": []}}
+                at.run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(at.session_state["selected_team_name"], "Alpha")
+                self.assertIn("Team Details: Alpha", [s.value for s in at.subheader])
+
+                # Clear Selection button restores All Teams Details
+                at.button(key="clear_team_selection_btn").click().run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(at.session_state["selected_team_name"], "")
+                self.assertIn("All Teams Details", [s.value for s in at.subheader])
+
+                # Select row 0 (Beta: 0 members, 0 sync, 1 header issue) -> shows empty-state info messages
+                at.session_state["tracker_table"] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+                at.run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(at.session_state["selected_team_name"], "Beta")
+                self.assertTrue(any("No member progress rows for 'Beta'" in i.value for i in at.info))
+                self.assertTrue(any("No pending team_member sync items for 'Beta'" in i.value for i in at.info))
+                self.assertIn("Issue Details (1)", [t.label for t in at.tabs])
+
+                # Changing Quick Filter to 'In Progress' hides Beta and puts Alpha at row 0 ->
+                # stale row index 0 must NOT accidentally select Alpha; selection clears safely!
+                at.pills(key="tracker_preset_pill").set_value("In Progress").run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(at.session_state["selected_team_name"], "")
+                self.assertIn("All Teams Details", [s.value for s in at.subheader])
 
 
 if __name__ == "__main__":

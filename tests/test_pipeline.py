@@ -814,6 +814,95 @@ class TestDualReporting(unittest.TestCase):
                 len(res["reports"]["collection"]),
             )
 
+    def test_append_dataframe_multi_chunk_partial_recovery_and_integrity_guards(self):
+        headers = ["run_id", "row_idx", "val"]
+        df_full = pd.DataFrame(
+            [{"run_id": "RUN_MULTI", "row_idx": str(i), "val": f"V{i}"} for i in range(5)],
+            columns=headers,
+        )
+
+        def make_in_memory_sh(initial_rows: list[list[str]], fail_on_append_call: int | None = None):
+            store = [list(r) for r in initial_rows]
+            calls = {"append": 0}
+            ws = MagicMock()
+            ws.row_count = 100
+            ws.col_count = 10
+            ws.get_all_values.side_effect = lambda: [list(r) for r in store]
+
+            def fake_update(values, range_name="A1", value_input_option="USER_ENTERED"):
+                store.clear()
+                store.extend([list(r) for r in values])
+
+            def fake_append(values, value_input_option="USER_ENTERED"):
+                calls["append"] += 1
+                if fail_on_append_call is not None and calls["append"] == fail_on_append_call:
+                    raise RuntimeError("Transient chunk write error")
+                store.extend([list(r) for r in values])
+
+            ws.update.side_effect = fake_update
+            ws.append_rows.side_effect = fake_append
+            sh = MagicMock()
+            sh.worksheet.return_value = ws
+            return sh, store
+
+        # 1. Empty worksheet: Chunk 0 (2 rows) succeeds, Chunk 1 fails -> retry completes missing 3 rows
+        sh_empty, store_empty = make_in_memory_sh([], fail_on_append_call=1)
+        with self.assertRaises(RuntimeError):
+            append_dataframe_to_worksheet(sh_empty, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+        self.assertEqual(len(store_empty), 3)  # header + first 2 rows
+
+        sh_empty.worksheet.return_value.append_rows.side_effect = lambda values, value_input_option="USER_ENTERED": store_empty.extend([list(r) for r in values])
+        res_empty_resume = append_dataframe_to_worksheet(
+            sh_empty, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2
+        )
+        self.assertEqual(res_empty_resume, {"status": "resumed_partial_run_id", "rows_appended": 3})
+        self.assertEqual([r[1] for r in store_empty[1:]], ["0", "1", "2", "3", "4"])
+
+        # 2. Existing worksheet with prior run: partial run resumes with only missing suffix rows
+        prior = [headers, ["RUN_OLD", "0", "OLD"], ["RUN_MULTI", "0", "V0"], ["RUN_MULTI", "1", "V1"]]
+        sh_existing, store_existing = make_in_memory_sh(prior)
+        res_existing_resume = append_dataframe_to_worksheet(
+            sh_existing, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2
+        )
+        self.assertEqual(res_existing_resume, {"status": "resumed_partial_run_id", "rows_appended": 3})
+        self.assertEqual(len(store_existing), 1 + 1 + 5)
+
+        # 3. Completed run: retry skips without adding duplicates
+        res_dup = append_dataframe_to_worksheet(
+            sh_existing, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2
+        )
+        self.assertEqual(res_dup, {"status": "skipped_duplicate_run_id", "rows_appended": 0})
+        self.assertEqual(len(store_existing), 7)
+
+        # 4. Existing prefix mismatch: raises ValueError
+        bad_prefix = [headers, ["RUN_MULTI", "0", "WRONG"], ["RUN_MULTI", "1", "V1"]]
+        sh_mismatch, _ = make_in_memory_sh(bad_prefix)
+        with self.assertRaises(ValueError):
+            append_dataframe_to_worksheet(sh_mismatch, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+
+        # 5. Unexpected duplicate rows (> expected): raises ValueError
+        too_many = [headers] + [["RUN_MULTI", str(i), f"V{i}"] for i in range(5)] + [["RUN_MULTI", "4", "V4"]]
+        sh_dups, _ = make_in_memory_sh(too_many)
+        with self.assertRaises(ValueError):
+            append_dataframe_to_worksheet(sh_dups, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+
+        # 6. Interleaved/out-of-order rows or subsequent run after partial run: raises ValueError
+        interleaved = [headers, ["RUN_MULTI", "0", "V0"], ["RUN_OTHER", "0", "X"], ["RUN_MULTI", "1", "V1"]]
+        sh_interleaved, _ = make_in_memory_sh(interleaved)
+        with self.assertRaises(ValueError):
+            append_dataframe_to_worksheet(sh_interleaved, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+
+        subsequent = [headers, ["RUN_MULTI", "0", "V0"], ["RUN_OTHER", "0", "X"]]
+        sh_subsequent, _ = make_in_memory_sh(subsequent)
+        with self.assertRaises(ValueError):
+            append_dataframe_to_worksheet(sh_subsequent, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+
+        # 7. Failure during resumed append: raises exception (never reports success)
+        partial_rows = [headers, ["RUN_MULTI", "0", "V0"]]
+        sh_resume_fail, _ = make_in_memory_sh(partial_rows, fail_on_append_call=1)
+        with self.assertRaises(RuntimeError):
+            append_dataframe_to_worksheet(sh_resume_fail, "Reconciliation_Report", df_full, run_id="RUN_MULTI", batch_size=2)
+
     def test_sheets_failure_preserves_local_reports(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             reports_dir = Path(tmpdir) / "reports"

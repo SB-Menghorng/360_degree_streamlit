@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import time
 from typing import Callable
 
@@ -17,6 +18,8 @@ from src.collection_monitoring import (
     MONITORING_RUN_HISTORY_COLUMNS,
     PROJECT_TRACKER_COLUMNS,
     SYNC_REPORT_COLUMNS,
+    _excel_col_letter,
+    build_progress_bar_formula,
     load_spreadsheet_cycles,
     reconcile_discovered_with_registry,
     run_collection_monitoring,
@@ -565,4 +568,456 @@ def run_live_monitoring_scan(
         "monitoring_result": monitoring_result,
         "local_paths": local_paths,
         "account_source_file": account_info["source_file"],
+    }
+
+
+class TeamRescanError(RuntimeError):
+    """Raised when re-scanning a single team fails before snapshot persistence."""
+
+
+class SnapshotPersistenceError(RuntimeError):
+    """Raised when a single-team re-scan succeeds in memory but saving locally fails."""
+
+    def __init__(self, message: str, updated_snapshot: dict, original_error: Exception) -> None:
+        super().__init__(message)
+        self.updated_snapshot = updated_snapshot
+        self.original_error = original_error
+
+
+def _safe_int(val: object) -> int:
+    try:
+        text = str(val).strip()
+        return int(float(text)) if text else 0
+    except (ValueError, TypeError):
+        return 0
+
+
+def _recompute_monitoring_summary(
+    run_id: str,
+    execution_timestamp: str,
+    evaluation_year: str,
+    evaluation_round: str | int,
+    df_tracker: pd.DataFrame,
+    df_sync: pd.DataFrame,
+    df_issues: pd.DataFrame,
+) -> dict[str, str]:
+    """Recompute Run_History / summary KPIs from merged report DataFrames."""
+    total_teams = len(df_tracker)
+    if df_tracker.empty:
+        failed_teams = 0
+        teams_completed = 0
+        teams_in_progress = 0
+        teams_not_started = 0
+        total_working = 0
+        total_completed = 0
+        total_in_progress = 0
+        total_not_started = 0
+        total_not_working = 0
+    else:
+        statuses = df_tracker["Team Progress Status"].astype(str).str.strip()
+        failed_teams = int((statuses == "INSPECTION_FAILED").sum())
+        teams_completed = int((statuses == "COMPLETED").sum())
+        teams_in_progress = int((statuses == "IN_PROGRESS").sum())
+        teams_not_started = int((statuses == "NOT_STARTED").sum())
+        total_working = int(df_tracker["Working Members"].map(_safe_int).sum())
+        total_completed = int(df_tracker["Completed Members"].map(_safe_int).sum())
+        total_in_progress = int(df_tracker["Members In Progress"].map(_safe_int).sum())
+        total_not_started = int(df_tracker["Members Not Started"].map(_safe_int).sum())
+        total_not_working = int(df_tracker["Not Working Members"].map(_safe_int).sum())
+
+    successfully_inspected = max(0, total_teams - failed_teams)
+    return {
+        "Run ID": str(run_id),
+        "Execution Timestamp": str(execution_timestamp),
+        "Evaluation Year": str(evaluation_year),
+        "Evaluation Round": str(evaluation_round),
+        "Total Discovered Teams": str(total_teams),
+        "Successfully Inspected Teams": str(successfully_inspected),
+        "Failed Teams": str(failed_teams),
+        "Total Expected Working Members": str(total_working),
+        "Completed Members": str(total_completed),
+        "In Progress Members": str(total_in_progress),
+        "Not Started Members": str(total_not_started),
+        "Not Working Members": str(total_not_working),
+        "Teams Completed": str(teams_completed),
+        "Teams In Progress": str(teams_in_progress),
+        "Teams Not Started": str(teams_not_started),
+        "Teams With Inspection Errors": str(failed_teams),
+        "Synchronization Candidates": str(len(df_sync)),
+        "Total Issues": str(len(df_issues)),
+    }
+
+
+def _resolve_target_team_from_snapshot(
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+) -> tuple[str, str, str, str]:
+    """Resolve (team_name, spreadsheet_id, spreadsheet_url, discovery_status) for target team."""
+    clean_team = str(team_name).strip()
+    clean_sid = str(spreadsheet_id).strip()
+    df_tracker = snapshot.get("reports", {}).get("project_tracker", pd.DataFrame())
+
+    if not df_tracker.empty:
+        matched = pd.DataFrame()
+        if clean_sid and "Spreadsheet ID" in df_tracker.columns:
+            matched = df_tracker[
+                df_tracker["Spreadsheet ID"].astype(str).str.strip() == clean_sid
+            ]
+        if matched.empty and clean_team and "Team Name" in df_tracker.columns:
+            matched = df_tracker[
+                df_tracker["Team Name"].astype(str).str.strip() == clean_team
+            ]
+            if not clean_sid and len(matched) > 1:
+                raise TeamRescanError(
+                    f"Ambiguous team name '{clean_team}' matches {len(matched)} rows in Project_Tracker "
+                    "without a Spreadsheet ID."
+                )
+        if not matched.empty:
+            row = matched.iloc[0]
+            resolved_team = str(row.get("Team Name", "")).strip() or clean_team
+            resolved_sid = str(row.get("Spreadsheet ID", "")).strip() or clean_sid
+            resolved_url = str(row.get("Spreadsheet URL", "")).strip()
+            resolved_disc = str(row.get("Discovery Status", "")).strip() or "REGISTERED"
+            return resolved_team, resolved_sid, resolved_url, resolved_disc
+
+    return (
+        clean_team,
+        clean_sid,
+        f"https://docs.google.com/spreadsheets/d/{clean_sid}" if clean_sid else "",
+        "REGISTERED",
+    )
+
+
+def _concat_preserving_schema(
+    frames: list[pd.DataFrame],
+    columns: list[str],
+) -> pd.DataFrame:
+    """Concatenate non-empty DataFrames while preserving exact column schema and avoiding empty-concat warnings."""
+    non_empty = [df for df in frames if df is not None and not df.empty]
+    if not non_empty:
+        return pd.DataFrame(columns=columns)
+    return pd.concat(non_empty, ignore_index=True).reindex(columns=columns, fill_value="")
+
+
+def _filter_out_target_team_rows(
+    df: pd.DataFrame,
+    target_sid: str,
+    target_team: str,
+    team_col: str,
+) -> pd.DataFrame:
+    """Remove only the target team's rows, preferring Spreadsheet ID exclusively when present."""
+    if df is None or df.empty:
+        return df.copy() if df is not None else pd.DataFrame()
+
+    if target_sid and "Spreadsheet ID" in df.columns:
+        sid_series = df["Spreadsheet ID"].astype(str).str.strip()
+        sid_mask = sid_series == target_sid
+        if sid_mask.any():
+            return df.loc[~sid_mask].copy()
+
+    if team_col in df.columns:
+        team_mask = df[team_col].astype(str).str.strip() == target_team
+        if not target_sid and "Spreadsheet ID" in df.columns and team_mask.any():
+            distinct_sids = {
+                s for s in df.loc[team_mask, "Spreadsheet ID"].astype(str).str.strip() if s
+            }
+            if len(distinct_sids) > 1:
+                raise TeamRescanError(
+                    f"Ambiguous team '{target_team}' spans multiple Spreadsheet IDs; "
+                    "Spreadsheet ID is required to avoid dropping unrelated rows."
+                )
+        return df.loc[~team_mask].copy()
+
+    return df.copy()
+
+
+def _assign_collision_free_issue_ids(
+    kept_issues: pd.DataFrame,
+    new_issues: pd.DataFrame,
+) -> pd.DataFrame:
+    """Preserve existing Issue IDs on unrelated rows and assign 5-digit ISS-xxxxx IDs to new rows."""
+    if new_issues is None or new_issues.empty:
+        return new_issues.copy() if new_issues is not None else pd.DataFrame(columns=ISSUE_DETAILS_COLUMNS)
+
+    existing_ids: set[str] = set()
+    max_num = 0
+    if kept_issues is not None and not kept_issues.empty and "Issue ID" in kept_issues.columns:
+        for raw_id in kept_issues["Issue ID"].astype(str):
+            clean_id = raw_id.strip()
+            if clean_id:
+                existing_ids.add(clean_id)
+                match = re.fullmatch(r"ISS-(\d+)", clean_id)
+                if match:
+                    max_num = max(max_num, int(match.group(1)))
+
+    assigned: list[str] = []
+    next_num = max_num + 1
+    for _ in range(len(new_issues)):
+        candidate = f"ISS-{next_num:05d}"
+        while candidate in existing_ids:
+            next_num += 1
+            candidate = f"ISS-{next_num:05d}"
+        existing_ids.add(candidate)
+        assigned.append(candidate)
+        next_num += 1
+
+    updated_new = new_issues.copy()
+    updated_new["Issue ID"] = assigned
+    return updated_new
+
+
+def rescan_single_team_into_snapshot(
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    reports_dir: Path | None = MONITORING_REPORTS_DIR,
+    evaluation_year: str | None = None,
+    evaluation_round: int | None = None,
+    min_peer_count: int = MIN_PEER_COUNT,
+) -> dict:
+    """Re-scan only the specified team from Google Sheets and merge into a new snapshot."""
+    if snapshot is None or "reports" not in snapshot:
+        raise TeamRescanError("Cannot re-scan team: no monitoring snapshot is loaded.")
+
+    target_team, target_sid, target_url, target_discovery = _resolve_target_team_from_snapshot(
+        snapshot=snapshot,
+        team_name=team_name,
+        spreadsheet_id=spreadsheet_id,
+    )
+    if not target_team:
+        raise TeamRescanError("Cannot re-scan team: team_name is required.")
+
+    orig_tracker_check = snapshot["reports"].get("project_tracker", pd.DataFrame())
+    if not orig_tracker_check.empty and "Team Name" in orig_tracker_check.columns:
+        same_name_rows = orig_tracker_check[
+            orig_tracker_check["Team Name"].astype(str).str.strip() == target_team
+        ]
+        if len(same_name_rows) > 1:
+            raise TeamRescanError(
+                f"Ambiguous team name '{target_team}' appears {len(same_name_rows)} times in Project_Tracker; "
+                "cannot safely merge Team-only reports without risking unrelated records."
+            )
+
+    eval_year = str(evaluation_year or snapshot.get("evaluation_year") or DEFAULT_EVALUATION_YEAR)
+    eval_round = int(evaluation_round or snapshot.get("evaluation_round") or DEFAULT_EVALUATION_ROUND)
+
+    try:
+        client = gc or get_authenticated_gspread_client()
+        if not target_sid:
+            discovered = discover_team_spreadsheets(
+                client,
+                name_prefix=TEAM_SPREADSHEET_PREFIX,
+                retry_forever=True,
+            )
+            for item in discovered:
+                if str(item.get("team_name", "")).strip() == target_team:
+                    target_sid = str(item.get("spreadsheet_id", "")).strip()
+                    target_url = str(item.get("spreadsheet_url", "")).strip() or target_url
+                    break
+        if not target_sid:
+            raise TeamRescanError(
+                f"Could not resolve Spreadsheet ID for team '{target_team}'."
+            )
+        if not target_url:
+            target_url = f"https://docs.google.com/spreadsheets/d/{target_sid}"
+
+        account_sheet_id = get_dashboard_setting("ACCOUNT_SPREADSHEET_ID", ACCOUNT_SPREADSHEET_ID)
+        account_ws = get_dashboard_setting("ACCOUNT_WORKSHEET_NAME", ACCOUNT_WORKSHEET_NAME)
+        if account_sheet_id:
+            account_info = load_account_employees_from_sheet(
+                client,
+                account_sheet_id,
+                target_worksheet=account_ws or None,
+            )
+        else:
+            account_info = load_account_employees(account_dir=ACCOUNT_DATA_DIR)
+
+        working_ids = account_info["working_ids"]
+        registry = load_spreadsheet_registry()
+        spreadsheet_cycles = load_spreadsheet_cycles(SPREADSHEET_CYCLES_FILE)
+        reg_ids = {
+            str(entry.get("spreadsheet_id", "")).strip()
+            for entry in registry.get("teams", {}).values()
+            if isinstance(entry, dict)
+        }
+        if not target_discovery:
+            target_discovery = "REGISTERED" if target_sid in reg_ids else "UNREGISTERED"
+
+        tab_titles, tab_dfs = read_spreadsheet_tabs_with_retry(
+            client,
+            target_sid,
+            ("team_member", "master_evaluations"),
+            retry_forever=True,
+        )
+        missing_tabs = [
+            t for t in ("team_member", "master_evaluations") if t not in tab_titles
+        ]
+        team_record = {
+            "team_name": target_team,
+            "spreadsheet_id": target_sid,
+            "spreadsheet_url": target_url,
+            "discovery_status": target_discovery,
+            "access_status": "OK",
+            "worksheet_status": "FAILED" if missing_tabs else "OK",
+            "team_member_status": "MISSING" if "team_member" in missing_tabs else "OK",
+            "master_evaluations_status": "MISSING" if "master_evaluations" in missing_tabs else "OK",
+            "df_team_member": tab_dfs.get("team_member", pd.DataFrame()),
+            "df_master_evaluations": tab_dfs.get("master_evaluations", pd.DataFrame()),
+            "error_message": f"Missing worksheets: {missing_tabs}" if missing_tabs else "",
+        }
+        if missing_tabs:
+            raise TeamRescanError(team_record["error_message"])
+
+        team_monitoring = run_collection_monitoring(
+            teams_data=[team_record],
+            working_ids=working_ids,
+            spreadsheet_cycles=spreadsheet_cycles,
+            evaluation_year=eval_year,
+            evaluation_round=eval_round,
+            min_peer_count=min_peer_count,
+        )
+    except TeamRescanError:
+        raise
+    except Exception as error:
+        raise TeamRescanError(
+            f"Single-team re-scan failed for '{target_team}' ({type(error).__name__}): {error}"
+        ) from error
+
+    # Merge refreshed team into copies of existing snapshot reports (never mutate original snapshot)
+    orig_reports = snapshot["reports"]
+    team_reports = team_monitoring["reports"]
+
+    orig_tracker = orig_reports.get("project_tracker", pd.DataFrame(columns=PROJECT_TRACKER_COLUMNS)).copy()
+    kept_tracker = _filter_out_target_team_rows(
+        orig_tracker,
+        target_sid=target_sid,
+        target_team=target_team,
+        team_col="Team Name",
+    )
+    merged_tracker = _concat_preserving_schema(
+        [kept_tracker, team_reports["project_tracker"]],
+        PROJECT_TRACKER_COLUMNS,
+    )
+    pct_col_letter = _excel_col_letter(PROJECT_TRACKER_COLUMNS.index("Progress Percentage"))
+    if not merged_tracker.empty:
+        merged_tracker["Progress Bar"] = [
+            build_progress_bar_formula(row_num, pct_col_letter)
+            for row_num in range(2, len(merged_tracker) + 2)
+        ]
+
+    orig_members = orig_reports.get("member_progress", pd.DataFrame(columns=MEMBER_PROGRESS_COLUMNS)).copy()
+    kept_members = _filter_out_target_team_rows(
+        orig_members,
+        target_sid="",
+        target_team=target_team,
+        team_col="Team",
+    )
+    merged_members = _concat_preserving_schema(
+        [kept_members, team_reports["member_progress"]],
+        MEMBER_PROGRESS_COLUMNS,
+    )
+
+    orig_issues = orig_reports.get("issue_details", pd.DataFrame(columns=ISSUE_DETAILS_COLUMNS)).copy()
+    kept_issues = _filter_out_target_team_rows(
+        orig_issues,
+        target_sid="",
+        target_team=target_team,
+        team_col="Team",
+    )
+    new_team_issues = _assign_collision_free_issue_ids(
+        kept_issues,
+        team_reports["issue_details"],
+    )
+    merged_issues = _concat_preserving_schema(
+        [kept_issues, new_team_issues],
+        ISSUE_DETAILS_COLUMNS,
+    )
+
+    orig_sync = orig_reports.get("team_member_sync", pd.DataFrame(columns=SYNC_REPORT_COLUMNS)).copy()
+    kept_sync = _filter_out_target_team_rows(
+        orig_sync,
+        target_sid=target_sid,
+        target_team=target_team,
+        team_col="Team",
+    )
+    merged_sync = _concat_preserving_schema(
+        [kept_sync, team_reports["team_member_sync"]],
+        SYNC_REPORT_COLUMNS,
+    )
+
+    new_run_id = team_monitoring["run_id"]
+    new_exec_ts = team_monitoring["execution_timestamp"]
+    merged_summary = _recompute_monitoring_summary(
+        run_id=new_run_id,
+        execution_timestamp=new_exec_ts,
+        evaluation_year=eval_year,
+        evaluation_round=eval_round,
+        df_tracker=merged_tracker,
+        df_sync=merged_sync,
+        df_issues=merged_issues,
+    )
+    merged_history = pd.DataFrame([merged_summary], columns=MONITORING_RUN_HISTORY_COLUMNS)
+
+    merged_reports = {
+        "project_tracker": merged_tracker,
+        "member_progress": merged_members,
+        "issue_details": merged_issues,
+        "team_member_sync": merged_sync,
+        "run_history": merged_history,
+    }
+    merged_monitoring_result = {
+        "run_id": new_run_id,
+        "execution_timestamp": new_exec_ts,
+        "timestamp_slug": team_monitoring["timestamp_slug"],
+        "evaluation_year": eval_year,
+        "evaluation_round": eval_round,
+        "reports": merged_reports,
+        "summary": merged_summary,
+    }
+
+    updated_snapshot = {
+        "run_id": new_run_id,
+        "execution_timestamp": new_exec_ts,
+        "evaluation_year": eval_year,
+        "evaluation_round": str(eval_round),
+        "summary": merged_summary,
+        "summary_path": snapshot.get("summary_path"),
+        "source": snapshot.get("source", "local"),
+        "reports": merged_reports,
+        "project_tracker_display": _build_project_tracker_display(merged_tracker),
+        "run_history_all": (
+            _load_aggregated_run_history(reports_dir, merged_history)
+            if reports_dir is not None
+            else merged_history
+        ),
+    }
+
+    local_paths = None
+    if reports_dir is not None:
+        try:
+            local_paths = save_monitoring_reports_locally(
+                monitoring_result=merged_monitoring_result,
+                reports_dir=reports_dir,
+            )
+            if "summary" in local_paths:
+                updated_snapshot["summary_path"] = local_paths["summary"]
+                updated_snapshot["run_history_all"] = _load_aggregated_run_history(
+                    reports_dir, merged_history
+                )
+        except Exception as error:
+            raise SnapshotPersistenceError(
+                f"Team '{target_team}' was re-scanned, but saving the updated snapshot failed "
+                f"({type(error).__name__}): {error}",
+                updated_snapshot=updated_snapshot,
+                original_error=error,
+            ) from error
+
+    return {
+        "snapshot": updated_snapshot,
+        "team_name": target_team,
+        "spreadsheet_id": target_sid,
+        "local_paths": local_paths,
+        "team_issues_count": len(team_reports["issue_details"]),
     }

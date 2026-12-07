@@ -1,6 +1,7 @@
 """Google Sheets & Drive client helpers (OAuth, read, write, retry, ID resolution)."""
 
 from pathlib import Path
+import hashlib
 import json
 import re
 import time
@@ -11,6 +12,7 @@ import gspread
 from gspread.exceptions import APIError
 import pandas as pd
 
+from src.account_data import validate_employee_id
 from src.config import (
     AUTHORIZED_USER_FILE,
     CREDENTIALS_FILE,
@@ -500,6 +502,13 @@ def upload_dataframe_batched(
         time.sleep(1.2)
 
 
+def _normalize_row_width(row: list, width: int) -> list[str]:
+    vals = ["" if v is None else str(v) for v in row]
+    if len(vals) < width:
+        vals.extend([""] * (width - len(vals)))
+    return vals[:width]
+
+
 def append_dataframe_to_worksheet(
     sh: gspread.Spreadsheet,
     worksheet_name: str,
@@ -559,36 +568,77 @@ def append_dataframe_to_worksheet(
             f"existing={existing_headers} vs new={headers}"
         )
 
+    rows_to_append = data_rows
+    return_status = "appended"
+
     run_id_col = next((c for c in ("run_id", "Run ID") if c in existing_headers), None)
     if run_id and run_id_col is not None:
         run_id_idx = existing_headers.index(run_id_col)
-        existing_run_ids = {
-            row[run_id_idx]
-            for row in existing_values[1:]
-            if run_id_idx < len(row) and row[run_id_idx]
-        }
-        if run_id in existing_run_ids:
-            return {"status": "skipped_duplicate_run_id", "rows_appended": 0}
+        body_rows = existing_values[1:]
+        matching_positions = [
+            idx
+            for idx, row in enumerate(body_rows)
+            if run_id_idx < len(row) and row[run_id_idx] == run_id
+        ]
+        if matching_positions:
+            expected_contiguous = list(
+                range(matching_positions[0], matching_positions[0] + len(matching_positions))
+            )
+            if matching_positions != expected_contiguous:
+                raise ValueError(
+                    f"Inconsistent interleaved rows detected for run_id '{run_id}' "
+                    f"on worksheet '{worksheet_name}'."
+                )
+            if len(matching_positions) > len(data_rows):
+                raise ValueError(
+                    f"Duplicate rows detected for run_id '{run_id}' on worksheet '{worksheet_name}': "
+                    f"found {len(matching_positions)}, expected at most {len(data_rows)}."
+                )
 
-    if not data_rows:
+            width = len(headers)
+            existing_prefix = [
+                _normalize_row_width(body_rows[pos], width) for pos in matching_positions
+            ]
+            expected_prefix = [
+                _normalize_row_width(row, width) for row in data_rows[: len(matching_positions)]
+            ]
+            if existing_prefix != expected_prefix:
+                raise ValueError(
+                    f"Existing rows for run_id '{run_id}' on worksheet '{worksheet_name}' "
+                    "do not match expected report payload."
+                )
+
+            if len(matching_positions) == len(data_rows):
+                return {"status": "skipped_duplicate_run_id", "rows_appended": 0}
+
+            if matching_positions[-1] != len(body_rows) - 1:
+                raise ValueError(
+                    f"Cannot safely resume partial run_id '{run_id}' on worksheet '{worksheet_name}': "
+                    "subsequent rows from another run already exist."
+                )
+
+            rows_to_append = data_rows[len(matching_positions) :]
+            return_status = "resumed_partial_run_id"
+
+    if not rows_to_append:
         return {"status": "empty_no_rows", "rows_appended": 0}
 
-    required_rows = len(existing_values) + len(data_rows)
+    required_rows = len(existing_values) + len(rows_to_append)
     required_cols = max(len(headers), 1)
     if isinstance(getattr(ws, "row_count", None), int) and ws.row_count < required_rows:
         call_with_429_retry(ws.add_rows, required_rows - ws.row_count)
     if isinstance(getattr(ws, "col_count", None), int) and ws.col_count < required_cols:
         call_with_429_retry(ws.add_cols, required_cols - ws.col_count)
 
-    for start_idx in range(0, len(data_rows), batch_size):
+    for start_idx in range(0, len(rows_to_append), batch_size):
         if start_idx > 0:
             time.sleep(1.0)
         call_with_429_retry(
             ws.append_rows,
-            values=data_rows[start_idx : start_idx + batch_size],
+            values=rows_to_append[start_idx : start_idx + batch_size],
             value_input_option="USER_ENTERED",
         )
-    return {"status": "appended", "rows_appended": len(data_rows)}
+    return {"status": return_status, "rows_appended": len(rows_to_append)}
 
 
 def create_reporting_spreadsheet(
@@ -705,3 +755,592 @@ def replace_worksheet_snapshot(
         )
 
     return {"status": "replaced", "rows_written": len(data_rows)}
+
+
+_ROSTER_PREVIEW_FIELDS = (
+    "user_id",
+    "user_kh_name",
+    "user_eng_name",
+    "user_supervisor_id",
+    "role",
+    "club",
+    "team",
+    "unit",
+    "status",
+)
+
+
+def _normalize_roster_user_id(raw_value: object) -> str:
+    """Normalize a roster user_id using the project's validate_employee_id rules."""
+    cleaned = "" if raw_value is None else str(raw_value).strip()
+    if not cleaned:
+        return ""
+    norm_uid, _ = validate_employee_id(cleaned)
+    return norm_uid if norm_uid is not None else cleaned
+
+
+def _detect_worksheet_header(
+    values: list[list],
+    required_headers: tuple[str, ...],
+    max_header_scan_rows: int = 25,
+    tab_label: str = "worksheet",
+) -> tuple[int, list[str]]:
+    """Locate the header row containing all required_headers within the top scan window."""
+    if not values:
+        raise ValueError(f"{tab_label} worksheet is empty.")
+
+    scan_limit = min(len(values), max(1, int(max_header_scan_rows)))
+    required_set = set(required_headers)
+    for row_idx in range(scan_limit):
+        headers = [str(cell).strip() for cell in values[row_idx]]
+        if required_set.issubset(set(headers)):
+            return row_idx, headers
+
+    raise ValueError(
+        f"Could not find required header(s) {list(required_headers)} in the first "
+        f"{scan_limit} row(s) of {tab_label}."
+    )
+
+
+def _detect_team_member_header(
+    values: list[list],
+    max_header_scan_rows: int = 25,
+) -> tuple[int, list[str]]:
+    """Locate the header row containing 'user_id' within the top scan window."""
+    if not values:
+        raise ValueError("team_member worksheet is empty.")
+
+    scan_limit = min(len(values), max(1, int(max_header_scan_rows)))
+    for row_idx in range(scan_limit):
+        headers = [str(cell).strip() for cell in values[row_idx]]
+        if "user_id" in headers:
+            return row_idx, headers
+
+    raise ValueError(
+        f"Could not find required 'user_id' header in the first {scan_limit} row(s) of team_member."
+    )
+
+
+def compute_roster_preview_fingerprint(rows: list[dict]) -> str:
+    """Compute a deterministic SHA-256 fingerprint over previewed roster records."""
+    canonical_payload = json.dumps(
+        rows,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+
+
+def find_duplicate_team_member_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str,
+    tab_name: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Retrieve matching non-blank team_member rows and preview fingerprint for an employee_id."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_id = _normalize_roster_user_id(employee_id)
+    if not target_id:
+        raise ValueError("employee_id must be non-empty.")
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for duplicate preview ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_team_member_header(
+        values,
+        max_header_scan_rows=max_header_scan_rows,
+    )
+    user_id_col = headers.index("user_id")
+    max_len = len(headers)
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        raw_uid = str(padded[user_id_col]).strip()
+        if not raw_uid:
+            continue
+
+        norm_uid = _normalize_roster_user_id(raw_uid)
+        if norm_uid != target_id:
+            continue
+
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+        }
+        for field in _ROSTER_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["raw_values"] = [
+            "" if cell is None else str(cell).strip() for cell in padded
+        ]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_id,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "is_duplicate": len(matching_rows) > 1,
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def _get_worksheet_sheet_id(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    tab_name: str,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> int:
+    """Resolve the numeric Google Sheets sheetId for a worksheet title."""
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}?fields=sheets.properties(sheetId,title)",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"get sheetId for '{tab_name}' ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    sheets = resp.json().get("sheets", [])
+    for sheet in sheets:
+        props = sheet.get("properties", {})
+        if props.get("title") == tab_name and "sheetId" in props:
+            return int(props["sheetId"])
+    raise ValueError(f"Worksheet '{tab_name}' not found in spreadsheet '{spreadsheet_id}'.")
+
+
+def _col_index_to_letter(zero_based_idx: int) -> str:
+    """Convert 0-based column index to A1 column letters (0 -> A, 25 -> Z, 26 -> AA)."""
+    idx = int(zero_based_idx)
+    if idx < 0:
+        raise ValueError(f"Column index must be non-negative, got {idx}.")
+    letters: list[str] = []
+    while True:
+        idx, rem = divmod(idx, 26)
+        letters.append(chr(ord("A") + rem))
+        if idx == 0:
+            break
+        idx -= 1
+    return "".join(reversed(letters))
+
+
+def _is_protected_cell_error(error: Exception) -> bool:
+    """Return True when Google Sheets rejected an edit due to sheet/range protection."""
+    msg = str(error).lower()
+    return "protected cell or object" in msg or "trying to edit a protected" in msg
+
+
+def delete_duplicate_team_member_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str,
+    keep_row_number: int,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    tab_name: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete selected duplicate team_member rows after stale-preview validation."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    keep_row = int(keep_row_number)
+    delete_rows = [int(r) for r in delete_row_numbers]
+    if not delete_rows:
+        raise ValueError("delete_row_numbers must be non-empty.")
+    if len(set(delete_rows)) != len(delete_rows):
+        raise ValueError("delete_row_numbers must not contain duplicate row numbers.")
+    if keep_row in delete_rows:
+        raise ValueError("keep_row_number must not be included in delete_row_numbers.")
+
+    # 1. Re-read worksheet before deletion and validate preview fingerprint
+    current_preview = find_duplicate_team_member_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: team_member rows changed since preview. "
+            "Reload duplicate rows before deleting."
+        )
+
+    # 2. Validate canonical keep row and all deletion rows against current worksheet
+    if current_preview["match_count"] < 2:
+        raise ValueError(
+            f"Expected at least 2 matching rows for '{current_preview['employee_id']}', "
+            f"found {current_preview['match_count']}."
+        )
+
+    current_row_numbers = {r["sheet_row_number"] for r in current_preview["rows"]}
+    if keep_row not in current_row_numbers:
+        raise ValueError(
+            f"keep_row_number {keep_row} does not match any current row for '{current_preview['employee_id']}'."
+        )
+
+    expected_delete_set = current_row_numbers - {keep_row}
+    if set(delete_rows) != expected_delete_set:
+        raise ValueError(
+            f"delete_row_numbers {sorted(delete_rows)} must account for all other duplicate rows "
+            f"{sorted(expected_delete_set)}."
+        )
+
+    # 3. Resolve sheetId and delete rows in descending sheet row-number order
+    sheet_id = _get_worksheet_sheet_id(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        tab_name=tab_name,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    sorted_delete_rows = sorted(delete_rows, reverse=True)
+    batch_requests = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": row_num - 1,
+                    "endIndex": row_num,
+                }
+            }
+        }
+        for row_num in sorted_delete_rows
+    ]
+    del_resp = None
+    resolution_method = "delete_dimension"
+    try:
+        del_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+            json={"requests": batch_requests},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"delete duplicate rows {sorted_delete_rows} in '{tab_name}' ({spreadsheet_id})",
+        )
+        del_resp.raise_for_status()
+    except Exception as del_error:
+        if not _is_protected_cell_error(del_error):
+            raise
+        # Protected formula columns (B:J) block deleteDimension; clear only the editable user_id cell(s)
+        user_id_col_idx = current_preview["headers"].index("user_id")
+        user_id_col_letter = _col_index_to_letter(user_id_col_idx)
+        clear_ranges = [
+            f"'{tab_name}'!{user_id_col_letter}{row_num}"
+            for row_num in sorted_delete_rows
+        ]
+        try:
+            clear_resp = call_with_429_retry(
+                gc.http_client.request,
+                "post",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchClear",
+                json={"ranges": clear_ranges},
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"clear duplicate user_id cells {clear_ranges} in '{tab_name}' ({spreadsheet_id})",
+            )
+            clear_resp.raise_for_status()
+            resolution_method = "clear_user_id"
+        except Exception as clear_error:
+            if _is_protected_cell_error(clear_error):
+                raise RuntimeError(
+                    f"Cannot remove duplicate '{current_preview['employee_id']}' in '{tab_name}': "
+                    f"both row deletion and clearing cell(s) {clear_ranges} are blocked by Google Sheets "
+                    "protection. Ask the spreadsheet owner to unprotect column A or grant edit permission."
+                ) from clear_error
+            raise
+
+    # 4. Re-read worksheet and verify exactly one matching employee remains
+    post_preview = find_duplicate_team_member_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if post_preview["match_count"] != 1:
+        raise RuntimeError(
+            f"Post-deletion verification failed for '{post_preview['employee_id']}': "
+            f"expected 1 remaining row, found {post_preview['match_count']}."
+        )
+
+    return {
+        "status": "deleted",
+        "method": resolution_method,
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": post_preview["employee_id"],
+        "kept_row_number": keep_row,
+        "deleted_row_numbers": sorted_delete_rows,
+        "remaining_count": post_preview["match_count"],
+        "remaining_row": post_preview["rows"][0],
+        "post_fingerprint": post_preview["fingerprint"],
+    }
+
+
+_EVALUATION_YEAR_PREVIEW_FIELDS = (
+    "employee_user_id",
+    "employee_name",
+    "evaluator_user_id",
+    "relationship_type",
+    "status",
+    "year",
+)
+
+
+def find_missing_evaluation_year_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Retrieve non-template master_evaluations rows with a blank 'year' cell and preview fingerprint."""
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for missing year preview ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_worksheet_header(
+        values,
+        required_headers=("employee_user_id", "year"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    year_col_idx = headers.index("year")
+    year_col_letter = _col_index_to_letter(year_col_idx)
+    max_len = len(headers)
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+
+        if str(row_map.get("year", "")).strip():
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        if target_emp and norm_emp != target_emp:
+            continue
+
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+        }
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp or record["employee_user_id"]
+        record["raw_values"] = [
+            "" if cell is None else str(cell).strip() for cell in padded
+        ]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "year_col_index": year_col_idx,
+        "year_col_letter": year_col_letter,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def fill_missing_evaluation_year_cells(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    target_year: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely populate blank 'year' cells in master_evaluations using values:batchUpdate."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    clean_year = str(target_year).strip()
+    if not clean_year:
+        raise ValueError("target_year must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = [int(r) for r in row_numbers]
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+    if len(set(target_rows)) != len(target_rows):
+        raise ValueError("row_numbers must not contain duplicate row numbers.")
+
+    # 1. Re-read worksheet before writing and validate stale-preview fingerprint
+    current_preview = find_missing_evaluation_year_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload missing-year rows before updating."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not current_row_numbers:
+        raise ValueError("No missing-year rows remain to update.")
+    if set(target_rows) != current_row_numbers:
+        raise ValueError(
+            f"row_numbers {sorted(target_rows)} must match previewed blank-year rows "
+            f"{sorted(current_row_numbers)}."
+        )
+
+    # 2. Update only the targeted 'year' cells via values:batchUpdate
+    sorted_rows = sorted(target_rows)
+    year_col_letter = current_preview["year_col_letter"]
+    year_col_idx = int(current_preview["year_col_index"])
+    batch_data = [
+        {
+            "range": f"'{tab_name}'!{year_col_letter}{rn}",
+            "values": [[clean_year]],
+        }
+        for rn in sorted_rows
+    ]
+    upd_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchUpdate",
+        json={"valueInputOption": "USER_ENTERED", "data": batch_data},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"fill missing year '{clean_year}' for {len(sorted_rows)} row(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    upd_resp.raise_for_status()
+
+    # 3. Re-read worksheet and verify all targeted rows now have target_year
+    range_name = f"'{tab_name}'!A:ZZ"
+    verify_resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"verify '{tab_name}' missing year update ({spreadsheet_id})",
+    )
+    verify_resp.raise_for_status()
+    verify_values = verify_resp.json().get("values", [])
+    for rn in sorted_rows:
+        row_idx = rn - 1
+        actual_val = ""
+        if 0 <= row_idx < len(verify_values) and year_col_idx < len(verify_values[row_idx]):
+            actual_val = str(verify_values[row_idx][year_col_idx]).strip()
+        if actual_val != clean_year:
+            raise RuntimeError(
+                f"Post-update verification failed at row {rn}: expected year '{clean_year}', "
+                f"found '{actual_val or '(blank)'}'."
+            )
+
+    return {
+        "status": "updated",
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": current_preview["employee_id"],
+        "target_year": clean_year,
+        "updated_row_numbers": sorted_rows,
+        "updated_count": len(sorted_rows),
+    }
