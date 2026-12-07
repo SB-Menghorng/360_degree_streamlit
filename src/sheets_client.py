@@ -57,7 +57,24 @@ def get_authenticated_gspread_client(
     """Initialize gspread client via Streamlit Secrets Service Account, local SA JSON, or OAuth2."""
     sa_info = _get_streamlit_service_account_info()
     if sa_info:
-        return gspread.service_account_from_dict(sa_info)
+        try:
+            return gspread.service_account_from_dict(sa_info)
+        except Exception as error:
+            pk = str(sa_info.get("private_key", ""))
+            has_begin = "-----BEGIN PRIVATE KEY-----" in pk
+            has_end = "-----END PRIVATE KEY-----" in pk
+            b64_len = 0
+            non_b64 = 0
+            if has_begin and has_end:
+                inner = pk.split("-----BEGIN PRIVATE KEY-----", 1)[1].split("-----END PRIVATE KEY-----", 1)[0]
+                b64 = re.sub(r"\s+", "", inner)
+                b64_len = len(b64)
+                non_b64 = len(re.sub(r"[A-Za-z0-9+/=]", "", b64))
+            raise RuntimeError(
+                f"Service Account authentication failed ({type(error).__name__}). "
+                f"Diagnostics: pk_len={len(pk)}, has_begin={has_begin}, has_end={has_end}, "
+                f"b64_len={b64_len}, b64_mod4={b64_len % 4}, non_b64={non_b64}."
+            ) from error
 
     if service_account_file and service_account_file.exists():
         return gspread.service_account(filename=str(service_account_file))
