@@ -1,0 +1,47 @@
+# Environment
+.venv/
+venv/
+env/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+secrets/
+credentials.json
+authorized_user.json
+*service-account*.json
+*service_account*.json
+*credentials*.json
+*token*.json
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+*.backup.ipynb
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Local checkpoints, exports, audit reports, and internal documents
+data/
+reports/
+docs/
+*.pdf
