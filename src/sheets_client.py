@@ -21,13 +21,19 @@ from src.config import (
 
 
 def _normalize_service_account_info(sa_info: dict) -> dict:
-    """Normalize private_key newlines in case Secrets UI double-escaped '\\n'."""
+    """Normalize private_key PEM formatting in case Secrets UI mangled newlines or spaces."""
     normalized = dict(sa_info)
     pk = normalized.get("private_key")
     if isinstance(pk, str):
-        normalized["private_key"] = (
-            pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n")
-        )
+        cleaned = pk.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n").strip()
+        begin_marker = "-----BEGIN PRIVATE KEY-----"
+        end_marker = "-----END PRIVATE KEY-----"
+        if begin_marker in cleaned and end_marker in cleaned:
+            inner = cleaned.split(begin_marker, 1)[1].split(end_marker, 1)[0]
+            b64_body = re.sub(r"\s+", "", inner)
+            wrapped = "\n".join(b64_body[i : i + 64] for i in range(0, len(b64_body), 64))
+            cleaned = f"{begin_marker}\n{wrapped}\n{end_marker}\n"
+        normalized["private_key"] = cleaned
     return normalized
 
 

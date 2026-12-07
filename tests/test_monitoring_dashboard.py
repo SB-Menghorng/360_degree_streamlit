@@ -242,9 +242,11 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             self.assertTrue(out["local_paths"]["summary"].exists())
 
     def test_cloud_service_account_and_sheets_snapshot_and_account_sheet(self):
-        # 0. Escaped newlines in private_key from Streamlit Secrets UI are normalized
+        # 0. Escaped newlines & space-collapsed PEM in private_key from Secrets UI are normalized
         norm = _normalize_service_account_info({"private_key": "-----BEGIN PRIVATE KEY-----\\nABC\\n-----END PRIVATE KEY-----\\n"})
         self.assertEqual(norm["private_key"], "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n")
+        norm_spaces = _normalize_service_account_info({"private_key": "-----BEGIN PRIVATE KEY----- ABCD EFGH -----END PRIVATE KEY-----"})
+        self.assertEqual(norm_spaces["private_key"], "-----BEGIN PRIVATE KEY-----\nABCDEFGH\n-----END PRIVATE KEY-----\n")
 
         # 1. Service account auth via st.secrets dict
         with (
