@@ -24,7 +24,11 @@ from src.monitoring_dashboard import (
     run_live_monitoring_scan,
     verify_access_password,
 )
-from src.sheets_client import _normalize_service_account_info, get_authenticated_gspread_client
+from src.sheets_client import (
+    _get_streamlit_service_account_info,
+    _normalize_service_account_info,
+    get_authenticated_gspread_client,
+)
 
 
 def _create_synthetic_snapshot(reports_dir: Path) -> Path:
@@ -247,6 +251,12 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         self.assertEqual(norm["private_key"], "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n")
         norm_spaces = _normalize_service_account_info({"private_key": "-----BEGIN PRIVATE KEY----- ABCD EFGH -----END PRIVATE KEY-----"})
         self.assertEqual(norm_spaces["private_key"], "-----BEGIN PRIVATE KEY-----\nABCDEFGH\n-----END PRIVATE KEY-----\n")
+
+        # 0b. GCP_SERVICE_ACCOUNT_HEX decodes cleanly even with mixed case/whitespace
+        hex_payload = '{"type": "service_account", "client_email": "x@y"}'.encode("utf-8").hex().upper()
+        with patch.object(st, "secrets", {"GCP_SERVICE_ACCOUNT_HEX": f"  {hex_payload}  "}):
+            decoded_sa = _get_streamlit_service_account_info()
+        self.assertEqual(decoded_sa, {"type": "service_account", "client_email": "x@y"})
 
         # 1. Service account auth via st.secrets dict
         with (

@@ -1,6 +1,7 @@
 """Google Sheets & Drive client helpers (OAuth, read, write, retry, ID resolution)."""
 
 from pathlib import Path
+import json
 import re
 import time
 from urllib.parse import quote
@@ -38,9 +39,15 @@ def _normalize_service_account_info(sa_info: dict) -> dict:
 
 
 def _get_streamlit_service_account_info() -> dict | None:
-    """Return service account dict from st.secrets['gcp_service_account'] if available."""
+    """Return service account dict from st.secrets (GCP_SERVICE_ACCOUNT_HEX or gcp_service_account)."""
     try:
         import streamlit as st
+
+        if "GCP_SERVICE_ACCOUNT_HEX" in st.secrets:
+            raw_hex = re.sub(r"\s+", "", str(st.secrets["GCP_SERVICE_ACCOUNT_HEX"]))
+            if raw_hex:
+                decoded = json.loads(bytes.fromhex(raw_hex).decode("utf-8"))
+                return _normalize_service_account_info(dict(decoded))
 
         if "gcp_service_account" in st.secrets:
             return _normalize_service_account_info(dict(st.secrets["gcp_service_account"]))
@@ -61,6 +68,7 @@ def get_authenticated_gspread_client(
             return gspread.service_account_from_dict(sa_info)
         except Exception as error:
             pk = str(sa_info.get("private_key", ""))
+            key_id_prefix = str(sa_info.get("private_key_id", ""))[:8]
             has_begin = "-----BEGIN PRIVATE KEY-----" in pk
             has_end = "-----END PRIVATE KEY-----" in pk
             b64_len = 0
@@ -72,8 +80,8 @@ def get_authenticated_gspread_client(
                 non_b64 = len(re.sub(r"[A-Za-z0-9+/=]", "", b64))
             raise RuntimeError(
                 f"Service Account authentication failed ({type(error).__name__}). "
-                f"Diagnostics: pk_len={len(pk)}, has_begin={has_begin}, has_end={has_end}, "
-                f"b64_len={b64_len}, b64_mod4={b64_len % 4}, non_b64={non_b64}."
+                f"Diagnostics: key_id={key_id_prefix}, pk_len={len(pk)}, has_begin={has_begin}, "
+                f"has_end={has_end}, b64_len={b64_len}, b64_mod4={b64_len % 4}, non_b64={non_b64}."
             ) from error
 
     if service_account_file and service_account_file.exists():
