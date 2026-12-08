@@ -31,11 +31,13 @@ from src.sheets_client import (
     delete_not_working_rows,
     fill_missing_evaluation_year_cells,
     fill_missing_relationship_status_cells,
+    fill_unknown_relationship_type_cells,
     find_duplicate_team_member_rows,
     find_missing_evaluation_year_rows,
     find_missing_relationship_status_rows,
     find_not_working_rows,
     find_supervisor_conflict_rows,
+    find_unknown_relationship_type_rows,
     get_authenticated_gspread_client,
     resolve_supervisor_conflict_cells,
 )
@@ -530,6 +532,163 @@ def execute_missing_year_resolution(
     }
 
 
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
 def load_not_working_preview(
     role: str | None,
     snapshot: dict,
@@ -653,6 +812,163 @@ def execute_missing_status_resolution(
         row_numbers=row_numbers,
         expected_fingerprint=expected_fingerprint,
         employee_id=employee_id,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
     )
     try:
         rescan_result = rescan_single_team_into_snapshot(
@@ -759,6 +1075,163 @@ def execute_supervisor_conflict_resolution(
     }
 
 
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
 def load_not_working_preview(
     role: str | None,
     snapshot: dict,
@@ -882,6 +1355,163 @@ def execute_missing_status_resolution(
         row_numbers=row_numbers,
         expected_fingerprint=expected_fingerprint,
         employee_id=employee_id,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    require_admin(role, "Preview Unknown Relationship Type Fix")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_unknown_relationship_type_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        mode=mode,
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
     )
     try:
         rescan_result = rescan_single_team_into_snapshot(
@@ -1463,6 +2093,57 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    unknown_rel_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "UNKNOWN_RELATIONSHIP_TYPE"
+                    ]
+                    if not unknown_rel_issues.empty:
+                        _render_unknown_rel_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            unknown_rel_issues=unknown_rel_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="unknown",
+                        )
+                    normalized_rel_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "NORMALIZED_RELATIONSHIP_TYPE"
+                    ]
+                    if not normalized_rel_issues.empty:
+                        _render_unknown_rel_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            unknown_rel_issues=normalized_rel_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="normalized",
+                        )
+                    unknown_rel_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "UNKNOWN_RELATIONSHIP_TYPE"
+                    ]
+                    if not unknown_rel_issues.empty:
+                        _render_unknown_rel_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            unknown_rel_issues=unknown_rel_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    normalized_rel_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "NORMALIZED_RELATIONSHIP_TYPE"
+                    ]
+                    if not normalized_rel_issues.empty:
+                        _render_unknown_rel_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            unknown_rel_issues=normalized_rel_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="normalized",
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -1840,6 +2521,12 @@ def render_monitor_tab(
         st.warning(st.session_state["last_status_resolution_warning"])
     if st.session_state.get("last_status_resolution_error"):
         st.error(st.session_state["last_status_resolution_error"])
+    if st.session_state.get("last_unknown_rel_feedback"):
+        st.success(st.session_state["last_unknown_rel_feedback"])
+    if st.session_state.get("last_unknown_rel_warning"):
+        st.warning(st.session_state["last_unknown_rel_warning"])
+    if st.session_state.get("last_unknown_rel_error"):
+        st.error(st.session_state["last_unknown_rel_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -2763,6 +3450,353 @@ def _render_missing_status_resolution_panel(
                 st.rerun()
             else:
                 st.session_state["last_status_resolution_warning"] = (
+                    f"Updated {upd['updated_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_unknown_rel_resolution_panel(
+    role: str,
+    snapshot: dict,
+    unknown_rel_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+    mode: str = "unknown",
+) -> None:
+    """Admin-only quick action to fix UNKNOWN_RELATIONSHIP_TYPE or standardize NORMALIZED_RELATIONSHIP_TYPE typos."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    teams = sorted({str(t).strip() for t in unknown_rel_issues["Team"].tolist() if str(t).strip()})
+    if not teams:
+        return
+
+    is_norm = mode == "normalized"
+    key_prefix = "norm_rel" if is_norm else "unknown_rel"
+    expander_title = (
+        f"Quick Action: Standardize Typo (NORMALIZED_RELATIONSHIP_TYPE) ({len(unknown_rel_issues)})"
+        if is_norm
+        else f"Quick Action: Fix UNKNOWN_RELATIONSHIP_TYPE ({len(unknown_rel_issues)})"
+    )
+    caption_text = (
+        "Standardize spelling variants (e.g. `Sabodinate` → `Subordinate`, `Perr` → `Peer`) directly in `master_evaluations`."
+        if is_norm
+        else (
+            "Automatically infers `relationship_type` in `master_evaluations` using: "
+            "**(1)** Subordinate (evaluator reports to employee) → "
+            "**(2)** Supervisor (evaluator is employee's supervisor) → "
+            "**(3)** Peer (otherwise)."
+        )
+    )
+
+    with st.expander(expander_title, expanded=(len(teams) == 1)):
+        st.caption(caption_text)
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox("Team", options=teams, key=f"{key_prefix}_team_sel")
+        team_emps = sorted({
+            str(e).strip()
+            for e in unknown_rel_issues[
+                unknown_rel_issues["Team"].astype(str).str.strip() == target_team
+            ]["Employee ID"].tolist()
+            if str(e).strip()
+        })
+        emp_scope = c2.selectbox(
+            "Employee Scope",
+            options=["All listed employees in team", *team_emps],
+            key=f"{key_prefix}_emp_sel",
+        )
+        target_emp = "" if emp_scope == "All listed employees in team" else emp_scope
+
+        if st.button("Load Live Preview from Google Sheet", key=f"{key_prefix}_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                with st.spinner(f"Inspecting `{target_team}` Google Sheet..."):
+                    prev = load_unknown_rel_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp or None,
+                        spreadsheet_id=sid_override,
+                        mode=mode,
+                    )
+                st.session_state[f"{key_prefix}_preview_state"] = {
+                    "team_name": target_team,
+                    "employee_id": target_emp,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_unknown_rel_error", None)
+            except Exception as error:
+                st.session_state["last_unknown_rel_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_unknown_rel_error"])
+
+        prev_state = st.session_state.get(f"{key_prefix}_preview_state")
+        if (
+            not isinstance(prev_state, dict)
+            or prev_state.get("team_name") != target_team
+            or prev_state.get("employee_id", "") != target_emp
+        ):
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if not rows:
+            st.success(f"No matching rows remaining in `{target_team}`.")
+            return
+
+        preview_table = pd.DataFrame([
+            {
+                "Sheet Row": r["sheet_row_number"],
+                "Employee ID": r.get("employee_user_id", ""),
+                "Evaluator ID": r.get("evaluator_user_id", ""),
+                "Current Value": r.get("relationship_type", "") or "(blank)",
+                "New Relationship Type": r.get("inferred_relationship_type", "Peer"),
+                "Detection Reason": r.get("inference_reason", ""),
+            }
+            for r in rows
+        ])
+        edited_df = st.data_editor(
+            preview_table,
+            width="stretch",
+            hide_index=True,
+            disabled=[c for c in preview_table.columns if c != "New Relationship Type"],
+            column_config={
+                "New Relationship Type": st.column_config.SelectboxColumn(
+                    "New Relationship Type",
+                    options=["Subordinate", "Supervisor", "Peer"],
+                    required=True,
+                ),
+            },
+            key=f"{key_prefix}_editor_{preview['fingerprint'][:8]}",
+        )
+
+        row_updates = [
+            {
+                "sheet_row_number": int(erow["Sheet Row"]),
+                "relationship_type": str(erow["New Relationship Type"]).strip(),
+            }
+            for _, erow in edited_df.iterrows()
+        ]
+        confirm_apply = st.checkbox(
+            f"I confirm updating `relationship_type` on {len(row_updates)} row(s) in `{target_team}`.",
+            key=f"{key_prefix}_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        btn_label = (
+            "Standardize Spelling & Refresh Team"
+            if is_norm
+            else "Apply Relationship Types & Refresh Team"
+        )
+        if st.button(
+            btn_label,
+            type="primary",
+            disabled=not confirm_apply,
+            key=f"{key_prefix}_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Updating {len(row_updates)} relationship_type cell(s) in '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_unknown_rel_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        row_updates=row_updates,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=target_emp or None,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                        mode=mode,
+                    )
+            except Exception as error:
+                st.session_state["last_unknown_rel_error"] = (
+                    f"Update failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_unknown_rel_error"])
+                return
+
+            st.session_state.pop(f"{key_prefix}_preview_state", None)
+            st.session_state.pop("last_unknown_rel_error", None)
+            upd = outcome["update"]
+            if outcome["status"] == "updated":
+                st.session_state["last_unknown_rel_feedback"] = (
+                    f"Updated `relationship_type` on {upd['updated_count']} row(s) "
+                    f"in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_unknown_rel_warning"] = (
+                    f"Updated {upd['updated_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_unknown_rel_resolution_panel(
+    role: str,
+    snapshot: dict,
+    unknown_rel_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to fix UNKNOWN_RELATIONSHIP_TYPE or standardize NORMALIZED_RELATIONSHIP_TYPE typos."""
+    require_admin(role, "Fix Unknown Relationship Type")
+    teams = sorted({str(t).strip() for t in unknown_rel_issues["Team"].tolist() if str(t).strip()})
+    if not teams:
+        return
+
+    is_norm = mode == "normalized"
+    key_prefix = "norm_rel" if is_norm else "unknown_rel"
+    expander_title = (
+        f"Quick Action: Standardize Typo (NORMALIZED_RELATIONSHIP_TYPE) ({len(unknown_rel_issues)})"
+        if is_norm
+        else f"Quick Action: Fix UNKNOWN_RELATIONSHIP_TYPE ({len(unknown_rel_issues)})"
+    )
+    caption_text = (
+        "Standardize spelling variants (e.g. `Sabodinate` → `Subordinate`, `Perr` → `Peer`) directly in `master_evaluations`."
+        if is_norm
+        else (
+            "Automatically infers `relationship_type` in `master_evaluations` using: "
+            "**(1)** Subordinate (evaluator reports to employee) → "
+            "**(2)** Supervisor (evaluator is employee's supervisor) → "
+            "**(3)** Peer (otherwise)."
+        )
+    )
+
+    with st.expander(expander_title, expanded=(len(teams) == 1)):
+        st.caption(caption_text)
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox("Team", options=teams, key=f"{key_prefix}_team_sel")
+        team_emps = sorted({
+            str(e).strip()
+            for e in unknown_rel_issues[
+                unknown_rel_issues["Team"].astype(str).str.strip() == target_team
+            ]["Employee ID"].tolist()
+            if str(e).strip()
+        })
+        emp_scope = c2.selectbox(
+            "Employee Scope",
+            options=["All listed employees in team", *team_emps],
+            key=f"{key_prefix}_emp_sel",
+        )
+        target_emp = "" if emp_scope == "All listed employees in team" else emp_scope
+
+        if st.button("Load Live Preview from Google Sheet", key=f"{key_prefix}_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                with st.spinner(f"Inspecting `{target_team}` Google Sheet..."):
+                    prev = load_unknown_rel_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp or None,
+                        spreadsheet_id=sid_override,
+                        mode=mode,
+                    )
+                st.session_state[f"{key_prefix}_preview_state"] = {
+                    "team_name": target_team,
+                    "employee_id": target_emp,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_unknown_rel_error", None)
+            except Exception as error:
+                st.session_state["last_unknown_rel_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_unknown_rel_error"])
+
+        prev_state = st.session_state.get(f"{key_prefix}_preview_state")
+        if (
+            not isinstance(prev_state, dict)
+            or prev_state.get("team_name") != target_team
+            or prev_state.get("employee_id", "") != target_emp
+        ):
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if not rows:
+            st.success(f"No matching rows remaining in `{target_team}`.")
+            return
+
+        preview_table = pd.DataFrame([
+            {
+                "Sheet Row": r["sheet_row_number"],
+                "Employee ID": r.get("employee_user_id", ""),
+                "Evaluator ID": r.get("evaluator_user_id", ""),
+                "Current Value": r.get("relationship_type", "") or "(blank)",
+                "New Relationship Type": r.get("inferred_relationship_type", "Peer"),
+                "Detection Reason": r.get("inference_reason", ""),
+            }
+            for r in rows
+        ])
+        edited_df = st.data_editor(
+            preview_table,
+            width="stretch",
+            hide_index=True,
+            disabled=[c for c in preview_table.columns if c != "New Relationship Type"],
+            column_config={
+                "New Relationship Type": st.column_config.SelectboxColumn(
+                    "New Relationship Type",
+                    options=["Subordinate", "Supervisor", "Peer"],
+                    required=True,
+                ),
+            },
+            key=f"{key_prefix}_editor_{preview['fingerprint'][:8]}",
+        )
+
+        row_updates = [
+            {
+                "sheet_row_number": int(erow["Sheet Row"]),
+                "relationship_type": str(erow["New Relationship Type"]).strip(),
+            }
+            for _, erow in edited_df.iterrows()
+        ]
+        confirm_apply = st.checkbox(
+            f"I confirm updating `relationship_type` on {len(row_updates)} row(s) in `{target_team}`.",
+            key=f"{key_prefix}_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        btn_label = (
+            "Standardize Spelling & Refresh Team"
+            if is_norm
+            else "Apply Relationship Types & Refresh Team"
+        )
+        if st.button(
+            btn_label,
+            type="primary",
+            disabled=not confirm_apply,
+            key=f"{key_prefix}_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Updating {len(row_updates)} relationship_type cell(s) in '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_unknown_rel_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        row_updates=row_updates,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=target_emp or None,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                        mode=mode,
+                    )
+            except Exception as error:
+                st.session_state["last_unknown_rel_error"] = (
+                    f"Update failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_unknown_rel_error"])
+                return
+
+            st.session_state.pop(f"{key_prefix}_preview_state", None)
+            st.session_state.pop("last_unknown_rel_error", None)
+            upd = outcome["update"]
+            if outcome["status"] == "updated":
+                st.session_state["last_unknown_rel_feedback"] = (
+                    f"Updated `relationship_type` on {upd['updated_count']} row(s) "
+                    f"in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_unknown_rel_warning"] = (
                     f"Updated {upd['updated_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )

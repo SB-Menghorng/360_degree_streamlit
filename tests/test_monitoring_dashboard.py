@@ -619,6 +619,100 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_missing_status_resolution("viewer", snap, "Electrical", "ACTIVE", [2, 4], prev["fingerprint"])
 
+    def test_unknown_relationship_type_preview_infer_apply_stale_and_rbac(self):
+        from src.sheets_client import find_unknown_relationship_type_rows, fill_unknown_relationship_type_cells
+        from src.ui.tab_monitor import load_unknown_rel_preview, execute_unknown_rel_resolution
+
+        tm_values = [
+            ["user_id", "user_supervisor_id"],
+            ["KFP1-010", "G4A-100"],  # KFP1-010 reports to G4A-100
+            ["KFP1-011", "KFP1-010"],  # KFP1-011 reports to KFP1-010
+            ["KFP1-012", "G4A-100"],  # Peer of KFP1-010
+        ]
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year", "round"],
+            ["KFP1-010", "KFP1-011", "", "ACTIVE", "2026", "2"],        # row 2 -> Subordinate (KFP1-011 reports to KFP1-010)
+            ["KFP1-010", "G4A-100", "??", "ACTIVE", "2026", "2"],       # row 3 -> Supervisor (KFP1-010 reports to G4A-100)
+            ["KFP1-010", "KFP1-012", "", "ACTIVE", "2026", "2"],        # row 4 -> Peer (fallback)
+            ["KFP1-010", "KFP1-013", "Peer", "ACTIVE", "2026", "2"],    # row 5 -> valid, ignored
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "team_member" in url:
+                    resp.json.return_value = {"values": tm_values}
+                else:
+                    resp.json.return_value = {"values": me_values}
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_unknown_relationship_type_rows(mock_gc, "sid_ga")
+        self.assertEqual(prev["match_count"], 3)
+        self.assertEqual(prev["rel_col_letter"], "C")
+        inferred = [r["inferred_relationship_type"] for r in prev["rows"]]
+        self.assertEqual(inferred, ["Subordinate", "Supervisor", "Peer"])
+
+        updates = [
+            {"sheet_row_number": r["sheet_row_number"], "relationship_type": r["inferred_relationship_type"]}
+            for r in prev["rows"]
+        ]
+
+        # Stale fingerprint must block update
+        with self.assertRaises(ValueError):
+            fill_unknown_relationship_type_cells(
+                mock_gc,
+                "sid_ga",
+                row_updates=updates,
+                expected_fingerprint="stale_fp",
+            )
+
+        # Valid update writes Subordinate, Supervisor, Peer to column C
+        res = fill_unknown_relationship_type_cells(
+            mock_gc,
+            "sid_ga",
+            row_updates=updates,
+            expected_fingerprint=prev["fingerprint"],
+        )
+        self.assertEqual(res["updated_count"], 3)
+        self.assertEqual(
+            post_calls[-1]["data"],
+            [
+                {"range": "'master_evaluations'!C2", "values": [["Subordinate"]]},
+                {"range": "'master_evaluations'!C3", "values": [["Supervisor"]]},
+                {"range": "'master_evaluations'!C4", "values": [["Peer"]]},
+            ],
+        )
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "General Accounting", "Spreadsheet ID": "sid_ga"}])}}
+        with self.assertRaises(PermissionError):
+            load_unknown_rel_preview("viewer", snap, "General Accounting")
+        with self.assertRaises(PermissionError):
+            execute_unknown_rel_resolution("viewer", snap, "General Accounting", updates, prev["fingerprint"])
+
+        # Typo standardization mode ("normalized") e.g. 'Sabodinate' -> 'Subordinate'
+        me_values.append(["KFP1-013", "KFP1-014", "Sabodinate", "ACTIVE", "2026", "2"])
+        norm_prev = find_unknown_relationship_type_rows(mock_gc, "sid_fm", mode="normalized")
+        self.assertEqual(norm_prev["match_count"], 1)
+        self.assertEqual(norm_prev["rows"][0]["inferred_relationship_type"], "Subordinate")
+        norm_res = fill_unknown_relationship_type_cells(
+            mock_gc,
+            "sid_fm",
+            row_updates=[{"sheet_row_number": norm_prev["rows"][0]["sheet_row_number"], "relationship_type": "Subordinate"}],
+            expected_fingerprint=norm_prev["fingerprint"],
+            mode="normalized",
+        )
+        self.assertEqual(norm_res["updated_count"], 1)
+        self.assertEqual(post_calls[-1]["data"], [{"range": "'master_evaluations'!C6", "values": [["Subordinate"]]}])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):
