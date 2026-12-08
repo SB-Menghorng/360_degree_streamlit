@@ -697,9 +697,13 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
 
     if df_coll is None or df_u is None or df_m is None:
         st.info("Complete Step 1 (load checkpoints and collect team updates) before validating.")
-        if st.button("← Back to Step 1", key="tab2_step2_missing_back_btn"):
-            st.session_state["tab2_step"] = 1
-            st.rerun()
+        if st.session_state.get("nav_active_section") != "Data Processing":
+            if st.button("← Back to Step 1", key="tab2_step2_missing_back_btn"):
+                from src.workflow_state import navigate_to_section
+
+                st.session_state["tab2_step"] = 1
+                navigate_to_section("Collect Updates")
+                st.rerun()
         return
 
     with st.container(border=True):
@@ -800,20 +804,22 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
         if not errors and not warnings:
             st.success("Validation and reconciliation completed with zero errors or warnings.")
 
-    col_back, col_next, _ = st.columns([0.25, 0.3, 0.45])
-    if col_back.button("← Back to Collect", key="tab2_step2_back_btn"):
-        st.session_state["tab2_step"] = 1
-        if "nav_active_section" in st.session_state:
-            st.session_state["nav_active_section"] = "Collect Updates"
-        st.rerun()
-    if col_next.button(
-        "Next: Review Changes →",
-        key="tab2_step2_next_btn",
-        disabled=val_rec is None,
-    ):
-        st.session_state["tab2_step"] = 3
-        st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
-        st.rerun()
+    with st.container(horizontal=True):
+        if st.session_state.get("nav_active_section") != "Data Processing":
+            if st.button("← Back to Collect", key="tab2_step2_back_btn"):
+                from src.workflow_state import navigate_to_section
+
+                st.session_state["tab2_step"] = 1
+                navigate_to_section("Collect Updates")
+                st.rerun()
+        if st.button(
+            "Next: Review Changes →",
+            key="tab2_step2_next_btn",
+            disabled=val_rec is None,
+        ):
+            st.session_state["tab2_step"] = 3
+            st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
+            st.rerun()
 
 
 def _commit_staging_update(

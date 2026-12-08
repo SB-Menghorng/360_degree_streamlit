@@ -96,9 +96,14 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
     with tab_acc:
         _render_accounting_verification_panel(role, admin)
 
-    if st.button("Next: Export →", key="processing_next_export_btn", type="primary"):
-        navigate_to_section("Export")
-        st.rerun()
+    with st.container(horizontal=True):
+        if st.button("← Back to Collect Updates", key="processing_back_collect_btn"):
+            st.session_state["tab2_step"] = 1
+            navigate_to_section("Collect Updates")
+            st.rerun()
+        if st.button("Next: Export →", key="processing_next_export_btn", type="primary"):
+            navigate_to_section("Export")
+            st.rerun()
 
 
 def _render_accounting_verification_panel(role: str | None, admin: bool) -> None:
