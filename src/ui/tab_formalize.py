@@ -7,23 +7,46 @@ import pandas as pd
 import streamlit as st
 
 from src.config import (
+    CHECKPOINT_MASTER_TAB,
+    CHECKPOINT_SPREADSHEET_ID,
+    CHECKPOINT_USERS_TAB,
     CHECKPOINTS_DIR,
+    COLLECTED_CACHE_SPREADSHEET_ID,
+    COLLECTED_CACHE_WORKSHEET_NAME,
+    DEFAULT_EVALUATION_YEAR,
     FINAL_MASTER_SPREADSHEET_ID,
     FINAL_MASTER_WORKSHEET_GID,
     REPORT_SPREADSHEET_ID,
+    TARGET_SPREADSHEET_ID,
 )
 from src.formalize_dashboard import (
+    STAGING_EDITABLE_COLUMNS,
+    apply_incomplete_evaluation_autofill,
+    apply_relationship_typo_fixes,
+    apply_staging_category_deletion,
+    apply_staging_duplicate_resolution,
+    apply_staging_manual_edits,
+    apply_wrong_team_resolution,
     assert_admin_role,
     collect_teams_with_progress,
+    commit_staging_changes_and_revalidate,
     compute_preview_source_hash,
     compute_reconcile_input_hash,
     evaluate_step4_readiness,
     execute_protected_master_sync,
     load_checkpoints_from_local,
+    load_checkpoints_from_sheets,
     load_checkpoints_from_uploads,
+    load_collected_teams_from_sheet,
     prepare_master_export_preview,
+    preview_incomplete_evaluation_autofill,
+    preview_relationship_typo_fixes,
+    preview_staging_category_deletion,
+    preview_staging_duplicate_resolution,
+    preview_wrong_team_groups,
     retry_execution_reports,
     run_formalize_validation_and_reconciliation,
+    save_collected_teams_to_sheet,
 )
 from src.monitoring_dashboard import get_dashboard_setting
 from src.registry import load_spreadsheet_registry
@@ -53,6 +76,21 @@ _VALIDATION_ISSUE_SPECS = [
     ("wrong_team_records", "Wrong Team Assignment", "WARNING"),
     ("incomplete_evaluations", "Incomplete Evaluation", "WARNING"),
 ]
+
+_VALIDATION_ISSUE_HELP = {
+    "missing_employee_id": "**Missing Employee ID (BLOCKING):** `employee_user_id` is blank. Fill in the employee's ID or delete the row.",
+    "missing_evaluator_id": "**Missing Evaluator ID (BLOCKING):** `evaluator_user_id` is blank. Fill in the evaluator's ID or delete the row.",
+    "unknown_user_ids": "**Unknown / Invalid User ID (BLOCKING):** `employee_user_id` or `evaluator_user_id` is not in `standardized_users` (or shows `Invalid ID`). Fix the ID or delete the row.",
+    "self_evaluations": "**Self Evaluation (BLOCKING):** `employee_user_id` equals `evaluator_user_id`. Assign the correct evaluator or delete the row.",
+    "invalid_relationships": "**Invalid Relationship Type (BLOCKING):** `relationship_type` must be `Peer`, `Supervisor`, or `Subordinate`. Use the suggested typo fix above or edit manually.",
+    "duplicate_records": "**Duplicate Record (WARNING):** Multiple rows share the same `(employee_user_id, evaluator_user_id, relationship_type)`. Use **Resolve Duplicate Records** above to keep 1 canonical row.",
+    "wrong_team_records": (
+        "**Wrong Team Assignment (WARNING):** The employee (`employee_user_id`) belongs to a different **Expected Team** "
+        "in `standardized_users` than the **Submitted Team Sheet (`_source_team`)** (e.g., team transfer or cross-team submission). "
+        "Compare `expected_team` vs. `_source_team` below — keep if valid, or delete if submitted by the wrong team."
+    ),
+    "incomplete_evaluations": "**Incomplete Evaluation (WARNING):** `relationship_type`, `status`, or `year` is blank. Fill in the missing fields if needed.",
+}
 
 _STEP_TITLES = {
     1: "1. Collect Updates",
@@ -88,6 +126,10 @@ def init_formalize_wizard_state() -> None:
     st.session_state.setdefault("tab2_include_conflicted_baseline", False)
     st.session_state.setdefault("tab2_review_category", REVIEW_CATEGORIES[0])
     st.session_state.setdefault("tab2_review_search", "")
+    st.session_state.setdefault("tab2_staging_audit_log", [])
+    st.session_state.setdefault("tab2_staging_feedback", "")
+    st.session_state.setdefault("tab2_staging_error", "")
+    st.session_state.setdefault("tab2_durable_cache_auto_save", True)
 
 
 def invalidate_from_reconciliation() -> None:
@@ -303,21 +345,50 @@ def _render_step_navigation_bar() -> None:
 def _render_step_1_collect(role: str | None) -> None:
     st.markdown("### Step 1 — Collect Updates")
     avail = check_local_checkpoints_availability(CHECKPOINTS_DIR)
+    default_cp_sid = str(
+        get_dashboard_setting("CHECKPOINT_SPREADSHEET_ID", CHECKPOINT_SPREADSHEET_ID)
+        or get_dashboard_setting("TARGET_SPREADSHEET_ID", TARGET_SPREADSHEET_ID)
+    ).strip()
+    default_users_tab = str(
+        get_dashboard_setting("CHECKPOINT_USERS_TAB", CHECKPOINT_USERS_TAB) or "user"
+    ).strip()
+    default_master_tab = str(
+        get_dashboard_setting("CHECKPOINT_MASTER_TAB", CHECKPOINT_MASTER_TAB) or "master_evaluations"
+    ).strip()
 
-    # Auto-load local checkpoints when both files are available and not yet loaded
+    st.session_state.setdefault("tab2_cp_sheet_id", default_cp_sid)
+    st.session_state.setdefault("tab2_cp_users_tab", default_users_tab)
+    st.session_state.setdefault("tab2_cp_master_tab", default_master_tab)
+
+    # Auto-load local checkpoints when available; otherwise auto-load from configured Google Sheet
     if (
-        avail["available"]
-        and st.session_state.get("tab2_df_users") is None
+        st.session_state.get("tab2_df_users") is None
         and st.session_state.get("tab2_df_master_baseline") is None
         and not st.session_state.get("tab2_checkpoint_error")
     ):
-        try:
-            df_u, df_m = load_checkpoints_from_local(CHECKPOINTS_DIR)
-            st.session_state["tab2_df_users"] = df_u
-            st.session_state["tab2_df_master_baseline"] = df_m
-            st.session_state["tab2_checkpoint_source"] = f"local ({CHECKPOINTS_DIR})"
-        except Exception as exc:
-            st.session_state["tab2_checkpoint_error"] = str(exc)
+        if avail["available"]:
+            try:
+                df_u, df_m = load_checkpoints_from_local(CHECKPOINTS_DIR)
+                st.session_state["tab2_df_users"] = df_u
+                st.session_state["tab2_df_master_baseline"] = df_m
+                st.session_state["tab2_checkpoint_source"] = f"local ({CHECKPOINTS_DIR})"
+            except Exception as exc:
+                st.session_state["tab2_checkpoint_error"] = str(exc)
+        elif st.session_state.get("tab2_cp_sheet_id"):
+            try:
+                sid = st.session_state["tab2_cp_sheet_id"]
+                u_tab = st.session_state["tab2_cp_users_tab"]
+                m_tab = st.session_state["tab2_cp_master_tab"]
+                df_u, df_m = load_checkpoints_from_sheets(
+                    spreadsheet_id=sid,
+                    users_tab=u_tab,
+                    master_tab=m_tab,
+                )
+                st.session_state["tab2_df_users"] = df_u
+                st.session_state["tab2_df_master_baseline"] = df_m
+                st.session_state["tab2_checkpoint_source"] = f"Google Sheet ({sid}: {u_tab}, {m_tab})"
+            except Exception as exc:
+                st.session_state["tab2_checkpoint_error"] = str(exc)
 
     missing_local = [
         name
@@ -329,7 +400,7 @@ def _render_step_1_collect(role: str | None) -> None:
     ]
 
     with st.container(border=True):
-        st.markdown("**1A. Baseline Checkpoints (`standardized_users.csv` & `master_relationships.csv`)**")
+        st.markdown("**1A. Baseline Checkpoints (`standardized_users` & `master_relationships`)**")
         if avail["available"]:
             st.success(f"Local checkpoints available in `{CHECKPOINTS_DIR}`.")
             if st.button("Reload Local Checkpoints", key="tab2_load_local_cp_btn"):
@@ -348,10 +419,44 @@ def _render_step_1_collect(role: str | None) -> None:
             st.warning(
                 f"Missing local checkpoint file(s) in `{CHECKPOINTS_DIR}`: "
                 f"`{', '.join(missing_local)}`. "
-                "Generate them via `notebooks/01_process_and_distribute.ipynb` or upload both CSVs below."
+                "Using configurable Google Sheet baseline or upload both CSVs below."
             )
 
-            with st.expander("Upload Checkpoint CSVs", expanded=True):
+        with st.expander("Google Sheet Checkpoint Source (Configurable)", expanded=(not avail["available"])):
+            gs1, gs2, gs3 = st.columns([2.0, 1.0, 1.0])
+            cfg_sid = gs1.text_input(
+                "Checkpoint Spreadsheet ID",
+                key="tab2_cp_sheet_id",
+            ).strip()
+            cfg_users_tab = gs2.text_input(
+                "Users Tab",
+                key="tab2_cp_users_tab",
+            ).strip()
+            cfg_master_tab = gs3.text_input(
+                "Master Evaluations Tab",
+                key="tab2_cp_master_tab",
+            ).strip()
+            if st.button("Load / Reload from Google Sheet", key="tab2_load_sheet_cp_btn"):
+                assert_admin_role(role, "load checkpoints from Google Sheet")
+                try:
+                    df_u, df_m = load_checkpoints_from_sheets(
+                        spreadsheet_id=cfg_sid,
+                        users_tab=cfg_users_tab,
+                        master_tab=cfg_master_tab,
+                    )
+                    st.session_state["tab2_df_users"] = df_u
+                    st.session_state["tab2_df_master_baseline"] = df_m
+                    st.session_state["tab2_checkpoint_source"] = (
+                        f"Google Sheet ({cfg_sid}: {cfg_users_tab}, {cfg_master_tab})"
+                    )
+                    st.session_state["tab2_checkpoint_error"] = ""
+                    invalidate_from_checkpoints()
+                    st.rerun()
+                except Exception as exc:
+                    _clear_checkpoint_state(str(exc))
+
+        if not avail["available"]:
+            with st.expander("Upload Checkpoint CSVs (Fallback)", expanded=False):
                 col_u, col_m = st.columns(2)
                 with col_u:
                     users_upload = st.file_uploader(
@@ -416,9 +521,91 @@ def _render_step_1_collect(role: str | None) -> None:
             st.session_state.get("tab2_df_users") is not None
             and st.session_state.get("tab2_df_master_baseline") is not None
         )
+
+        default_cache_sid = str(
+            get_dashboard_setting("COLLECTED_CACHE_SPREADSHEET_ID", COLLECTED_CACHE_SPREADSHEET_ID)
+            or get_dashboard_setting("TARGET_SPREADSHEET_ID", TARGET_SPREADSHEET_ID)
+        ).strip()
+        default_cache_ws = str(
+            get_dashboard_setting("COLLECTED_CACHE_WORKSHEET_NAME", COLLECTED_CACHE_WORKSHEET_NAME)
+            or "collected_team_updates"
+        ).strip()
+
+        st.session_state.setdefault("tab2_coll_cache_sheet_id", default_cache_sid)
+        st.session_state.setdefault("tab2_coll_cache_ws_name", default_cache_ws)
+        st.session_state.setdefault("tab2_coll_recollect_mode", False)
+        st.session_state.setdefault("tab2_coll_auto_save", True)
+
+        # Auto-load existing cached worksheet unless user enabled re-collecting
+        if (
+            checkpoints_ready
+            and bool(registry)
+            and st.session_state.get("tab2_df_collected") is None
+            and not st.session_state.get("tab2_coll_recollect_mode")
+            and not st.session_state.get("tab2_coll_cache_checked")
+            and st.session_state.get("tab2_coll_cache_sheet_id")
+        ):
+            st.session_state["tab2_coll_cache_checked"] = True
+            try:
+                cached_df = load_collected_teams_from_sheet(
+                    spreadsheet_id=st.session_state["tab2_coll_cache_sheet_id"],
+                    worksheet_name=st.session_state["tab2_coll_cache_ws_name"],
+                )
+                if cached_df is not None and not cached_df.empty:
+                    st.session_state["tab2_df_collected"] = cached_df
+                    st.session_state["tab2_collection_errors"] = []
+                    st.session_state["tab2_last_collected_at"] = (
+                        f"Google Sheet ({st.session_state['tab2_coll_cache_ws_name']})"
+                    )
+                    st.session_state["tab2_registry"] = registry
+                    invalidate_from_collection()
+            except Exception as exc:
+                st.warning(f"Could not auto-load cached worksheet '{st.session_state['tab2_coll_cache_ws_name']}': {exc}")
+
+        with st.expander("Google Sheet Collection Cache (Configurable)", expanded=False):
+            c_sid, c_ws = st.columns([2.0, 1.2])
+            cfg_cache_sid = c_sid.text_input(
+                "Target Spreadsheet ID",
+                key="tab2_coll_cache_sheet_id",
+            ).strip()
+            cfg_cache_ws = c_ws.text_input(
+                "Worksheet Name",
+                key="tab2_coll_cache_ws_name",
+            ).strip()
+            recollect_enabled = st.checkbox(
+                "Re-collect from all team sheets (ignore cached worksheet)",
+                key="tab2_coll_recollect_mode",
+            )
+            auto_save_cache = st.checkbox(
+                "Save collected rows to Google Sheet after collecting",
+                key="tab2_coll_auto_save",
+            )
+            if st.button(
+                "Load Existing from Google Sheet",
+                key="tab2_load_cached_coll_btn",
+                disabled=not (checkpoints_ready and bool(registry) and bool(cfg_cache_sid) and bool(cfg_cache_ws)),
+            ):
+                assert_admin_role(role, "load cached collected updates")
+                try:
+                    cached_df = load_collected_teams_from_sheet(
+                        spreadsheet_id=cfg_cache_sid,
+                        worksheet_name=cfg_cache_ws,
+                    )
+                    if cached_df is None or cached_df.empty:
+                        st.warning(f"No cached rows found in worksheet '{cfg_cache_ws}'. Click Collect Team Updates.")
+                    else:
+                        st.session_state["tab2_df_collected"] = cached_df
+                        st.session_state["tab2_collection_errors"] = []
+                        st.session_state["tab2_last_collected_at"] = f"Google Sheet ({cfg_cache_ws})"
+                        st.session_state["tab2_registry"] = registry
+                        invalidate_from_collection()
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Failed to load cached worksheet '{cfg_cache_ws}': {exc}")
+
         collect_label = (
             "Re-collect Team Updates"
-            if st.session_state.get("tab2_df_collected") is not None
+            if (st.session_state.get("tab2_df_collected") is not None or recollect_enabled)
             else "Collect Team Updates"
         )
 
@@ -450,8 +637,20 @@ def _render_step_1_collect(role: str | None) -> None:
                     st.session_state["tab2_last_collected_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     st.session_state["tab2_registry"] = registry
                     invalidate_from_collection()
+                    cache_note = ""
+                    if auto_save_cache and not df_collected.empty and cfg_cache_sid and cfg_cache_ws:
+                        try:
+                            saved = save_collected_teams_to_sheet(
+                                df_collected=df_collected,
+                                spreadsheet_id=cfg_cache_sid,
+                                worksheet_name=cfg_cache_ws,
+                                gc=gc,
+                            )
+                            cache_note = f" Saved {saved['rows_written']} rows to '{cfg_cache_ws}'."
+                        except Exception as cache_exc:
+                            st.warning(f"Collected rows in memory, but saving to '{cfg_cache_ws}' failed: {cache_exc}")
                     status.update(
-                        label=f"Collection finished: {len(df_collected)} rows, {len(errors)} error(s).",
+                        label=f"Collection finished: {len(df_collected)} rows, {len(errors)} error(s).{cache_note}",
                         state="complete" if not errors else "error",
                         expanded=bool(errors),
                     )
@@ -498,18 +697,52 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
             st.rerun()
         return
 
+    with st.container(border=True):
+        st.caption(
+            f"Ready to analyze **{len(df_coll):,}** collected team row(s) against "
+            f"**{len(df_m):,}** baseline relationship(s) and **{len(df_u):,}** standardized user(s). "
+            "This step is **read-only** and will not modify any Google Sheet."
+        )
+        col_val, col_rec = st.columns(2)
+        with col_val:
+            st.markdown(
+                "**1. What Validation Checks**\n"
+                "- Missing `employee_user_id` or `evaluator_user_id`\n"
+                "- Unknown IDs not present in `standardized_users`\n"
+                "- Self-evaluations (`employee == evaluator`)\n"
+                "- Invalid `relationship_type` or duplicate rows\n"
+                "- Cross-team ownership mismatches"
+            )
+        with col_rec:
+            st.markdown(
+                "**2. What Reconciliation Does**\n"
+                "- Compares team updates against baseline relationships\n"
+                "- Separates **Clean/Valid** updates from **Rejected** rows\n"
+                "- Flags **Conflicts** when multiple teams edit the same pair\n"
+                "- Tracks **Unreturned** baseline pairs missing from team sheets\n"
+                "- Builds the final candidate dataset for Step 3 review"
+            )
+
     with st.expander("Reconciliation Options (Defaults Preserved)", expanded=False):
         st.checkbox(
             "Include unreturned baseline records",
             value=bool(st.session_state.get("tab2_include_unreturned", False)),
             key="tab2_widget_include_unreturned",
             on_change=_sync_reconcile_options_from_widgets,
+            help=(
+                "Keep baseline relationships that were not returned by any team sheet "
+                "in the reconciled output (off by default)."
+            ),
         )
         st.checkbox(
             "Preserve conflicted baseline records",
             value=bool(st.session_state.get("tab2_include_conflicted_baseline", False)),
             key="tab2_widget_include_conflicted_baseline",
             on_change=_sync_reconcile_options_from_widgets,
+            help=(
+                "When multiple teams submit conflicting updates for the same pair, "
+                "keep the original baseline record instead of excluding it (off by default)."
+            ),
         )
 
     if st.button("Run Validation & Reconciliation", key="tab2_run_reconcile_btn", type="primary"):
@@ -575,7 +808,427 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
         st.rerun()
 
 
-def _render_step_3_review() -> None:
+def _commit_staging_update(
+    role: str | None,
+    df_candidate: pd.DataFrame,
+    action_label: str,
+    action_details: str,
+    df_candidate_users: pd.DataFrame | None = None,
+) -> None:
+    """Commit staging dataset change atomically, re-validate, and update session state."""
+    assert_admin_role(role, action_label)
+    df_orig = st.session_state.get("tab2_df_collected")
+    df_u = df_candidate_users if df_candidate_users is not None else st.session_state.get("tab2_df_users")
+    df_m = st.session_state.get("tab2_df_master_baseline")
+    save_cache = bool(
+        st.session_state.get(
+            "tab2_step3_save_cache",
+            st.session_state.get("tab2_durable_cache_auto_save", True),
+        )
+    )
+    cache_sid = str(
+        st.session_state.get("tab2_coll_cache_sheet_id")
+        or get_dashboard_setting("COLLECTED_CACHE_SPREADSHEET_ID", COLLECTED_CACHE_SPREADSHEET_ID)
+        or get_dashboard_setting("TARGET_SPREADSHEET_ID", TARGET_SPREADSHEET_ID)
+    ).strip()
+    cache_ws = str(
+        st.session_state.get("tab2_coll_cache_ws_name")
+        or get_dashboard_setting("COLLECTED_CACHE_WORKSHEET_NAME", COLLECTED_CACHE_WORKSHEET_NAME)
+        or "collected_team_updates"
+    ).strip()
+
+    try:
+        res = commit_staging_changes_and_revalidate(
+            role=role,
+            df_original_collected=df_orig,
+            df_candidate_collected=df_candidate,
+            df_users=df_u,
+            df_master_baseline=df_m,
+            action_label=action_label,
+            action_details=action_details,
+            include_unreturned=bool(st.session_state.get("tab2_include_unreturned", False)),
+            include_conflicted_baseline=bool(st.session_state.get("tab2_include_conflicted_baseline", False)),
+            save_to_cache=save_cache,
+            cache_spreadsheet_id=cache_sid,
+            cache_worksheet_name=cache_ws or "collected_team_updates",
+        )
+    except Exception as error:
+        st.session_state["tab2_staging_error"] = f"{action_label} failed: {error}"
+        st.session_state["tab2_staging_feedback"] = ""
+        st.error(st.session_state["tab2_staging_error"])
+        return
+
+    st.session_state["tab2_df_collected"] = res["df_collected"]
+    if res.get("df_users") is not None:
+        st.session_state["tab2_df_users"] = res["df_users"]
+    st.session_state["tab2_validation_reconcile"] = res["validation_reconcile"]
+    st.session_state["tab2_reconcile_input_hash"] = res["reconcile_input_hash"]
+    st.session_state["tab2_ack_conflicts"] = False
+    st.session_state["tab2_ack_rejected"] = False
+    invalidate_from_reconciliation()
+
+    audit_log = list(st.session_state.get("tab2_staging_audit_log", []))
+    audit_log.append(res["audit_entry"])
+    st.session_state["tab2_staging_audit_log"] = audit_log
+    st.session_state["_reset_step3_confirms"] = True
+    st.session_state["tab2_staging_error"] = ""
+    entry = res["audit_entry"]
+    cache_msg = f" Saved to `{cache_ws}`." if entry["cache_saved"] else ""
+    st.session_state["tab2_staging_feedback"] = (
+        f"{action_label}: {entry['before_rows']} → {entry['after_rows']} row(s). "
+        f"Blocking errors remaining: {entry['blocking_errors_after']}.{cache_msg}"
+    )
+    st.rerun()
+
+
+def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
+    """Render Admin-only hybrid staging resolution controls (quick actions + inline editor)."""
+    if role != "admin":
+        return
+    if st.session_state.pop("_reset_step3_confirms", False):
+        st.session_state["tab2_dedup_confirm"] = False
+        st.session_state["tab2_cat_del_confirm"] = False
+        st.session_state["tab2_rel_fix_confirm"] = False
+        st.session_state["tab2_wrong_team_confirm"] = False
+        st.session_state["tab2_incomp_confirm"] = False
+    df_collected = st.session_state.get("tab2_df_collected")
+    if df_collected is None or df_collected.empty:
+        return
+
+    validation = val_rec.get("validation", {})
+    dup_plan = preview_staging_duplicate_resolution(df_collected, validation)
+
+    active_specs = [
+        (key, label, sev)
+        for key, label, sev in _VALIDATION_ISSUE_SPECS
+        if isinstance(validation.get(key), pd.DataFrame) and not validation[key].empty
+    ]
+    if not active_specs:
+        return
+
+    with st.expander("Quick Actions — Staging Cleanup (Does Not Modify Source Team Sheets)", expanded=True):
+        c_save, c_btn = st.columns([0.7, 0.3])
+        save_to_cache_checked = c_save.checkbox(
+            "Save changes to Google Sheet cache (`collected_team_updates`) on apply",
+            value=bool(st.session_state.get("tab2_durable_cache_auto_save", True)),
+            key="tab2_step3_save_cache",
+            on_change=lambda: st.session_state.__setitem__(
+                "tab2_durable_cache_auto_save",
+                bool(st.session_state.get("tab2_step3_save_cache", True)),
+            ),
+        )
+        cache_sid_now = str(
+            st.session_state.get("tab2_coll_cache_sheet_id")
+            or get_dashboard_setting("COLLECTED_CACHE_SPREADSHEET_ID", COLLECTED_CACHE_SPREADSHEET_ID)
+            or get_dashboard_setting("TARGET_SPREADSHEET_ID", TARGET_SPREADSHEET_ID)
+        ).strip()
+        cache_ws_now = str(
+            st.session_state.get("tab2_coll_cache_ws_name")
+            or get_dashboard_setting("COLLECTED_CACHE_WORKSHEET_NAME", COLLECTED_CACHE_WORKSHEET_NAME)
+            or "collected_team_updates"
+        ).strip()
+        if c_btn.button(
+            "Save Staging to Sheet Now",
+            disabled=not (bool(cache_sid_now) and bool(cache_ws_now) and save_to_cache_checked),
+            key="tab2_step3_save_now_btn",
+        ):
+            _commit_staging_update(
+                role=role,
+                df_candidate=df_collected,
+                action_label="Save Staging to Cache",
+                action_details=f"Persisted {len(df_collected)} row(s) to '{cache_ws_now}'.",
+            )
+        q1, q2 = st.columns(2)
+        with q1:
+            st.markdown("**1. Resolve Duplicate Records**")
+            if dup_plan["drop_count"] == 0:
+                st.caption("No duplicate records found.")
+            else:
+                st.caption(
+                    f"Found **{dup_plan['group_count']}** duplicate group(s): "
+                    f"will keep **{dup_plan['keep_count']}** canonical row(s) and remove **{dup_plan['drop_count']}** duplicate(s)."
+                )
+                with st.expander("Preview Keep vs. Delete", expanded=False):
+                    st.dataframe(dup_plan["preview_df"], width="stretch", hide_index=True)
+                dedup_ok = st.checkbox(
+                    f"Confirm removing {dup_plan['drop_count']} duplicate row(s) from staging",
+                    key="tab2_dedup_confirm",
+                )
+                if st.button(
+                    "Deduplicate & Re-Validate",
+                    type="primary",
+                    disabled=not dedup_ok,
+                    key="tab2_dedup_apply_btn",
+                ):
+                    df_cand = apply_staging_duplicate_resolution(df_collected, dup_plan["drop_indices"])
+                    _commit_staging_update(
+                        role=role,
+                        df_candidate=df_cand,
+                        action_label="Deduplicate Staging Records",
+                        action_details=f"Kept {dup_plan['keep_count']}, removed {dup_plan['drop_count']} duplicate(s).",
+                    )
+
+        with q2:
+            st.markdown("**2. Bulk Delete by Issue Category**")
+            cat_labels = [f"{label} ({sev}) — {len(validation[key])} row(s)" for key, label, sev in active_specs]
+            sel_cat_label = st.selectbox(
+                "Issue Category to Delete",
+                options=cat_labels,
+                index=0,
+                key="tab2_cat_del_select",
+            )
+            sel_key, sel_name, _ = active_specs[cat_labels.index(sel_cat_label)]
+            del_plan = preview_staging_category_deletion(df_collected, validation, sel_key)
+            cat_ok = st.checkbox(
+                f"Confirm deleting {del_plan['delete_count']} '{sel_name}' row(s) from staging",
+                key="tab2_cat_del_confirm",
+            )
+            if st.button(
+                "Delete Matching Rows & Re-Validate",
+                disabled=not cat_ok or del_plan["delete_count"] == 0,
+                key="tab2_cat_del_apply_btn",
+            ):
+                df_cand = apply_staging_category_deletion(df_collected, del_plan["target_indices"])
+                _commit_staging_update(
+                    role=role,
+                    df_candidate=df_cand,
+                    action_label=f"Bulk Delete ({sel_name})",
+                    action_details=f"Deleted {del_plan['delete_count']} row(s) in '{sel_key}'.",
+                )
+
+        rel_fix_plan = preview_relationship_typo_fixes(df_collected, validation)
+        if rel_fix_plan["fixable_count"] > 0:
+            st.divider()
+            st.markdown("**3. Fix Relationship Type Typos (Suggested)**")
+            st.caption(
+                f"Detected **{rel_fix_plan['fixable_count']}** row(s) with recognizable spelling/case typos "
+                "(e.g., `peer` → `Peer`, `Suppervisor` → `Supervisor`, `Sabodinate` → `Subordinate`)."
+            )
+            with st.expander("Preview Suggested Typo Fixes", expanded=False):
+                st.dataframe(rel_fix_plan["preview_df"], width="stretch", hide_index=True)
+            rel_fix_ok = st.checkbox(
+                f"Confirm applying {rel_fix_plan['fixable_count']} suggested relationship_type fix(es) in staging",
+                key="tab2_rel_fix_confirm",
+            )
+            if st.button(
+                "Apply Suggested Relationship Fixes & Re-Validate",
+                type="primary",
+                disabled=not rel_fix_ok,
+                key="tab2_rel_fix_apply_btn",
+            ):
+                df_cand = apply_relationship_typo_fixes(df_collected, rel_fix_plan["updates"])
+                _commit_staging_update(
+                    role=role,
+                    df_candidate=df_cand,
+                    action_label="Fix Relationship Type Typos",
+                    action_details=f"Normalized {rel_fix_plan['fixable_count']} relationship_type typo(s).",
+                )
+
+        df_u_curr = st.session_state.get("tab2_df_users")
+        wt_groups = preview_wrong_team_groups(df_collected, df_u_curr, validation)
+        if wt_groups:
+            st.divider()
+            st.markdown("**4. Resolve Wrong Team Assignment (Select Team)**")
+            wt_labels = [
+                f"All Wrong-Team Employees ({sum(g['row_count'] for g in wt_groups)} row(s))"
+            ] + [
+                f"{g['employee_user_id']}: {g['expected_team']} vs. {g['source_team']} ({g['row_count']} row(s))"
+                for g in wt_groups
+            ]
+            sel_wt = st.selectbox(
+                "Target Employee / Team Pair",
+                options=wt_labels,
+                index=0,
+                key="tab2_wrong_team_group_select",
+            )
+            wt_idx = wt_labels.index(sel_wt)
+            if wt_idx == 0:
+                wt_target_indices = [i for g in wt_groups for i in g["indices"]]
+                exp_label = "each employee's Expected Team"
+                src_label = "each row's Submitted Team"
+            else:
+                grp = wt_groups[wt_idx - 1]
+                wt_target_indices = grp["indices"]
+                exp_label = grp["expected_team"]
+                src_label = grp["source_team"]
+
+            strategy_labels = {
+                "use_expected_team": f"Assign to Expected Team ({exp_label}) & remove other team's rows",
+                "use_source_team": f"Assign to Submitted Team ({src_label}) & remove other team's rows",
+                "delete_rows": f"Delete Wrong-Team Rows Only ({len(wt_target_indices)} row(s))",
+            }
+            chosen_strategy = st.radio(
+                "Resolution Choice",
+                options=list(strategy_labels.keys()),
+                format_func=lambda k: strategy_labels[k],
+                key="tab2_wrong_team_strategy",
+            )
+            wt_ok = st.checkbox(
+                f"Confirm applying '{chosen_strategy}' to {len(wt_target_indices)} row(s)",
+                key="tab2_wrong_team_confirm",
+            )
+            if st.button(
+                "Apply Team Resolution & Re-Validate",
+                type="primary",
+                disabled=not wt_ok,
+                key="tab2_wrong_team_apply_btn",
+            ):
+                df_cand_coll, df_cand_users = apply_wrong_team_resolution(
+                    df_collected=df_collected,
+                    df_users=df_u_curr,
+                    target_indices=wt_target_indices,
+                    strategy=chosen_strategy,
+                )
+                _commit_staging_update(
+                    role=role,
+                    df_candidate=df_cand_coll,
+                    df_candidate_users=df_cand_users,
+                    action_label=f"Resolve Wrong Team ({chosen_strategy})",
+                    action_details=f"Applied '{chosen_strategy}' on {len(wt_target_indices)} row(s).",
+                )
+
+        inc_df = validation.get("incomplete_evaluations")
+        if isinstance(inc_df, pd.DataFrame) and not inc_df.empty:
+            st.divider()
+            st.markdown("**5. Auto-Fill Incomplete Evaluations (Suggested)**")
+            ic1, ic2 = st.columns(2)
+            inc_year = ic1.text_input(
+                "Default Year",
+                value=str(DEFAULT_EVALUATION_YEAR),
+                key="tab2_incomp_year_input",
+            ).strip()
+            inc_status = ic2.text_input(
+                "Default Status",
+                value="ACTIVE",
+                key="tab2_incomp_status_input",
+            ).strip()
+            inc_plan = preview_incomplete_evaluation_autofill(
+                df_collected=df_collected,
+                df_users=df_u_curr,
+                validation_report=validation,
+                default_year=inc_year,
+                default_status=inc_status,
+            )
+            if inc_plan["fixable_count"] == 0:
+                st.caption("No auto-fillable fields found for remaining incomplete evaluations.")
+            else:
+                st.caption(
+                    f"Will auto-fill **{inc_plan['fixable_count']}** incomplete row(s): "
+                    "`relationship_type` (`Supervisor` / `Subordinate` from user hierarchy, otherwise `Peer`), "
+                    f"`year` (`{inc_year}`), `status` (`{inc_status}`), and `strength` (`1`) — only where currently blank."
+                )
+                with st.expander("Preview Suggested Auto-Fill", expanded=False):
+                    st.dataframe(inc_plan["preview_df"], width="stretch", hide_index=True)
+                inc_ok = st.checkbox(
+                    f"Confirm auto-filling {inc_plan['fixable_count']} incomplete evaluation row(s) in staging",
+                    key="tab2_incomp_confirm",
+                )
+                if st.button(
+                    "Apply Auto-Fill & Re-Validate",
+                    type="primary",
+                    disabled=not inc_ok,
+                    key="tab2_incomp_apply_btn",
+                ):
+                    df_cand = apply_incomplete_evaluation_autofill(df_collected, inc_plan["updates"])
+                    _commit_staging_update(
+                        role=role,
+                        df_candidate=df_cand,
+                        action_label="Auto-Fill Incomplete Evaluations",
+                        action_details=f"Auto-filled {inc_plan['fixable_count']} row(s) (year='{inc_year}', status='{inc_status}').",
+                    )
+
+    with st.expander("Inline Issue Editor (Manual Fix / Delete Individual Rows)", expanded=False):
+        edit_labels = ["All Active Issues"] + [f"{label} ({sev})" for _, label, sev in active_specs]
+        sel_edit_label = st.selectbox(
+            "Filter Editor by Issue Category",
+            options=edit_labels,
+            index=0,
+            key="tab2_editor_cat_filter",
+        )
+        if sel_edit_label == "All Active Issues":
+            chosen_key = ""
+            target_indices = []
+            seen_idx = set()
+            for key, _, _ in active_specs:
+                for idx in validation[key].index:
+                    if idx in df_collected.index and idx not in seen_idx:
+                        seen_idx.add(idx)
+                        target_indices.append(idx)
+        else:
+            sel_idx = edit_labels.index(sel_edit_label) - 1
+            chosen_key = active_specs[sel_idx][0]
+            target_indices = [idx for idx in validation[chosen_key].index if idx in df_collected.index]
+
+        if chosen_key and chosen_key in _VALIDATION_ISSUE_HELP:
+            st.info(_VALIDATION_ISSUE_HELP[chosen_key])
+
+        if not target_indices:
+            st.info("No matching rows to edit.")
+            return
+
+        max_editor_rows = 200
+        if len(target_indices) > max_editor_rows:
+            st.caption(
+                f"Showing first {max_editor_rows} of {len(target_indices)} matching row(s) in the inline editor. "
+                "Use Quick Actions above for bulk cleanup."
+            )
+            target_indices = target_indices[:max_editor_rows]
+
+        edit_base = df_collected.loc[target_indices].copy()
+        display_cols = [c for c in STAGING_EDITABLE_COLUMNS if c in edit_base.columns] + [
+            c for c in ("_source_team", "_source_spreadsheet_id", "_source_row_number") if c in edit_base.columns
+        ]
+        editor_df = edit_base[display_cols].copy()
+        if chosen_key in ("wrong_team_records", ""):
+            df_u = st.session_state.get("tab2_df_users")
+            if isinstance(df_u, pd.DataFrame) and not df_u.empty and "user_id" in df_u.columns and "team" in df_u.columns:
+                team_map = (
+                    df_u.assign(
+                        _uid=df_u["user_id"].astype(str).str.strip(),
+                        _team=df_u["team"].astype(str).str.strip(),
+                    )
+                    .drop_duplicates(subset=["_uid"])
+                    .set_index("_uid")["_team"]
+                    .to_dict()
+                )
+                insert_pos = editor_df.columns.get_loc("_source_team") if "_source_team" in editor_df.columns else len(editor_df.columns)
+                editor_df.insert(
+                    insert_pos,
+                    "expected_team",
+                    editor_df["employee_user_id"].astype(str).str.strip().map(lambda uid: team_map.get(uid, "")),
+                )
+
+        editor_df.insert(0, "Delete", False)
+        editor_df.insert(0, "_staging_idx", [int(i) if isinstance(i, (int,)) else str(i) for i in edit_base.index])
+
+        disabled_cols = ["_staging_idx", "expected_team", "_source_team", "_source_spreadsheet_id", "_source_row_number"]
+        edited = st.data_editor(
+            editor_df,
+            width="stretch",
+            hide_index=True,
+            disabled=[c for c in disabled_cols if c in editor_df.columns],
+            column_config={
+                "_staging_idx": st.column_config.NumberColumn("Row #", disabled=True),
+                "Delete": st.column_config.CheckboxColumn("Delete", default=False),
+                "employee_user_id": st.column_config.TextColumn("employee_user_id"),
+                "evaluator_user_id": st.column_config.TextColumn("evaluator_user_id"),
+            },
+            key="tab2_inline_issue_editor",
+        )
+        if st.button("Apply Edits & Re-Validate", type="primary", key="tab2_inline_apply_btn"):
+            df_cand, stats = apply_staging_manual_edits(df_collected, edited)
+            if stats["modified_count"] == 0 and stats["deleted_count"] == 0:
+                st.info("No cell edits or deletions were detected.")
+            else:
+                _commit_staging_update(
+                    role=role,
+                    df_candidate=df_cand,
+                    action_label="Manual Inline Edit",
+                    action_details=f"Modified {stats['modified_count']} row(s), deleted {stats['deleted_count']} row(s).",
+                )
+
+
+def _render_step_3_review(role: str | None = None) -> None:
     st.markdown("### Step 3 — Review Changes")
     val_rec = st.session_state.get("tab2_validation_reconcile")
     if val_rec is None:
@@ -584,6 +1237,11 @@ def _render_step_3_review() -> None:
             st.session_state["tab2_step"] = 2
             st.rerun()
         return
+
+    if st.session_state.get("tab2_staging_feedback"):
+        st.success(st.session_state["tab2_staging_feedback"])
+    if st.session_state.get("tab2_staging_error"):
+        st.error(st.session_state["tab2_staging_error"])
 
     errors, warnings = split_validation_errors_and_warnings(val_rec)
     col_err, col_warn = st.columns(2)
@@ -622,8 +1280,33 @@ def _render_step_3_review() -> None:
     else:
         st.info(classification_note)
 
+    if category == "Validation Issues":
+        _render_step_3_resolution_tools(role, val_rec)
+
+    audit_log = st.session_state.get("tab2_staging_audit_log", [])
+    if audit_log:
+        with st.expander(f"Staging Modification Audit Log ({len(audit_log)})", expanded=False):
+            st.dataframe(pd.DataFrame(audit_log), width="stretch", hide_index=True)
+
     st.caption(f"Showing {len(df_filtered)} of {len(df_raw)} record(s) in **{category}**.")
-    st.dataframe(df_filtered, use_container_width=True, hide_index=True)
+    df_display = df_filtered.copy()
+    column_config = {}
+    if not df_display.empty and "_source_spreadsheet_id" in df_display.columns:
+        df_display["Source Sheet"] = df_display["_source_spreadsheet_id"].map(
+            lambda sid: f"https://docs.google.com/spreadsheets/d/{str(sid).strip()}"
+            if str(sid).strip()
+            else ""
+        )
+        column_config["Source Sheet"] = st.column_config.LinkColumn(
+            "Source Sheet",
+            display_text="Open Sheet",
+        )
+    st.dataframe(
+        df_display,
+        use_container_width=True,
+        hide_index=True,
+        column_config=column_config or None,
+    )
 
     slug = category.lower().replace(" / ", "_").replace(" ", "_")
     render_csv_download(
@@ -1012,6 +1695,6 @@ def render_formalize_tab(role: str | None) -> None:
     elif step == 2:
         _render_step_2_validate_reconcile(role)
     elif step == 3:
-        _render_step_3_review()
+        _render_step_3_review(role=role)
     else:
         _render_step_4_sync(role)

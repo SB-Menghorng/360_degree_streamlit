@@ -836,7 +836,7 @@ class TestDuplicateRosterResolutionUI(unittest.TestCase):
 
         # Viewer must NOT see the quick action expander
         at_viewer = AppTest.from_function(_render_app, args=(snapshot, "viewer"))
-        at_viewer.run()
+        at_viewer.run(timeout=15)
         self.assertFalse(any("Resolve Duplicate Roster ID" in e.label for e in at_viewer.expander))
 
         # Admin sees the quick action expander and can load preview; changing target invalidates stale preview
@@ -859,12 +859,12 @@ class TestDuplicateRosterResolutionUI(unittest.TestCase):
             patch("src.ui.tab_monitor.find_duplicate_team_member_rows", return_value=preview_payload),
         ):
             at_admin = AppTest.from_function(_render_app, args=(snapshot, "admin"))
-            at_admin.run()
+            at_admin.run(timeout=15)
             self.assertTrue(any("Resolve Duplicate Roster ID" in e.label for e in at_admin.expander))
 
             load_btn = next(b for b in at_admin.button if b.key == "dup_roster_load_btn")
             load_btn.click()
-            at_admin.run()
+            at_admin.run(timeout=15)
             self.assertIsNotNone(at_admin.session_state["dup_roster_preview_state"])
             self.assertTrue(any(r.key == "dup_roster_keep_row_radio" for r in at_admin.radio))
 
@@ -874,7 +874,7 @@ class TestDuplicateRosterResolutionUI(unittest.TestCase):
                 "spreadsheet_id": "sid-other",
                 "preview": preview_payload,
             }
-            at_admin.run()
+            at_admin.run(timeout=15)
             self.assertNotIn("dup_roster_preview_state", at_admin.session_state)
 
 

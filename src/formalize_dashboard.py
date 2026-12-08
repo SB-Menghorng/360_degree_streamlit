@@ -2,6 +2,7 @@
 
 import copy
 from datetime import datetime
+import difflib
 import hashlib
 import hmac
 import io
@@ -15,14 +16,24 @@ from typing import IO, Callable
 import gspread
 import pandas as pd
 
+from src.collection_monitoring import normalize_relationship_type
 from src.config import (
+    CHECKPOINT_MASTER_TAB,
+    CHECKPOINT_SPREADSHEET_ID,
+    CHECKPOINT_USERS_TAB,
     CHECKPOINTS_DIR,
+    COLLECTED_CACHE_SPREADSHEET_ID,
+    COLLECTED_CACHE_WORKSHEET_NAME,
+    DEFAULT_EVALUATION_YEAR,
+    DEFAULT_RELATIONSHIP_STRENGTH,
     EVALUATION_COLUMNS,
     EXPORTS_DIR,
     FINAL_MASTER_SPREADSHEET_ID,
     FINAL_MASTER_WORKSHEET_GID,
     REPORT_SPREADSHEET_ID,
     REPORTS_DIR,
+    TARGET_SPREADSHEET_ID,
+    VALID_RELATIONSHIP_TYPES,
 )
 from src.export_builder import (
     build_master_export_dataframe,
@@ -35,7 +46,13 @@ from src.master_reconciliation import (
     reconcile_master_evaluations,
 )
 from src.reporting import generate_run_context, save_and_publish_execution_reports
-from src.sheets_client import call_with_429_retry, read_worksheet_values_with_retry
+from src.sheets_client import (
+    call_with_429_retry,
+    get_authenticated_gspread_client,
+    read_spreadsheet_tabs_with_retry,
+    read_worksheet_values_with_retry,
+    replace_worksheet_snapshot,
+)
 from src.team_collection import (
     is_template_or_empty_evaluation_row,
     validate_collected_team_data,
@@ -140,6 +157,112 @@ def load_checkpoints_from_uploads(
     df_users = _read_csv_source_as_str(users_source)
     df_master = _read_csv_source_as_str(master_source)
     return validate_and_normalize_checkpoints(df_users, df_master)
+
+
+def load_checkpoints_from_sheets(
+    spreadsheet_id: str = "",
+    users_tab: str = CHECKPOINT_USERS_TAB,
+    master_tab: str = CHECKPOINT_MASTER_TAB,
+    gc: gspread.Client | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load and validate baseline checkpoints from a Google Spreadsheet."""
+    sid = str(spreadsheet_id or CHECKPOINT_SPREADSHEET_ID or TARGET_SPREADSHEET_ID).strip()
+    if not sid:
+        raise ValueError(
+            "Checkpoint Spreadsheet ID is not configured (set TARGET_SPREADSHEET_ID or CHECKPOINT_SPREADSHEET_ID)."
+        )
+    u_tab = str(users_tab or CHECKPOINT_USERS_TAB).strip()
+    m_tab = str(master_tab or CHECKPOINT_MASTER_TAB).strip()
+    if not u_tab or not m_tab:
+        raise ValueError("Both users_tab and master_tab must be non-empty.")
+
+    client = gc or get_authenticated_gspread_client()
+    tab_titles, tab_dfs = read_spreadsheet_tabs_with_retry(
+        client,
+        sid,
+        (u_tab, m_tab),
+        max_retries=5,
+        retry_forever=False,
+    )
+    missing_tabs = [t for t in (u_tab, m_tab) if t not in tab_titles]
+    if missing_tabs:
+        raise ValueError(
+            f"Checkpoint Google Sheet '{sid}' is missing worksheet(s): {missing_tabs}"
+        )
+    return validate_and_normalize_checkpoints(tab_dfs[u_tab], tab_dfs[m_tab])
+
+
+def save_collected_teams_to_sheet(
+    df_collected: pd.DataFrame,
+    spreadsheet_id: str = "",
+    worksheet_name: str = COLLECTED_CACHE_WORKSHEET_NAME,
+    gc: gspread.Client | None = None,
+) -> dict:
+    """Persist collected team evaluation rows to a target Google Sheet worksheet."""
+    sid = str(spreadsheet_id or COLLECTED_CACHE_SPREADSHEET_ID or TARGET_SPREADSHEET_ID).strip()
+    if not sid:
+        raise ValueError(
+            "Target Spreadsheet ID is not configured (set TARGET_SPREADSHEET_ID or COLLECTED_CACHE_SPREADSHEET_ID)."
+        )
+    ws_name = str(worksheet_name or COLLECTED_CACHE_WORKSHEET_NAME).strip()
+    if not ws_name:
+        raise ValueError("worksheet_name must be non-empty.")
+    if df_collected is None or df_collected.empty:
+        raise ValueError("Cannot save empty collected evaluation DataFrame to Google Sheets.")
+
+    df_norm = _normalize_dataframe_strings(df_collected)
+    client = gc or get_authenticated_gspread_client()
+    sh = call_with_429_retry(
+        client.open_by_key,
+        sid,
+        max_retries=5,
+        retry_forever=False,
+        context=f"open collected cache spreadsheet ({sid})",
+    )
+    res = replace_worksheet_snapshot(sh, ws_name, df_norm)
+    return {
+        "status": "saved",
+        "spreadsheet_id": sid,
+        "worksheet_name": ws_name,
+        "rows_written": int(res.get("rows_written", len(df_norm))),
+    }
+
+
+def load_collected_teams_from_sheet(
+    spreadsheet_id: str = "",
+    worksheet_name: str = COLLECTED_CACHE_WORKSHEET_NAME,
+    gc: gspread.Client | None = None,
+) -> pd.DataFrame | None:
+    """Load previously collected team evaluation rows from a Google Sheet worksheet if present."""
+    sid = str(spreadsheet_id or COLLECTED_CACHE_SPREADSHEET_ID or TARGET_SPREADSHEET_ID).strip()
+    if not sid:
+        return None
+    ws_name = str(worksheet_name or COLLECTED_CACHE_WORKSHEET_NAME).strip()
+    if not ws_name:
+        raise ValueError("worksheet_name must be non-empty.")
+
+    client = gc or get_authenticated_gspread_client()
+    tab_titles, tab_dfs = read_spreadsheet_tabs_with_retry(
+        client,
+        sid,
+        (ws_name,),
+        max_retries=5,
+        retry_forever=False,
+    )
+    if ws_name not in tab_titles:
+        return None
+    df = tab_dfs.get(ws_name)
+    if df is None or df.empty:
+        return None
+
+    df_norm = _normalize_dataframe_strings(df)
+    required_cols = EVALUATION_COLUMNS + _COLLECTION_METADATA_COLUMNS
+    missing_cols = [col for col in required_cols if col not in df_norm.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Cached worksheet '{ws_name}' is missing required columns: {missing_cols}"
+        )
+    return df_norm
 
 
 def collect_teams_with_progress(
@@ -1015,3 +1138,600 @@ def evaluate_step4_readiness(
         "conflict_count": conflict_count,
         "rejected_count": rejected_count,
     }
+
+
+STAGING_EDITABLE_COLUMNS = [
+    "employee_user_id",
+    "evaluator_user_id",
+    "relationship_type",
+    "strength",
+    "status",
+    "year",
+    "Comment",
+]
+
+
+def _score_canonical_duplicate_row(row: dict, idx_pos: int) -> tuple:
+    """Score duplicate rows deterministically: most complete valid record wins; lowest source row breaks ties."""
+    emp_id = str(row.get("employee_user_id", "")).strip()
+    eval_id = str(row.get("evaluator_user_id", "")).strip()
+    rel = str(row.get("relationship_type", "")).strip()
+    has_both_ids = int(bool(emp_id) and bool(eval_id))
+    has_valid_rel = int(rel in VALID_RELATIONSHIP_TYPES)
+    filled_fields = sum(
+        1
+        for col in ("status", "year", "strength", "employee_name", "evaluator_name")
+        if str(row.get(col, "")).strip() != ""
+    )
+    raw_row_num = str(row.get("_source_row_number", "")).strip()
+    row_num = int(raw_row_num) if raw_row_num.isdigit() else 10**9
+    return (has_both_ids, has_valid_rel, filled_fields, -row_num, -idx_pos)
+
+
+def preview_staging_duplicate_resolution(
+    df_collected: pd.DataFrame,
+    validation_report: dict,
+) -> dict:
+    """Deterministically select one canonical row per duplicate group and preview rows to drop."""
+    if df_collected is None or df_collected.empty:
+        return {"group_count": 0, "keep_count": 0, "drop_count": 0, "drop_indices": [], "preview_df": pd.DataFrame()}
+
+    df_dup = validation_report.get("duplicate_records") if isinstance(validation_report, dict) else None
+    if not isinstance(df_dup, pd.DataFrame) or df_dup.empty:
+        return {"group_count": 0, "keep_count": 0, "drop_count": 0, "drop_indices": [], "preview_df": pd.DataFrame()}
+
+    valid_indices = [idx for idx in df_dup.index if idx in df_collected.index]
+    if not valid_indices:
+        return {"group_count": 0, "keep_count": 0, "drop_count": 0, "drop_indices": [], "preview_df": pd.DataFrame()}
+
+    subset = df_collected.loc[valid_indices].copy()
+    groups: dict[tuple[str, str, str], list] = {}
+    for idx, row in subset.iterrows():
+        key = (
+            str(row.get("employee_user_id", "")).strip(),
+            str(row.get("evaluator_user_id", "")).strip(),
+            str(row.get("relationship_type", "")).strip(),
+        )
+        groups.setdefault(key, []).append(idx)
+
+    drop_indices: list = []
+    preview_rows: list[dict] = []
+    group_count = 0
+    keep_count = 0
+    for key, idx_list in groups.items():
+        if len(idx_list) < 2:
+            continue
+        group_count += 1
+        keep_count += 1
+        scored = sorted(
+            idx_list,
+            key=lambda idx: _score_canonical_duplicate_row(
+                subset.loc[idx].to_dict(),
+                int(df_collected.index.get_loc(idx)) if idx in df_collected.index else 0,
+            ),
+            reverse=True,
+        )
+        keep_idx = scored[0]
+        for idx in scored:
+            row_dict = subset.loc[idx].to_dict()
+            action = "KEEP" if idx == keep_idx else "DELETE"
+            if action == "DELETE":
+                drop_indices.append(idx)
+            preview_rows.append({
+                "Action": action,
+                "employee_user_id": row_dict.get("employee_user_id", ""),
+                "evaluator_user_id": row_dict.get("evaluator_user_id", ""),
+                "relationship_type": row_dict.get("relationship_type", ""),
+                "status": row_dict.get("status", ""),
+                "year": row_dict.get("year", ""),
+                "_source_team": row_dict.get("_source_team", ""),
+                "_source_row_number": row_dict.get("_source_row_number", ""),
+            })
+
+    return {
+        "group_count": group_count,
+        "keep_count": keep_count,
+        "drop_count": len(drop_indices),
+        "drop_indices": drop_indices,
+        "preview_df": pd.DataFrame(preview_rows),
+    }
+
+
+def apply_staging_duplicate_resolution(
+    df_collected: pd.DataFrame,
+    drop_indices: list,
+) -> pd.DataFrame:
+    """Remove flagged duplicate row indices from a copy of df_collected."""
+    if df_collected is None:
+        raise ValueError("df_collected must not be None.")
+    if not drop_indices:
+        return _normalize_dataframe_strings(df_collected)
+    drop_set = set(drop_indices)
+    kept = df_collected.loc[~df_collected.index.isin(drop_set)].copy()
+    return _normalize_dataframe_strings(kept).reset_index(drop=True)
+
+
+def preview_staging_category_deletion(
+    df_collected: pd.DataFrame,
+    validation_report: dict,
+    issue_key: str,
+) -> dict:
+    """Return target indices and preview DataFrame for a validation issue category."""
+    if df_collected is None or df_collected.empty:
+        return {"issue_key": issue_key, "delete_count": 0, "target_indices": [], "preview_df": pd.DataFrame()}
+
+    df_issue = validation_report.get(issue_key) if isinstance(validation_report, dict) else None
+    if not isinstance(df_issue, pd.DataFrame) or df_issue.empty:
+        return {"issue_key": issue_key, "delete_count": 0, "target_indices": [], "preview_df": pd.DataFrame()}
+
+    target_indices = [idx for idx in df_issue.index if idx in df_collected.index]
+    preview_df = df_collected.loc[target_indices].copy() if target_indices else pd.DataFrame()
+    return {
+        "issue_key": issue_key,
+        "delete_count": len(target_indices),
+        "target_indices": target_indices,
+        "preview_df": preview_df,
+    }
+
+
+def apply_staging_category_deletion(
+    df_collected: pd.DataFrame,
+    target_indices: list,
+) -> pd.DataFrame:
+    """Delete target_indices from a copy of df_collected without mutating the input."""
+    if df_collected is None:
+        raise ValueError("df_collected must not be None.")
+    if not target_indices:
+        return _normalize_dataframe_strings(df_collected)
+    drop_set = set(target_indices)
+    kept = df_collected.loc[~df_collected.index.isin(drop_set)].copy()
+    return _normalize_dataframe_strings(kept).reset_index(drop=True)
+
+
+def apply_staging_manual_edits(
+    df_collected: pd.DataFrame,
+    edited_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict]:
+    """Apply inline cell edits and Delete-marked row removals on a copy of df_collected."""
+    if df_collected is None:
+        raise ValueError("df_collected must not be None.")
+    if edited_df is None or edited_df.empty:
+        return _normalize_dataframe_strings(df_collected), {"modified_count": 0, "deleted_count": 0}
+
+    updated = _normalize_dataframe_strings(df_collected).copy()
+    delete_indices: list = []
+    modified_count = 0
+
+    for _, erow in edited_df.iterrows():
+        raw_idx = erow.get("_staging_idx", None)
+        if raw_idx is None or raw_idx == "" or pd.isna(raw_idx):
+            continue
+        idx = int(raw_idx) if str(raw_idx).strip().lstrip("-").isdigit() else raw_idx
+        if idx not in updated.index:
+            continue
+
+        del_flag = erow.get("Delete", False)
+        if isinstance(del_flag, str):
+            del_flag = del_flag.strip().lower() in ("true", "1", "yes")
+        if bool(del_flag):
+            delete_indices.append(idx)
+            continue
+
+        row_changed = False
+        for col in STAGING_EDITABLE_COLUMNS:
+            if col in edited_df.columns and col in updated.columns:
+                raw_val = erow.get(col, "")
+                new_val = "" if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)) else str(raw_val).strip()
+                old_val = str(updated.at[idx, col]).strip()
+                if new_val != old_val:
+                    updated.at[idx, col] = new_val
+                    row_changed = True
+        if row_changed:
+            modified_count += 1
+
+    if delete_indices:
+        updated = updated.loc[~updated.index.isin(set(delete_indices))].copy()
+
+    return _normalize_dataframe_strings(updated).reset_index(drop=True), {
+        "modified_count": modified_count,
+        "deleted_count": len(delete_indices),
+    }
+
+
+def commit_staging_changes_and_revalidate(
+    role: str | None,
+    df_original_collected: pd.DataFrame,
+    df_candidate_collected: pd.DataFrame,
+    df_users: pd.DataFrame,
+    df_master_baseline: pd.DataFrame,
+    action_label: str,
+    action_details: str,
+    include_unreturned: bool = False,
+    include_conflicted_baseline: bool = False,
+    save_to_cache: bool = False,
+    cache_spreadsheet_id: str = "",
+    cache_worksheet_name: str = COLLECTED_CACHE_WORKSHEET_NAME,
+    gc: gspread.Client | None = None,
+) -> dict:
+    """Atomically validate, optionally persist to Google Sheet cache, and re-run Step 2 reconciliation."""
+    assert_admin_role(role, "modify staging evaluation records")
+    if df_original_collected is None or df_candidate_collected is None:
+        raise ValueError("Both original and candidate collected DataFrames are required.")
+
+    candidate_norm = _normalize_dataframe_strings(df_candidate_collected)
+    expected_cols = EVALUATION_COLUMNS + _COLLECTION_METADATA_COLUMNS
+    missing_cols = [c for c in expected_cols if c not in candidate_norm.columns]
+    if missing_cols:
+        raise ValueError(f"Staging update aborted: missing required columns {missing_cols}.")
+
+    val_rec = run_formalize_validation_and_reconciliation(
+        df_collected=candidate_norm,
+        df_master_baseline=df_master_baseline,
+        df_standardized_users=df_users,
+        include_unreturned=include_unreturned,
+        include_conflicted_baseline=include_conflicted_baseline,
+    )
+    new_rec_hash = compute_reconcile_input_hash(
+        df_users=df_users,
+        df_master_baseline=df_master_baseline,
+        df_collected=candidate_norm,
+        include_unreturned=include_unreturned,
+        include_conflicted_baseline=include_conflicted_baseline,
+    )
+
+    cache_result = None
+    if save_to_cache and str(cache_spreadsheet_id or COLLECTED_CACHE_SPREADSHEET_ID).strip():
+        if candidate_norm.empty:
+            raise ValueError(
+                "Staging update aborted: cannot save empty dataset to Google Sheet cache."
+            )
+        try:
+            cache_result = save_collected_teams_to_sheet(
+                df_collected=candidate_norm,
+                spreadsheet_id=cache_spreadsheet_id,
+                worksheet_name=cache_worksheet_name,
+                gc=gc,
+            )
+        except Exception as error:
+            raise RuntimeError(
+                f"Google Sheet cache save failed ({type(error).__name__}): {error}. "
+                "Staging changes were rolled back."
+            ) from error
+
+    blocking_after = _count_blocking_validation_errors(val_rec.get("validation", {}))
+    v_sum = val_rec.get("validation", {}).get("summary", {})
+    audit_entry = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "action": str(action_label).strip(),
+        "details": str(action_details).strip(),
+        "before_rows": len(df_original_collected),
+        "after_rows": len(candidate_norm),
+        "blocking_errors_after": blocking_after,
+        "duplicate_warnings_after": int(v_sum.get("duplicate_records", 0) or 0),
+        "cache_saved": bool(cache_result),
+    }
+
+    return {
+        "df_collected": candidate_norm,
+        "df_users": _normalize_dataframe_strings(df_users),
+        "validation_reconcile": val_rec,
+        "reconcile_input_hash": new_rec_hash,
+        "cache_result": cache_result,
+        "audit_entry": audit_entry,
+    }
+
+
+_CANONICAL_REL_LOWER_MAP = {
+    "peer": "Peer",
+    "supervisor": "Supervisor",
+    "subordinate": "Subordinate",
+}
+
+
+def suggest_relationship_type_fix(raw_value: object) -> str:
+    """Suggest a canonical relationship_type ('Peer', 'Supervisor', 'Subordinate') for a typo."""
+    cleaned = "" if raw_value is None or (isinstance(raw_value, float) and pd.isna(raw_value)) else str(raw_value).strip()
+    if not cleaned:
+        return ""
+    canonical, _, _ = normalize_relationship_type(cleaned)
+    if canonical in VALID_RELATIONSHIP_TYPES:
+        return canonical
+    matches = difflib.get_close_matches(
+        cleaned.lower(),
+        list(_CANONICAL_REL_LOWER_MAP.keys()),
+        n=1,
+        cutoff=0.6,
+    )
+    if matches:
+        return _CANONICAL_REL_LOWER_MAP[matches[0]]
+    return ""
+
+
+def preview_relationship_typo_fixes(
+    df_collected: pd.DataFrame,
+    validation_report: dict,
+) -> dict:
+    """Build suggested canonical relationship_type fixes for invalid_relationships rows."""
+    if df_collected is None or df_collected.empty:
+        return {"fixable_count": 0, "unmatched_count": 0, "updates": {}, "preview_df": pd.DataFrame()}
+
+    df_inv = validation_report.get("invalid_relationships") if isinstance(validation_report, dict) else None
+    if not isinstance(df_inv, pd.DataFrame) or df_inv.empty:
+        return {"fixable_count": 0, "unmatched_count": 0, "updates": {}, "preview_df": pd.DataFrame()}
+
+    updates: dict = {}
+    preview_rows: list[dict] = []
+    unmatched = 0
+    for idx in df_inv.index:
+        if idx not in df_collected.index:
+            continue
+        row = df_collected.loc[idx].to_dict()
+        current_rel = str(row.get("relationship_type", "")).strip()
+        suggested = suggest_relationship_type_fix(current_rel)
+        if suggested and suggested != current_rel:
+            updates[idx] = suggested
+            preview_rows.append({
+                "employee_user_id": row.get("employee_user_id", ""),
+                "evaluator_user_id": row.get("evaluator_user_id", ""),
+                "Current": current_rel,
+                "Suggested": suggested,
+                "_source_team": row.get("_source_team", ""),
+                "_source_row_number": row.get("_source_row_number", ""),
+            })
+        else:
+            unmatched += 1
+
+    return {
+        "fixable_count": len(updates),
+        "unmatched_count": unmatched,
+        "updates": updates,
+        "preview_df": pd.DataFrame(preview_rows),
+    }
+
+
+def apply_relationship_typo_fixes(
+    df_collected: pd.DataFrame,
+    updates: dict,
+) -> pd.DataFrame:
+    """Apply suggested relationship_type fixes to a copy of df_collected."""
+    if df_collected is None:
+        raise ValueError("df_collected must not be None.")
+    if not updates:
+        return _normalize_dataframe_strings(df_collected)
+    updated = _normalize_dataframe_strings(df_collected).copy()
+    for idx, canonical_rel in updates.items():
+        if idx in updated.index and canonical_rel in VALID_RELATIONSHIP_TYPES:
+            updated.at[idx, "relationship_type"] = canonical_rel
+    return _normalize_dataframe_strings(updated)
+
+
+def preview_wrong_team_groups(
+    df_collected: pd.DataFrame,
+    df_users: pd.DataFrame,
+    validation_report: dict,
+) -> list[dict]:
+    """Group wrong_team_records by (employee_user_id, expected_team, _source_team)."""
+    if df_collected is None or df_collected.empty or df_users is None or df_users.empty:
+        return []
+    df_wrong = validation_report.get("wrong_team_records") if isinstance(validation_report, dict) else None
+    if not isinstance(df_wrong, pd.DataFrame) or df_wrong.empty:
+        return []
+
+    team_map = (
+        df_users.assign(
+            _uid=df_users["user_id"].astype(str).str.strip(),
+            _team=df_users["team"].astype(str).str.strip(),
+        )
+        .drop_duplicates(subset=["_uid"])
+        .set_index("_uid")["_team"]
+        .to_dict()
+    )
+    groups: dict[tuple[str, str, str], list] = {}
+    for idx in df_wrong.index:
+        if idx not in df_collected.index:
+            continue
+        row = df_collected.loc[idx]
+        emp_id = str(row.get("employee_user_id", "")).strip()
+        src_team = str(row.get("_source_team", "")).strip()
+        exp_team = team_map.get(emp_id, "")
+        groups.setdefault((emp_id, exp_team, src_team), []).append(idx)
+
+    return [
+        {
+            "employee_user_id": emp_id,
+            "expected_team": exp_team,
+            "source_team": src_team,
+            "row_count": len(indices),
+            "indices": indices,
+        }
+        for (emp_id, exp_team, src_team), indices in sorted(groups.items())
+    ]
+
+
+def apply_wrong_team_resolution(
+    df_collected: pd.DataFrame,
+    df_users: pd.DataFrame,
+    target_indices: list,
+    strategy: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Resolve wrong_team_records by keeping expected_team, accepting source_team, or deleting rows."""
+    if df_collected is None or df_users is None:
+        raise ValueError("df_collected and df_users are required.")
+    valid_strategies = {"use_expected_team", "use_source_team", "delete_rows"}
+    if strategy not in valid_strategies:
+        raise ValueError(f"Unsupported wrong-team strategy: {strategy}")
+
+    cand_coll = _normalize_dataframe_strings(df_collected).copy()
+    cand_users = _normalize_dataframe_strings(df_users).copy()
+    idx_set = {idx for idx in target_indices if idx in cand_coll.index}
+    if not idx_set:
+        return cand_coll, cand_users
+
+    if strategy == "delete_rows":
+        kept = cand_coll.loc[~cand_coll.index.isin(idx_set)].copy()
+        return _normalize_dataframe_strings(kept).reset_index(drop=True), cand_users
+
+    if strategy == "use_expected_team":
+        team_map = (
+            cand_users.assign(
+                _uid=cand_users["user_id"].astype(str).str.strip(),
+                _team=cand_users["team"].astype(str).str.strip(),
+            )
+            .drop_duplicates(subset=["_uid"])
+            .set_index("_uid")["_team"]
+            .to_dict()
+        )
+        affected_emps = {
+            str(cand_coll.at[idx, "employee_user_id"]).strip()
+            for idx in idx_set
+            if str(cand_coll.at[idx, "employee_user_id"]).strip()
+        }
+        drop_mask = pd.Series(False, index=cand_coll.index)
+        for emp_id in affected_emps:
+            exp_team = team_map.get(emp_id, "")
+            if not exp_team:
+                continue
+            emp_mask = cand_coll["employee_user_id"].astype(str).str.strip() == emp_id
+            has_expected_rows = bool((emp_mask & (cand_coll["_source_team"].astype(str).str.strip() == exp_team)).any())
+            if has_expected_rows:
+                # Expected team already has rows: delete rows from any other _source_team
+                drop_mask = drop_mask | (emp_mask & (cand_coll["_source_team"].astype(str).str.strip() != exp_team))
+            else:
+                # Expected team has no rows yet: reassign target rows to expected_team
+                for idx in idx_set:
+                    if str(cand_coll.at[idx, "employee_user_id"]).strip() == emp_id:
+                        cand_coll.at[idx, "_source_team"] = exp_team
+                        if "employee_team" in cand_coll.columns:
+                            cand_coll.at[idx, "employee_team"] = exp_team
+        if drop_mask.any():
+            cand_coll = cand_coll.loc[~drop_mask].copy().reset_index(drop=True)
+        return _normalize_dataframe_strings(cand_coll), cand_users
+
+    # strategy == "use_source_team": assign user's team to _source_team & remove other teams' rows
+    emp_to_source: dict[str, str] = {}
+    for idx in idx_set:
+        emp_id = str(cand_coll.at[idx, "employee_user_id"]).strip()
+        src_team = str(cand_coll.at[idx, "_source_team"]).strip()
+        if emp_id and src_team:
+            emp_to_source[emp_id] = src_team
+
+    drop_mask = pd.Series(False, index=cand_coll.index)
+    for emp_id, winning_team in emp_to_source.items():
+        emp_mask = cand_coll["employee_user_id"].astype(str).str.strip() == emp_id
+        other_team_mask = emp_mask & (cand_coll["_source_team"].astype(str).str.strip() != winning_team)
+        drop_mask = drop_mask | other_team_mask
+        if "employee_team" in cand_coll.columns:
+            keep_mask = emp_mask & (cand_coll["_source_team"].astype(str).str.strip() == winning_team)
+            cand_coll.loc[keep_mask, "employee_team"] = winning_team
+
+    if drop_mask.any():
+        cand_coll = cand_coll.loc[~drop_mask].copy().reset_index(drop=True)
+
+    for uidx, urow in cand_users.iterrows():
+        uid = str(urow.get("user_id", "")).strip()
+        if uid in emp_to_source:
+            cand_users.at[uidx, "team"] = emp_to_source[uid]
+
+    return _normalize_dataframe_strings(cand_coll), _normalize_dataframe_strings(cand_users)
+
+
+def preview_incomplete_evaluation_autofill(
+    df_collected: pd.DataFrame,
+    df_users: pd.DataFrame,
+    validation_report: dict,
+    default_year: str = DEFAULT_EVALUATION_YEAR,
+    default_status: str = "ACTIVE",
+    default_strength: str = DEFAULT_RELATIONSHIP_STRENGTH,
+) -> dict:
+    """Suggest relationship_type (via standardized_users hierarchy), year, and status for incomplete rows."""
+    if df_collected is None or df_collected.empty:
+        return {"fixable_count": 0, "updates": {}, "preview_df": pd.DataFrame()}
+
+    df_inc = validation_report.get("incomplete_evaluations") if isinstance(validation_report, dict) else None
+    if not isinstance(df_inc, pd.DataFrame) or df_inc.empty:
+        return {"fixable_count": 0, "updates": {}, "preview_df": pd.DataFrame()}
+
+    sup_map: dict[str, str] = {}
+    if isinstance(df_users, pd.DataFrame) and not df_users.empty and "user_id" in df_users.columns:
+        sup_col = "user_supervisor_id" if "user_supervisor_id" in df_users.columns else None
+        if sup_col:
+            sup_map = (
+                df_users.assign(
+                    _uid=df_users["user_id"].astype(str).str.strip(),
+                    _sup=df_users[sup_col].astype(str).str.strip(),
+                )
+                .drop_duplicates(subset=["_uid"])
+                .set_index("_uid")["_sup"]
+                .to_dict()
+            )
+
+    clean_year = str(default_year).strip()
+    clean_status = str(default_status).strip()
+    clean_strength = str(default_strength).strip()
+
+    updates: dict = {}
+    preview_rows: list[dict] = []
+    for idx in df_inc.index:
+        if idx not in df_collected.index:
+            continue
+        row = df_collected.loc[idx].to_dict()
+        emp_id = str(row.get("employee_user_id", "")).strip()
+        eval_id = str(row.get("evaluator_user_id", "")).strip()
+        cur_rel = str(row.get("relationship_type", "")).strip()
+        cur_status = str(row.get("status", "")).strip()
+        cur_year = str(row.get("year", "")).strip()
+        cur_strength = str(row.get("strength", "")).strip()
+
+        row_patch: dict[str, str] = {}
+        if not cur_rel and emp_id and eval_id:
+            if eval_id == sup_map.get(emp_id, ""):
+                row_patch["relationship_type"] = "Supervisor"
+            elif emp_id == sup_map.get(eval_id, ""):
+                row_patch["relationship_type"] = "Subordinate"
+            else:
+                row_patch["relationship_type"] = "Peer"
+
+        if not cur_year and clean_year:
+            row_patch["year"] = clean_year
+        if not cur_status and clean_status:
+            row_patch["status"] = clean_status
+        if not cur_strength and clean_strength and "strength" in df_collected.columns:
+            row_patch["strength"] = clean_strength
+
+        if row_patch:
+            updates[idx] = row_patch
+            preview_rows.append({
+                "employee_user_id": emp_id,
+                "evaluator_user_id": eval_id,
+                "relationship_type": row_patch.get("relationship_type", cur_rel),
+                "status": row_patch.get("status", cur_status),
+                "year": row_patch.get("year", cur_year),
+                "strength": row_patch.get("strength", cur_strength),
+                "_source_team": row.get("_source_team", ""),
+            })
+
+    return {
+        "fixable_count": len(updates),
+        "updates": updates,
+        "preview_df": pd.DataFrame(preview_rows),
+    }
+
+
+def apply_incomplete_evaluation_autofill(
+    df_collected: pd.DataFrame,
+    updates: dict,
+) -> pd.DataFrame:
+    """Apply suggested relationship_type, year, status, and strength values only to blank cells."""
+    if df_collected is None:
+        raise ValueError("df_collected must not be None.")
+    if not updates:
+        return _normalize_dataframe_strings(df_collected)
+
+    updated = _normalize_dataframe_strings(df_collected).copy()
+    for idx, patch in updates.items():
+        if idx not in updated.index:
+            continue
+        for col, val in patch.items():
+            if col in updated.columns and not str(updated.at[idx, col]).strip():
+                updated.at[idx, col] = str(val).strip()
+    return _normalize_dataframe_strings(updated)

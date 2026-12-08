@@ -10,16 +10,33 @@ import pandas as pd
 
 from src.config import EVALUATION_COLUMNS, FINAL_MASTER_EXPORT_COLUMNS
 from src.formalize_dashboard import (
+    apply_incomplete_evaluation_autofill,
+    apply_relationship_typo_fixes,
+    apply_staging_category_deletion,
+    apply_staging_duplicate_resolution,
+    apply_staging_manual_edits,
+    apply_wrong_team_resolution,
     assert_admin_role,
     capture_destination_state,
     collect_teams_with_progress,
+    commit_staging_changes_and_revalidate,
+    evaluate_step4_readiness,
     execute_protected_master_sync,
     get_or_create_batch_run_context,
     load_checkpoints_from_local,
+    load_checkpoints_from_sheets,
     load_checkpoints_from_uploads,
+    load_collected_teams_from_sheet,
     prepare_master_export_preview,
+    preview_incomplete_evaluation_autofill,
+    preview_relationship_typo_fixes,
+    preview_staging_category_deletion,
+    preview_staging_duplicate_resolution,
+    preview_wrong_team_groups,
     retry_execution_reports,
     run_formalize_validation_and_reconciliation,
+    save_collected_teams_to_sheet,
+    suggest_relationship_type_fix,
 )
 
 
@@ -866,6 +883,345 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
                 mock_pub.assert_not_called()
             master_ws.batch_clear.assert_not_called()
             master_ws.update.assert_not_called()
+
+    def test_load_checkpoints_from_sheets_validates_and_normalizes(self):
+        df_u = pd.DataFrame([
+            {"user_id": "00123", "user_kh_name": "សុខ", "user_eng_name": "Sok", "user_supervisor_id": "00999", "role": "Member", "club": "Club A", "team": "TeamA", "unit": "Unit 1", "status": "Working"},
+        ])
+        df_m = pd.DataFrame([
+            {
+                "employee_user_id": "00123",
+                "employee_name": "Sok",
+                "employee_club": "Club A",
+                "employee_team": "TeamA",
+                "evaluator_user_id": "00999",
+                "evaluator_name": "Sup",
+                "evaluator_club": "Club A",
+                "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor",
+                "strength": "1",
+                "status": "ACTIVE",
+                "year": "2026",
+            },
+        ])
+        with patch(
+            "src.formalize_dashboard.read_spreadsheet_tabs_with_retry",
+            return_value=({"user", "master_evaluations"}, {"user": df_u, "master_evaluations": df_m}),
+        ) as mock_read:
+            u_out, m_out = load_checkpoints_from_sheets(
+                spreadsheet_id="cp_sheet_123",
+                users_tab="user",
+                master_tab="master_evaluations",
+                gc=MagicMock(),
+            )
+        mock_read.assert_called_once()
+        self.assertEqual(u_out.iloc[0]["user_id"], "00123")
+        self.assertEqual(m_out.iloc[0]["employee_user_id"], "00123")
+
+        with patch("src.formalize_dashboard.CHECKPOINT_SPREADSHEET_ID", ""), patch("src.formalize_dashboard.TARGET_SPREADSHEET_ID", ""):
+            with self.assertRaisesRegex(ValueError, "Checkpoint Spreadsheet ID"):
+                load_checkpoints_from_sheets(spreadsheet_id="", gc=MagicMock())
+
+        with patch(
+            "src.formalize_dashboard.read_spreadsheet_tabs_with_retry",
+            return_value=({"user"}, {"user": df_u}),
+        ):
+            with self.assertRaisesRegex(ValueError, "missing worksheet"):
+                load_checkpoints_from_sheets(spreadsheet_id="cp_sheet_123", gc=MagicMock())
+
+    def test_save_and_load_collected_teams_sheet_cache(self):
+        df_coll = _sample_baseline_df().copy()
+        df_coll["_source_team"] = "TeamA"
+        df_coll["_source_spreadsheet_id"] = "sid_a"
+        df_coll["_source_row_number"] = "2"
+
+        mock_gc = MagicMock()
+        mock_sh = MagicMock()
+        mock_gc.open_by_key.return_value = mock_sh
+        with patch(
+            "src.formalize_dashboard.replace_worksheet_snapshot",
+            return_value={"status": "replaced", "rows_written": len(df_coll)},
+        ) as mock_replace:
+            saved = save_collected_teams_to_sheet(
+                df_coll,
+                spreadsheet_id="target_sid",
+                worksheet_name="collected_team_updates",
+                gc=mock_gc,
+            )
+        mock_replace.assert_called_once()
+        self.assertEqual(saved["status"], "saved")
+        self.assertEqual(saved["rows_written"], len(df_coll))
+
+        with patch(
+            "src.formalize_dashboard.read_spreadsheet_tabs_with_retry",
+            return_value=({"collected_team_updates"}, {"collected_team_updates": df_coll}),
+        ):
+            loaded = load_collected_teams_from_sheet(
+                spreadsheet_id="target_sid",
+                worksheet_name="collected_team_updates",
+                gc=mock_gc,
+            )
+        self.assertIsNotNone(loaded)
+        self.assertEqual(len(loaded), len(df_coll))
+        self.assertEqual(loaded.iloc[0]["employee_user_id"], "00123")
+
+        # Missing tab returns None cleanly so auto-load skips
+        with patch(
+            "src.formalize_dashboard.read_spreadsheet_tabs_with_retry",
+            return_value=({"user"}, {}),
+        ):
+            self.assertIsNone(
+                load_collected_teams_from_sheet(
+                    spreadsheet_id="target_sid",
+                    worksheet_name="collected_team_updates",
+                    gc=mock_gc,
+                )
+            )
+
+    def test_step3_hybrid_resolution_dedup_bulk_delete_manual_edit_and_rollback(self):
+        df_u = _sample_users_df()
+        df_base = _sample_baseline_df()
+        df_coll = pd.DataFrame([
+            # Duplicate pair: row 2 is incomplete, row 3 is complete -> row 3 must be kept
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "", "year": "",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "3",
+            },
+            # Blocking: missing evaluator_user_id
+            {
+                "employee_user_id": "00456", "employee_name": "User Two", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "", "evaluator_name": "", "evaluator_club": "", "evaluator_team": "",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "4",
+            },
+            # Blocking: self-evaluation (will be fixed via manual edit)
+            {
+                "employee_user_id": "00456", "employee_name": "User Two", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "5",
+            },
+        ])
+
+        vr0 = run_formalize_validation_and_reconciliation(df_coll, df_base, df_u)
+        # 1. Deterministic duplicate resolution keeps row 3 and drops row 2
+        dup_plan = preview_staging_duplicate_resolution(df_coll, vr0["validation"])
+        self.assertEqual(dup_plan["group_count"], 1)
+        self.assertEqual(dup_plan["drop_count"], 1)
+        df_after_dedup = apply_staging_duplicate_resolution(df_coll, dup_plan["drop_indices"])
+        self.assertEqual(len(df_after_dedup), 3)
+        self.assertEqual(df_after_dedup.iloc[0]["_source_row_number"], "3")
+
+        # 2. Atomic rollback on cache save failure leaves original df_coll untouched
+        with patch("src.formalize_dashboard.save_collected_teams_to_sheet", side_effect=RuntimeError("Sheets 500")):
+            with self.assertRaisesRegex(RuntimeError, "rolled back"):
+                commit_staging_changes_and_revalidate(
+                    role="admin",
+                    df_original_collected=df_coll,
+                    df_candidate_collected=df_after_dedup,
+                    df_users=df_u,
+                    df_master_baseline=df_base,
+                    action_label="Dedup",
+                    action_details="Test rollback",
+                    save_to_cache=True,
+                    cache_spreadsheet_id="target_sid",
+                    gc=MagicMock(),
+                )
+        self.assertEqual(len(df_coll), 4)
+
+        # 3. Commit dedup + re-validate (still blocked by missing_evaluator_id & self_evaluations)
+        c1 = commit_staging_changes_and_revalidate(
+            role="admin",
+            df_original_collected=df_coll,
+            df_candidate_collected=df_after_dedup,
+            df_users=df_u,
+            df_master_baseline=df_base,
+            action_label="Dedup",
+            action_details="Removed 1 duplicate",
+            save_to_cache=False,
+        )
+        self.assertEqual(c1["audit_entry"]["before_rows"], 4)
+        self.assertEqual(c1["audit_entry"]["after_rows"], 3)
+        self.assertEqual(c1["audit_entry"]["duplicate_warnings_after"], 0)
+        self.assertGreater(c1["audit_entry"]["blocking_errors_after"], 0)
+
+        # Step 4 must still be blocked while blocking errors remain
+        readiness_blocked = evaluate_step4_readiness(
+            role="admin",
+            df_users=df_u,
+            df_master_baseline=df_base,
+            df_collected=c1["df_collected"],
+            registry={"TeamA": {"spreadsheet_id": "sid_a"}},
+            collection_errors=[],
+            validation_reconcile=c1["validation_reconcile"],
+            include_unreturned=False,
+            include_conflicted_baseline=False,
+            reconcile_input_hash=c1["reconcile_input_hash"],
+            export_preview=None,
+            preview_reconcile_hash="",
+        )
+        self.assertFalse(readiness_blocked["can_preview"])
+
+        # 4. Bulk delete missing_evaluator_id
+        del_plan = preview_staging_category_deletion(
+            c1["df_collected"], c1["validation_reconcile"]["validation"], "missing_evaluator_id"
+        )
+        self.assertEqual(del_plan["delete_count"], 1)
+        df_after_del = apply_staging_category_deletion(c1["df_collected"], del_plan["target_indices"])
+
+        # 5. Manual inline edit fixes self-evaluation while preserving leading-zero ID "00123"
+        edited_df = pd.DataFrame([
+            {
+                "_staging_idx": 1,
+                "Delete": False,
+                "employee_user_id": "00456",
+                "evaluator_user_id": "00123",
+                "relationship_type": "Peer",
+            }
+        ])
+        df_after_edit, stats = apply_staging_manual_edits(df_after_del, edited_df)
+        self.assertEqual(stats["modified_count"], 1)
+        self.assertEqual(df_after_edit.iloc[1]["evaluator_user_id"], "00123")
+
+        c2 = commit_staging_changes_and_revalidate(
+            role="admin",
+            df_original_collected=df_after_del,
+            df_candidate_collected=df_after_edit,
+            df_users=df_u,
+            df_master_baseline=df_base,
+            action_label="Manual Edit",
+            action_details="Fixed self-eval",
+            save_to_cache=False,
+        )
+        self.assertEqual(c2["audit_entry"]["blocking_errors_after"], 0)
+
+    def test_relationship_type_typo_suggestions_and_apply(self):
+        self.assertEqual(suggest_relationship_type_fix("peer"), "Peer")
+        self.assertEqual(suggest_relationship_type_fix("Suppervisor"), "Supervisor")
+        self.assertEqual(suggest_relationship_type_fix("Sabodinate"), "Subordinate")
+        self.assertEqual(suggest_relationship_type_fix("Subordnate"), "Subordinate")
+        self.assertEqual(suggest_relationship_type_fix("xyz_unknown"), "")
+
+        df_u = _sample_users_df()
+        df_base = _sample_baseline_df()
+        df_coll = pd.DataFrame([
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Sabodinate", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            {
+                "employee_user_id": "00456", "employee_name": "User Two", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Suppervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "3",
+            },
+        ])
+        vr = run_formalize_validation_and_reconciliation(df_coll, df_base, df_u)
+        plan = preview_relationship_typo_fixes(df_coll, vr["validation"])
+        self.assertEqual(plan["fixable_count"], 2)
+        self.assertEqual(plan["unmatched_count"], 0)
+
+        df_fixed = apply_relationship_typo_fixes(df_coll, plan["updates"])
+        self.assertEqual(list(df_fixed["relationship_type"]), ["Subordinate", "Supervisor"])
+        vr_after = run_formalize_validation_and_reconciliation(df_fixed, df_base, df_u)
+        self.assertEqual(vr_after["validation"]["summary"]["invalid_relationships"], 0)
+
+    def test_wrong_team_resolution_strategies_clear_warning_on_revalidation(self):
+        df_u = _sample_users_df()  # 00123 belongs to TeamA
+        df_base = _sample_baseline_df()
+        # Simulate both TeamA and TeamB submitting rows for 00123 (the cycle scenario)
+        df_coll = pd.DataFrame([
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamB",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamB", "_source_spreadsheet_id": "sid_b", "_source_row_number": "2",
+            },
+        ])
+        vr = run_formalize_validation_and_reconciliation(df_coll, df_base, df_u)
+        groups = preview_wrong_team_groups(df_coll, df_u, vr["validation"])
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["expected_team"], "TeamA")
+        self.assertEqual(groups[0]["source_team"], "TeamB")
+        indices = groups[0]["indices"]
+
+        # 1. Assign to Expected Team (TeamA) -> removes TeamB row automatically, 0 wrong_team_records
+        c_exp, u_exp = apply_wrong_team_resolution(df_coll, df_u, indices, "use_expected_team")
+        self.assertEqual(list(c_exp["_source_team"]), ["TeamA"])
+        vr_exp = run_formalize_validation_and_reconciliation(c_exp, df_base, u_exp)
+        self.assertEqual(vr_exp["validation"]["summary"]["wrong_team_records"], 0)
+
+        # 2. Assign to Submitted Team (TeamB) -> updates user 00123 to TeamB & removes TeamA row (no cycle!)
+        c_src, u_src = apply_wrong_team_resolution(df_coll, df_u, indices, "use_source_team")
+        self.assertEqual(u_src.loc[u_src["user_id"] == "00123", "team"].iloc[0], "TeamB")
+        self.assertEqual(list(c_src["_source_team"]), ["TeamB"])
+        vr_src = run_formalize_validation_and_reconciliation(c_src, df_base, u_src)
+        self.assertEqual(vr_src["validation"]["summary"]["wrong_team_records"], 0)
+
+        # 3. Delete Wrong-Team Rows Only -> removes only TeamB row
+        c_del, _ = apply_wrong_team_resolution(df_coll, df_u, indices, "delete_rows")
+        self.assertEqual(list(c_del["_source_team"]), ["TeamA"])
+
+    def test_incomplete_evaluation_autofill_infers_supervisor_subordinate_peer_and_defaults(self):
+        df_u = _sample_users_df()  # 00123 -> sup 00999; 00456 -> sup 00999
+        df_base = _sample_baseline_df()
+        df_coll = pd.DataFrame([
+            # 00123 evaluated by 00999 (supervisor of 00123) -> Supervisor
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "", "strength": "", "status": "", "year": "",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            # 00999 evaluated by 00123 (00999 is supervisor of 00123) -> Subordinate
+            {
+                "employee_user_id": "00999", "employee_name": "Sup One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00123", "evaluator_name": "User One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "", "strength": "", "status": "", "year": "",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "3",
+            },
+            # 00123 evaluated by 00456 (neither is supervisor of the other) -> Peer; existing status preserved
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "", "strength": "1", "status": "PENDING", "year": "",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "4",
+            },
+        ])
+
+        vr = run_formalize_validation_and_reconciliation(df_coll, df_base, df_u)
+        plan = preview_incomplete_evaluation_autofill(
+            df_collected=df_coll,
+            df_users=df_u,
+            validation_report=vr["validation"],
+            default_year="2026",
+            default_status="ACTIVE",
+        )
+        self.assertEqual(plan["fixable_count"], 3)
+        df_filled = apply_incomplete_evaluation_autofill(df_coll, plan["updates"])
+        self.assertEqual(list(df_filled["relationship_type"]), ["Supervisor", "Subordinate", "Peer"])
+        self.assertEqual(list(df_filled["year"]), ["2026", "2026", "2026"])
+        self.assertEqual(list(df_filled["status"]), ["ACTIVE", "ACTIVE", "PENDING"])
+        self.assertEqual(list(df_filled["strength"]), ["1", "1", "1"])
+
+        vr_after = run_formalize_validation_and_reconciliation(df_filled, df_base, df_u)
+        self.assertEqual(vr_after["validation"]["summary"]["incomplete_evaluations"], 0)
 
 
 if __name__ == "__main__":

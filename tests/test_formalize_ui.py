@@ -366,6 +366,9 @@ class TestFormalizeUiAppFlow(unittest.TestCase):
             )
             with (
                 patch("src.ui.tab_formalize.CHECKPOINTS_DIR", missing_cp_dir),
+                patch("src.ui.tab_formalize.CHECKPOINT_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.TARGET_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.get_dashboard_setting", return_value=""),
                 patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
                 patch(
                     "streamlit.file_uploader",
@@ -392,6 +395,9 @@ class TestFormalizeUiAppFlow(unittest.TestCase):
             )
             with (
                 patch("src.ui.tab_formalize.CHECKPOINTS_DIR", missing_cp_dir),
+                patch("src.ui.tab_formalize.CHECKPOINT_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.TARGET_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.get_dashboard_setting", return_value=""),
                 patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
                 patch(
                     "streamlit.file_uploader",
@@ -751,3 +757,157 @@ class TestFormalizeStep4SyncUi(unittest.TestCase):
                 self.assertEqual(mock_sync.call_count, 1)
                 self.assertEqual(at.session_state["tab2_sync_result"]["status"], "SUCCESS")
                 self.assertTrue(any("Master Synchronization & Verification Succeeded" in s.value for s in at.success))
+
+    def test_server_mode_auto_loads_checkpoints_from_google_sheet_and_allows_override(self):
+        def _run_formalize():
+            from src.ui.tab_formalize import render_formalize_tab
+
+            render_formalize_tab("admin")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_cp_dir = Path(tmpdir) / "checkpoints"
+            with (
+                patch("src.ui.tab_formalize.CHECKPOINTS_DIR", missing_cp_dir),
+                patch("src.ui.tab_formalize.CHECKPOINT_SPREADSHEET_ID", "sheet_default_123"),
+                patch("src.ui.tab_formalize.CHECKPOINT_USERS_TAB", "user"),
+                patch("src.ui.tab_formalize.CHECKPOINT_MASTER_TAB", "master_evaluations"),
+                patch(
+                    "src.ui.tab_formalize.get_dashboard_setting",
+                    side_effect=lambda k, d="": d,
+                ),
+                patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
+                patch(
+                    "src.ui.tab_formalize.load_checkpoints_from_sheets",
+                    return_value=(_sample_users_df(), _sample_baseline_df()),
+                ) as mock_sheet_cp,
+            ):
+                at = AppTest.from_function(_run_formalize, default_timeout=15).run()
+                mock_sheet_cp.assert_called_once_with(
+                    spreadsheet_id="sheet_default_123",
+                    users_tab="user",
+                    master_tab="master_evaluations",
+                )
+                self.assertEqual(at.exception, [])
+                self.assertIn("Google Sheet (sheet_default_123", at.session_state["tab2_checkpoint_source"])
+                self.assertFalse(at.button(key="tab2_collect_teams_btn").disabled)
+
+                # Admin overrides Spreadsheet ID and reloads from Google Sheet
+                at.text_input(key="tab2_cp_sheet_id").set_value("sheet_custom_999").run()
+                at.button(key="tab2_load_sheet_cp_btn").click().run()
+                self.assertEqual(mock_sheet_cp.call_count, 2)
+                self.assertIn("sheet_custom_999", at.session_state["tab2_checkpoint_source"])
+
+    def test_step1b_auto_loads_cached_collection_and_respects_recollect_toggle(self):
+        def _run_formalize():
+            from src.ui.tab_formalize import render_formalize_tab
+
+            render_formalize_tab("admin")
+
+        df_cached = _sample_baseline_df().copy()
+        df_cached["_source_team"] = "TeamA"
+        df_cached["_source_spreadsheet_id"] = "sid_a"
+        df_cached["_source_row_number"] = "2"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_dir = Path(tmpdir) / "checkpoints"
+            cp_dir.mkdir()
+            _sample_users_df().to_csv(cp_dir / "standardized_users.csv", index=False, encoding="utf-8-sig")
+            _sample_baseline_df().to_csv(cp_dir / "master_relationships.csv", index=False, encoding="utf-8-sig")
+
+            with (
+                patch("src.ui.tab_formalize.CHECKPOINTS_DIR", cp_dir),
+                patch("src.ui.tab_formalize.COLLECTED_CACHE_SPREADSHEET_ID", "target_sid"),
+                patch("src.ui.tab_formalize.COLLECTED_CACHE_WORKSHEET_NAME", "collected_team_updates"),
+                patch("src.ui.tab_formalize.get_dashboard_setting", side_effect=lambda k, d="": d),
+                patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
+                patch("src.ui.tab_formalize.load_collected_teams_from_sheet", return_value=df_cached) as mock_load_cache,
+            ):
+                at = AppTest.from_function(_run_formalize, default_timeout=15).run()
+                mock_load_cache.assert_called_once()
+                self.assertIsNotNone(at.session_state["tab2_df_collected"])
+                self.assertEqual(at.session_state["tab2_last_collected_at"], "Google Sheet (collected_team_updates)")
+                self.assertFalse(at.button(key="tab2_step1_next_btn").disabled)
+
+            # When re-collect mode is enabled and auto-save is on, collecting saves to the cache sheet
+            with (
+                patch("src.ui.tab_formalize.CHECKPOINTS_DIR", cp_dir),
+                patch("src.ui.tab_formalize.COLLECTED_CACHE_SPREADSHEET_ID", "target_sid"),
+                patch("src.ui.tab_formalize.COLLECTED_CACHE_WORKSHEET_NAME", "collected_team_updates"),
+                patch("src.ui.tab_formalize.get_dashboard_setting", side_effect=lambda k, d="": d),
+                patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
+                patch("src.ui.tab_formalize.load_collected_teams_from_sheet", return_value=None) as mock_load_none,
+                patch("src.ui.tab_formalize.get_authenticated_gspread_client", return_value=MagicMock()),
+                patch("src.ui.tab_formalize.collect_teams_with_progress", return_value=(df_cached, [])),
+                patch("src.ui.tab_formalize.save_collected_teams_to_sheet", return_value={"status": "saved", "rows_written": len(df_cached)}) as mock_save,
+            ):
+                at2 = AppTest.from_function(_run_formalize, default_timeout=15).run()
+                at2.checkbox(key="tab2_coll_recollect_mode").set_value(True).run()
+                at2.button(key="tab2_collect_teams_btn").click().run()
+                mock_load_none.assert_called_once()
+                mock_save.assert_called_once()
+
+    def test_step3_hybrid_resolution_quick_actions_and_revalidation(self):
+        def _run_formalize():
+            from src.ui.tab_formalize import render_formalize_tab
+
+            render_formalize_tab("admin")
+
+        df_coll = pd.DataFrame([
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "3",
+            },
+            {
+                "employee_user_id": "00456", "employee_name": "User Two", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "", "evaluator_name": "", "evaluator_club": "", "evaluator_team": "",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "4",
+            },
+        ])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cp_dir = Path(tmpdir) / "checkpoints"
+            cp_dir.mkdir()
+            _sample_users_df().to_csv(cp_dir / "standardized_users.csv", index=False, encoding="utf-8-sig")
+            _sample_baseline_df().to_csv(cp_dir / "master_relationships.csv", index=False, encoding="utf-8-sig")
+
+            with (
+                patch("src.ui.tab_formalize.CHECKPOINTS_DIR", cp_dir),
+                patch("src.ui.tab_formalize.COLLECTED_CACHE_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.TARGET_SPREADSHEET_ID", ""),
+                patch("src.ui.tab_formalize.get_dashboard_setting", return_value=""),
+                patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}}),
+                patch("src.ui.tab_formalize.get_authenticated_gspread_client", return_value=MagicMock()),
+                patch("src.ui.tab_formalize.collect_teams_with_progress", return_value=(df_coll, [])),
+            ):
+                at = AppTest.from_function(_run_formalize, default_timeout=15).run()
+                at.button(key="tab2_collect_teams_btn").click().run()
+                at.button(key="tab2_step1_next_btn").click().run()
+                at.button(key="tab2_run_reconcile_btn").click().run()
+                at.button(key="tab2_step2_next_btn").click().run()
+
+                # 1. Deduplicate button disabled until confirmed
+                self.assertTrue(at.button(key="tab2_dedup_apply_btn").disabled)
+                at.checkbox(key="tab2_dedup_confirm").set_value(True).run()
+                self.assertFalse(at.button(key="tab2_dedup_apply_btn").disabled)
+                at.button(key="tab2_dedup_apply_btn").click().run()
+
+                self.assertEqual(len(at.session_state["tab2_df_collected"]), 2)
+                self.assertEqual(len(at.session_state["tab2_staging_audit_log"]), 1)
+
+                # 2. Bulk delete missing_evaluator_id -> 0 blocking errors left
+                self.assertTrue(at.button(key="tab2_cat_del_apply_btn").disabled)
+                at.checkbox(key="tab2_cat_del_confirm").set_value(True).run()
+                at.button(key="tab2_cat_del_apply_btn").click().run()
+
+                self.assertEqual(len(at.session_state["tab2_df_collected"]), 1)
+                self.assertEqual(len(at.session_state["tab2_staging_audit_log"]), 2)
+                self.assertTrue(any("Blocking errors remaining: 0" in s.value for s in at.success))

@@ -30,6 +30,24 @@ def _resolve_path(env_var: str, default_relative: str) -> Path:
 
 _load_dotenv(BASE_DIR / ".env")
 
+
+def _get_config_str(key: str, default: str = "") -> str:
+    """Read config from environment/.env first, then Streamlit secrets if available."""
+    env_val = os.getenv(key)
+    if env_val is not None and str(env_val).strip():
+        return str(env_val).strip()
+    try:
+        import streamlit as st
+
+        if key in st.secrets:
+            sec_val = str(st.secrets[key]).strip()
+            if sec_val:
+                return sec_val
+    except Exception:
+        pass
+    return default
+
+
 # Local credential & registry paths
 CREDENTIALS_FILE = _resolve_path("GOOGLE_CREDENTIALS_PATH", "secrets/credentials.json")
 AUTHORIZED_USER_FILE = _resolve_path("GOOGLE_TOKEN_PATH", "secrets/authorized_user.json")
@@ -46,23 +64,20 @@ EXPORTS_DIR = BASE_DIR / "data" / "exports"
 REPORTS_DIR = BASE_DIR / "reports"
 MONITORING_REPORTS_DIR = REPORTS_DIR / "collection_monitoring"
 
-# Google Spreadsheet IDs
-SOURCE_SPREADSHEET_ID = os.getenv(
-    "SOURCE_SPREADSHEET_ID", "1qjQo6zCs-Shn7kaOAUPpnPHjskjub6xwR23N2_sD3ZA"
-)
-TARGET_SPREADSHEET_ID = os.getenv(
-    "TARGET_SPREADSHEET_ID", "12_j4GeIyKhWmRw7RBLNv0j06IY0vgXs5EEMzwjlGxcY"
-)
-TEMPLATE_SPREADSHEET_ID = os.getenv(
-    "TEMPLATE_SPREADSHEET_ID", "1GvjFtvngNcGvCFJvuh9ElcOXNTUqfn0l07whwS2pYtg"
-)
-FINAL_MASTER_SPREADSHEET_ID = os.getenv(
-    "FINAL_MASTER_SPREADSHEET_ID", "13A7J0p7ufDlS0o1KCQak_T1BRFqGlYch1m4IGtWD_4A"
-)
-FINAL_MASTER_WORKSHEET_GID = int(os.getenv("FINAL_MASTER_WORKSHEET_GID", "1255188154"))
-REPORT_SPREADSHEET_ID = os.getenv("REPORT_SPREADSHEET_ID", "").strip()
-ACCOUNT_SPREADSHEET_ID = os.getenv("ACCOUNT_SPREADSHEET_ID", "").strip()
-ACCOUNT_WORKSHEET_NAME = os.getenv("ACCOUNT_WORKSHEET_NAME", "").strip()
+# Google Spreadsheet IDs (configured via .env or Streamlit Secrets)
+SOURCE_SPREADSHEET_ID = _get_config_str("SOURCE_SPREADSHEET_ID")
+TARGET_SPREADSHEET_ID = _get_config_str("TARGET_SPREADSHEET_ID")
+TEMPLATE_SPREADSHEET_ID = _get_config_str("TEMPLATE_SPREADSHEET_ID")
+FINAL_MASTER_SPREADSHEET_ID = _get_config_str("FINAL_MASTER_SPREADSHEET_ID")
+FINAL_MASTER_WORKSHEET_GID = int(_get_config_str("FINAL_MASTER_WORKSHEET_GID", "0") or "0")
+REPORT_SPREADSHEET_ID = _get_config_str("REPORT_SPREADSHEET_ID")
+ACCOUNT_SPREADSHEET_ID = _get_config_str("ACCOUNT_SPREADSHEET_ID")
+ACCOUNT_WORKSHEET_NAME = _get_config_str("ACCOUNT_WORKSHEET_NAME")
+CHECKPOINT_SPREADSHEET_ID = _get_config_str("CHECKPOINT_SPREADSHEET_ID") or TARGET_SPREADSHEET_ID
+CHECKPOINT_USERS_TAB = _get_config_str("CHECKPOINT_USERS_TAB", "user")
+CHECKPOINT_MASTER_TAB = _get_config_str("CHECKPOINT_MASTER_TAB", "master_evaluations")
+COLLECTED_CACHE_SPREADSHEET_ID = _get_config_str("COLLECTED_CACHE_SPREADSHEET_ID") or TARGET_SPREADSHEET_ID
+COLLECTED_CACHE_WORKSHEET_NAME = _get_config_str("COLLECTED_CACHE_WORKSHEET_NAME", "collected_team_updates")
 
 # Source worksheet IDs
 RAW_DATA_WORKSHEET_ID = 1598350389
