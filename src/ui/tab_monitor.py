@@ -850,9 +850,10 @@ def load_invalid_evaluator_preview(
     team_name: str,
     employee_id: str | None = None,
     spreadsheet_id: str = "",
+    mode: str = "invalid_evaluator",
     gc=None,
 ) -> dict:
-    """Admin-gated read-only preview of INVALID_EVALUATOR rows in master_evaluations."""
+    """Admin-gated read-only preview of INVALID_EVALUATOR or SELF_EVALUATION rows in master_evaluations."""
     require_admin(role, "Preview Delete Invalid Evaluator Rows")
     if snapshot is None:
         raise ValueError("No monitoring snapshot is loaded.")
@@ -862,6 +863,7 @@ def load_invalid_evaluator_preview(
         gc=client,
         spreadsheet_id=resolved_sid,
         employee_id=employee_id,
+        mode=mode,
     )
 
 
@@ -873,9 +875,10 @@ def execute_invalid_evaluator_resolution(
     expected_fingerprint: str,
     employee_id: str | None = None,
     spreadsheet_id: str = "",
+    mode: str = "invalid_evaluator",
     gc=None,
 ) -> dict:
-    """Execute Admin-authorized deletion of INVALID_EVALUATOR rows in Google Sheets and refresh team snapshot."""
+    """Execute Admin-authorized deletion of INVALID_EVALUATOR / SELF_EVALUATION rows and refresh team snapshot."""
     require_admin(role, "Delete Invalid Evaluator Rows")
     if snapshot is None:
         raise ValueError("No monitoring snapshot is loaded.")
@@ -888,6 +891,7 @@ def execute_invalid_evaluator_resolution(
         row_numbers=row_numbers,
         expected_fingerprint=expected_fingerprint,
         employee_id=employee_id,
+        mode=mode,
     )
     try:
         rescan_result = rescan_single_team_into_snapshot(
@@ -1582,6 +1586,19 @@ def _render_detail_panel_fragment(
                             invalid_eval_issues=invalid_eval_issues,
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="invalid_evaluator",
+                        )
+                    self_eval_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "SELF_EVALUATION"
+                    ]
+                    if not self_eval_issues.empty:
+                        _render_invalid_evaluator_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            invalid_eval_issues=self_eval_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="self_evaluation",
                         )
                     invalid_sup_count_issues = filtered_issues[
                         filtered_issues["Issue Type"].astype(str).str.strip()
@@ -3099,23 +3116,28 @@ def _render_invalid_evaluator_resolution_panel(
     invalid_eval_issues: pd.DataFrame,
     selected_sid: str,
     cache_clear_cb: Callable[[], None],
+    mode: str = "invalid_evaluator",
 ) -> None:
-    """Admin-only quick action to delete INVALID_EVALUATOR rows from master_evaluations."""
+    """Admin-only quick action to delete INVALID_EVALUATOR or SELF_EVALUATION rows from master_evaluations."""
     require_admin(role, "Delete Invalid Evaluator Rows")
     teams = sorted({str(t).strip() for t in invalid_eval_issues["Team"].tolist() if str(t).strip()})
     if not teams:
         return
 
-    with st.expander(
-        f"Quick Action: Delete INVALID_EVALUATOR Rows ({len(invalid_eval_issues)})",
-        expanded=(len(teams) == 1),
-    ):
-        st.caption(
-            "Delete `master_evaluations` rows with blank or malformed `evaluator_user_id` "
-            "from the target team Google Sheet."
-        )
+    is_self = mode == "self_evaluation"
+    key_prefix = "self_eval" if is_self else "invalid_eval"
+    issue_label = "SELF_EVALUATION" if is_self else "INVALID_EVALUATOR"
+    expander_title = f"Quick Action: Delete {issue_label} Rows ({len(invalid_eval_issues)})"
+    caption_text = (
+        "Delete `master_evaluations` rows where `evaluator_user_id` equals `employee_user_id`."
+        if is_self
+        else "Delete `master_evaluations` rows with blank or malformed `evaluator_user_id` from the target team Google Sheet."
+    )
+
+    with st.expander(expander_title, expanded=(len(teams) == 1)):
+        st.caption(caption_text)
         c1, c2 = st.columns([1.4, 1.4])
-        target_team = c1.selectbox("Team", options=teams, key="invalid_eval_team_sel")
+        target_team = c1.selectbox("Team", options=teams, key=f"{key_prefix}_team_sel")
         team_emps = sorted({
             str(e).strip()
             for e in invalid_eval_issues[
@@ -3126,22 +3148,23 @@ def _render_invalid_evaluator_resolution_panel(
         emp_scope = c2.selectbox(
             "Employee Scope",
             options=["All listed employees in team", *team_emps],
-            key="invalid_eval_emp_sel",
+            key=f"{key_prefix}_emp_sel",
         )
         target_emp = "" if emp_scope == "All listed employees in team" else emp_scope
 
-        if st.button("Load Live Preview from Google Sheet", key="invalid_eval_preview_btn"):
+        if st.button("Load Live Preview from Google Sheet", key=f"{key_prefix}_preview_btn"):
             try:
                 sid_override = selected_sid if len(teams) == 1 else ""
-                with st.spinner(f"Inspecting `{target_team}` Google Sheet for INVALID_EVALUATOR rows..."):
+                with st.spinner(f"Inspecting `{target_team}` Google Sheet for {issue_label} rows..."):
                     prev = load_invalid_evaluator_preview(
                         role=role,
                         snapshot=snapshot,
                         team_name=target_team,
                         employee_id=target_emp or None,
                         spreadsheet_id=sid_override,
+                        mode=mode,
                     )
-                st.session_state["invalid_eval_preview_state"] = {
+                st.session_state[f"{key_prefix}_preview_state"] = {
                     "team_name": target_team,
                     "employee_id": target_emp,
                     "preview": prev,
@@ -3153,7 +3176,7 @@ def _render_invalid_evaluator_resolution_panel(
                 )
                 st.error(st.session_state["last_invalid_eval_error"])
 
-        prev_state = st.session_state.get("invalid_eval_preview_state")
+        prev_state = st.session_state.get(f"{key_prefix}_preview_state")
         if (
             not isinstance(prev_state, dict)
             or prev_state.get("team_name") != target_team
@@ -3164,7 +3187,7 @@ def _render_invalid_evaluator_resolution_panel(
         preview = prev_state["preview"]
         rows = preview.get("rows") or []
         if not rows:
-            st.success(f"No live INVALID_EVALUATOR rows remaining in `{target_team}`.")
+            st.success(f"No live {issue_label} rows remaining in `{target_team}`.")
             return
 
         preview_table = pd.DataFrame([
@@ -3181,17 +3204,22 @@ def _render_invalid_evaluator_resolution_panel(
 
         row_numbers = [int(r["sheet_row_number"]) for r in rows]
         confirm_delete = st.checkbox(
-            f"I confirm permanently deleting {len(row_numbers)} INVALID_EVALUATOR row(s) in `{target_team}`.",
-            key=f"invalid_eval_confirm_chk_{preview['fingerprint'][:8]}",
+            f"I confirm permanently deleting {len(row_numbers)} {issue_label} row(s) in `{target_team}`.",
+            key=f"{key_prefix}_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        btn_label = (
+            "Delete Self-Evaluation Row(s) & Refresh Team"
+            if is_self
+            else "Delete Invalid Evaluator Row(s) & Refresh Team"
         )
         if st.button(
-            "Delete Invalid Evaluator Row(s) & Refresh Team",
+            btn_label,
             type="primary",
             disabled=not confirm_delete,
-            key="invalid_eval_apply_btn",
+            key=f"{key_prefix}_apply_btn",
         ):
             try:
-                with st.spinner(f"Deleting {len(row_numbers)} INVALID_EVALUATOR row(s) in '{target_team}' and refreshing team snapshot..."):
+                with st.spinner(f"Deleting {len(row_numbers)} {issue_label} row(s) in '{target_team}' and refreshing team snapshot..."):
                     outcome = execute_invalid_evaluator_resolution(
                         role=role,
                         snapshot=snapshot,
@@ -3200,6 +3228,7 @@ def _render_invalid_evaluator_resolution_panel(
                         expected_fingerprint=preview["fingerprint"],
                         employee_id=target_emp or None,
                         spreadsheet_id=preview["spreadsheet_id"],
+                        mode=mode,
                     )
             except Exception as error:
                 st.session_state["last_invalid_eval_error"] = (
@@ -3208,12 +3237,12 @@ def _render_invalid_evaluator_resolution_panel(
                 st.error(st.session_state["last_invalid_eval_error"])
                 return
 
-            st.session_state.pop("invalid_eval_preview_state", None)
+            st.session_state.pop(f"{key_prefix}_preview_state", None)
             st.session_state.pop("last_invalid_eval_error", None)
             dres = outcome["delete"]
             if outcome["status"] == "deleted":
                 st.session_state["last_invalid_eval_feedback"] = (
-                    f"Deleted {dres['deleted_count']} INVALID_EVALUATOR row(s) "
+                    f"Deleted {dres['deleted_count']} {issue_label} row(s) "
                     f"in `{target_team}` and refreshed team snapshot."
                 )
                 st.session_state.pop("snapshot_selector", None)

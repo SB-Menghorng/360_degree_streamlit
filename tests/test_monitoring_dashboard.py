@@ -776,6 +776,21 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_invalid_evaluator_resolution("viewer", snap, "General Accounting", [2, 3], prev["fingerprint"])
 
+        # Self-evaluation mode ("self_evaluation")
+        me_values.append(["G4B-700", "G4B-700", "Peer", "2026", "2"])  # row 5 -> self-eval
+        self_prev = find_invalid_evaluator_rows(mock_gc, "sid_simi", mode="self_evaluation")
+        self.assertEqual(self_prev["match_count"], 1)
+        self.assertEqual(self_prev["rows"][0]["sheet_row_number"], 5)
+        self_res = delete_invalid_evaluator_rows(
+            mock_gc,
+            "sid_simi",
+            row_numbers=[5],
+            expected_fingerprint=self_prev["fingerprint"],
+            mode="self_evaluation",
+        )
+        self.assertEqual(self_res["deleted_row_numbers"], [5])
+        self.assertEqual(post_calls[-1]["requests"][0]["deleteDimension"]["range"]["startIndex"], 4)
+
     def test_extra_supervisor_preview_delete_stale_and_rbac(self):
         from src.sheets_client import find_extra_supervisor_rows, delete_extra_supervisor_rows
         from src.ui.tab_monitor import load_extra_supervisor_preview, execute_extra_supervisor_resolution

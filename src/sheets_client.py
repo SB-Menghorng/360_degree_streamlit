@@ -2276,18 +2276,22 @@ def find_invalid_evaluator_rows(
     spreadsheet_id: str,
     employee_id: str | None = None,
     tab_name: str = "master_evaluations",
+    mode: str = "invalid_evaluator",
     max_header_scan_rows: int = 25,
     max_retries: int | None = 5,
     retry_forever: bool = False,
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
 ) -> dict:
-    """Inspect master_evaluations for non-template rows with blank or malformed evaluator_user_id."""
+    """Inspect master_evaluations for blank/malformed evaluator_user_id ('invalid_evaluator') or self-evaluations ('self_evaluation')."""
     from src.collection_monitoring import validate_employee_id
     from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    clean_mode = str(mode or "invalid_evaluator").strip().lower()
+    if clean_mode not in ("invalid_evaluator", "self_evaluation"):
+        raise ValueError("mode must be 'invalid_evaluator' or 'self_evaluation'.")
 
     target_emp = ""
     if employee_id is not None and str(employee_id).strip():
@@ -2328,10 +2332,16 @@ def find_invalid_evaluator_rows(
 
         raw_eval = str(row_map.get("evaluator_user_id", "")).strip()
         eval_id, eval_issue = validate_employee_id(raw_eval)
-        if eval_issue is None and eval_id is not None:
-            continue
-
         norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        if clean_mode == "invalid_evaluator":
+            if eval_issue is None and eval_id is not None:
+                continue
+            reason_str = str(eval_issue or "INVALID")
+        else:
+            if not (norm_emp and eval_id and norm_emp == eval_id):
+                continue
+            reason_str = "SELF_EVALUATION (evaluator == employee)"
+
         if target_emp and norm_emp != target_emp:
             continue
 
@@ -2342,7 +2352,7 @@ def find_invalid_evaluator_rows(
             record[field] = row_map.get(field, "")
         record["employee_user_id"] = norm_emp or record.get("employee_user_id", "")
         record["evaluator_user_id"] = raw_eval
-        record["invalid_reason"] = str(eval_issue or "INVALID")
+        record["invalid_reason"] = reason_str
         record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
         matching_rows.append(record)
 
@@ -2365,6 +2375,7 @@ def delete_invalid_evaluator_rows(
     expected_fingerprint: str,
     employee_id: str | None = None,
     tab_name: str = "master_evaluations",
+    mode: str = "invalid_evaluator",
     max_header_scan_rows: int = 25,
     max_retries: int | None = 5,
     retry_forever: bool = False,
@@ -2388,6 +2399,7 @@ def delete_invalid_evaluator_rows(
         spreadsheet_id=spreadsheet_id,
         employee_id=employee_id,
         tab_name=tab_name,
+        mode=mode,
         max_header_scan_rows=max_header_scan_rows,
         max_retries=max_retries,
         retry_forever=retry_forever,
