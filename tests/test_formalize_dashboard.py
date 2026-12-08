@@ -1658,6 +1658,71 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertTrue(wf["reconcile_fresh"])
         self.assertEqual(wf["stages"]["Data Processing"]["status"], STAGE_STATUS_COMPLETED)
 
+    def test_compute_most_selected_peers_ranking_dedup_year_scope_and_exclusions(self):
+        from src.formalize_dashboard import compute_most_selected_peers
+
+        # Empty / None input returns has_data=False cleanly
+        empty_res = compute_most_selected_peers(None)
+        self.assertFalse(empty_res["has_data"])
+        self.assertTrue(empty_res["df_ranked"].empty)
+
+        df_users = pd.DataFrame([
+            {"user_id": "G4A-101", "user_eng_name": "Alice Peer", "team": "IT", "club": "Tech", "status": "working"},
+            {"user_id": "G4A-102", "user_eng_name": "Bob Peer", "team": "Finance", "club": "Corp", "status": "working"},
+            {"user_id": "G4A-201", "user_eng_name": "Emp One", "team": "IT", "club": "Tech", "status": "working"},
+            {"user_id": "G4A-202", "user_eng_name": "Emp Two", "team": "IT", "club": "Tech", "status": "working"},
+            {"user_id": "G4A-203", "user_eng_name": "Emp Three", "team": "Finance", "club": "Corp", "status": "working"},
+            {"user_id": "G4A-999", "user_eng_name": "Resigned Peer", "team": "IT", "club": "Tech", "status": "resigned"},
+        ])
+
+        df_eval = pd.DataFrame([
+            # Alice selected by 3 unique employees in 2026 (+ 1 duplicate cross-team row that must not double-count)
+            {"employee_user_id": "G4A-201", "evaluator_user_id": "G4A-101", "evaluator_name": "Alice", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-201", "evaluator_user_id": "G4A-101", "evaluator_name": "Alice", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-202", "evaluator_user_id": "G4A-101", "evaluator_name": "Alice", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-203", "evaluator_user_id": "G4A-101", "evaluator_name": "Alice", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            # Bob selected by 1 employee in 2026
+            {"employee_user_id": "G4A-201", "evaluator_user_id": "G4A-102", "evaluator_name": "Bob", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            # Exclusions: Supervisor row, INACTIVE row, wrong year (2025), self-evaluation, resigned peer, invalid ID, template row
+            {"employee_user_id": "G4A-202", "evaluator_user_id": "G4A-102", "evaluator_name": "Bob", "relationship_type": "Supervisor", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-203", "evaluator_user_id": "G4A-102", "evaluator_name": "Bob", "relationship_type": "Peer", "status": "INACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-203", "evaluator_user_id": "G4A-102", "evaluator_name": "Bob", "relationship_type": "Peer", "status": "ACTIVE", "year": "2025"},
+            {"employee_user_id": "G4A-102", "evaluator_user_id": "G4A-102", "evaluator_name": "Bob", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-201", "evaluator_user_id": "G4A-999", "evaluator_name": "Resigned", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "G4A-201", "evaluator_user_id": "BAD ID!", "evaluator_name": "Bad", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+            {"employee_user_id": "example", "evaluator_user_id": "template", "evaluator_name": "Tpl", "relationship_type": "Peer", "status": "ACTIVE", "year": "2026"},
+        ])
+
+        res = compute_most_selected_peers(df_eval, df_users=df_users, evaluation_year="2026", top_n=10)
+        self.assertTrue(res["has_data"])
+        self.assertEqual(res["summary"]["total_unique_peer_selections"], 4)
+        self.assertEqual(res["summary"]["unique_peers_selected"], 2)
+        self.assertEqual(res["summary"]["top_peer_id"], "G4A-101")
+        self.assertEqual(res["summary"]["top_peer_name"], "Alice Peer")
+        self.assertEqual(res["summary"]["max_selections"], 3)
+        self.assertEqual(res["summary"]["excluded_duplicate_count"], 1)
+        self.assertGreaterEqual(res["summary"]["excluded_invalid_count"], 3)
+        self.assertEqual(list(res["df_ranked"]["evaluator_user_id"]), ["G4A-101", "G4A-102"])
+        self.assertEqual(list(res["df_ranked"]["selection_count"]), [3, 1])
+
+        # Team filter scopes to Finance only
+        fin_res = compute_most_selected_peers(
+            df_eval, df_users=df_users, evaluation_year="2026", team_filter="Finance"
+        )
+        self.assertTrue(fin_res["has_data"])
+        self.assertEqual(list(fin_res["df_ranked"]["evaluator_user_id"]), ["G4A-102"])
+
+        # Team aggregation ranks IT (3 selections) ahead of Finance (1 selection)
+        from src.formalize_dashboard import compute_peer_selections_by_team
+
+        df_teams = compute_peer_selections_by_team(res["df_all_ranked"], top_n=10)
+        self.assertEqual(list(df_teams["team"]), ["IT", "Finance"])
+        self.assertEqual(list(df_teams["total_selections"]), [3, 1])
+        self.assertEqual(df_teams.iloc[0]["top_peer_name"], "Alice Peer")
+        df_teams_search = compute_peer_selections_by_team(res["df_all_ranked"], search_query="bob")
+        self.assertEqual(list(df_teams_search["team"]), ["Finance"])
+        self.assertEqual(int(df_teams_search.iloc[0]["rank"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

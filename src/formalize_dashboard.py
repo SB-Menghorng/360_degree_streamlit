@@ -2514,3 +2514,351 @@ def sync_updated_baseline_to_sheet(
         "master_rows_written": master_rows_written,
         "df_master_synced": df_master_out,
     }
+
+
+PEER_RANKING_COLUMNS = [
+    "rank",
+    "evaluator_user_id",
+    "evaluator_name",
+    "team",
+    "club",
+    "selection_count",
+    "share_pct",
+    "rank_label",
+    "highlight_tier",
+]
+
+
+def compute_most_selected_peers(
+    df_evaluations: pd.DataFrame | None,
+    df_users: pd.DataFrame | None = None,
+    evaluation_year: str | None = DEFAULT_EVALUATION_YEAR,
+    evaluation_round: int | str | None = None,
+    team_filter: str | None = None,
+    top_n: int | None = 15,
+    require_known_users: bool = True,
+) -> dict:
+    """Rank users by how many unique employees selected them as an active Peer evaluator."""
+    from src.account_data import validate_employee_id
+
+    target_year = str(evaluation_year or "").strip()
+    target_round = str(evaluation_round).strip() if evaluation_round not in (None, "") else ""
+    empty_ranked = pd.DataFrame(columns=PEER_RANKING_COLUMNS)
+
+    def _empty_result(excluded_invalid: int = 0, excluded_duplicates: int = 0, years: list[str] | None = None) -> dict:
+        return {
+            "has_data": False,
+            "df_ranked": empty_ranked.copy(),
+            "df_all_ranked": empty_ranked.copy(),
+            "available_teams": [],
+            "available_years": years or [],
+            "summary": {
+                "evaluation_year": target_year,
+                "total_unique_peer_selections": 0,
+                "unique_peers_selected": 0,
+                "max_selections": 0,
+                "avg_selections": 0.0,
+                "top_peer_id": "",
+                "top_peer_name": "",
+                "excluded_invalid_count": excluded_invalid,
+                "excluded_duplicate_count": excluded_duplicates,
+            },
+        }
+
+    if df_evaluations is None or df_evaluations.empty:
+        return _empty_result()
+
+    required_eval_cols = {"employee_user_id", "evaluator_user_id", "relationship_type"}
+    if not required_eval_cols.issubset(set(df_evaluations.columns)):
+        return _empty_result()
+
+    user_lookup: dict[str, dict[str, str]] = {}
+    known_working_ids: set[str] = set()
+    non_working_ids: set[str] = set()
+    has_user_roster = False
+
+    if df_users is not None and not df_users.empty and "user_id" in df_users.columns:
+        has_user_roster = True
+        for _, urow in df_users.iterrows():
+            raw_uid = str(urow.get("user_id", "")).strip()
+            if not raw_uid:
+                continue
+            norm_uid, uid_err = validate_employee_id(raw_uid)
+            uid = (norm_uid if (uid_err is None and norm_uid) else raw_uid).upper()
+            st_val = str(urow.get("status", "working") or "working").strip().lower()
+            if st_val in _NON_WORKING_STATUS_VALUES:
+                non_working_ids.add(uid)
+                continue
+            known_working_ids.add(uid)
+            if uid not in user_lookup:
+                eng_name = str(urow.get("user_eng_name", "") or "").strip()
+                kh_name = str(urow.get("user_kh_name", "") or "").strip()
+                user_lookup[uid] = {
+                    "name": eng_name or kh_name,
+                    "team": str(urow.get("team", "") or "").strip(),
+                    "club": str(urow.get("club", "") or "").strip(),
+                }
+
+    has_status_col = "status" in df_evaluations.columns
+    has_year_col = "year" in df_evaluations.columns
+    round_col = (
+        "evaluation_round"
+        if "evaluation_round" in df_evaluations.columns
+        else ("round" if "round" in df_evaluations.columns else "")
+    )
+
+    seen_pairs: set[tuple[str, str, str]] = set()
+    selection_counts: dict[str, int] = {}
+    fallback_meta: dict[str, dict[str, str]] = {}
+    discovered_years: set[str] = set()
+    excluded_invalid_count = 0
+    excluded_duplicate_count = 0
+
+    for _, row in df_evaluations.iterrows():
+        if is_template_or_empty_evaluation_row(row):
+            continue
+
+        rel_type = str(row.get("relationship_type", "") or "").strip().lower()
+        if rel_type != "peer":
+            continue
+
+        if has_status_col:
+            row_status = str(row.get("status", "") or "").strip().upper()
+            if row_status == "INACTIVE":
+                continue
+            if row_status != "ACTIVE":
+                excluded_invalid_count += 1
+                continue
+
+        row_year = str(row.get("year", "") or "").strip() if has_year_col else target_year
+        if has_year_col and not row_year:
+            excluded_invalid_count += 1
+            continue
+        if row_year:
+            discovered_years.add(row_year)
+        if target_year and has_year_col and row_year != target_year:
+            continue
+
+        if target_round and round_col:
+            raw_round = str(row.get(round_col, "") or "").strip()
+            if raw_round and raw_round != target_round:
+                continue
+
+        raw_emp = str(row.get("employee_user_id", "") or "").strip()
+        raw_eval = str(row.get("evaluator_user_id", "") or "").strip()
+        emp_norm, emp_issue = validate_employee_id(raw_emp)
+        eval_norm, eval_issue = validate_employee_id(raw_eval)
+        if emp_issue is not None or eval_issue is not None or not emp_norm or not eval_norm:
+            excluded_invalid_count += 1
+            continue
+
+        emp_uid = emp_norm.upper()
+        eval_uid = eval_norm.upper()
+        if emp_uid == eval_uid:
+            excluded_invalid_count += 1
+            continue
+
+        if eval_uid in non_working_ids or emp_uid in non_working_ids:
+            excluded_invalid_count += 1
+            continue
+        if has_user_roster and require_known_users:
+            if eval_uid not in known_working_ids or emp_uid not in known_working_ids:
+                excluded_invalid_count += 1
+                continue
+
+        pair_key = (emp_uid, eval_uid, row_year)
+        if pair_key in seen_pairs:
+            excluded_duplicate_count += 1
+            continue
+        seen_pairs.add(pair_key)
+
+        selection_counts[eval_uid] = selection_counts.get(eval_uid, 0) + 1
+        meta = fallback_meta.setdefault(eval_uid, {"name": "", "team": "", "club": ""})
+        ev_name = str(row.get("evaluator_name", "") or "").strip()
+        ev_team = str(row.get("evaluator_team", "") or "").strip()
+        ev_club = str(row.get("evaluator_club", "") or "").strip()
+        if ev_name and not meta["name"]:
+            meta["name"] = ev_name
+        if ev_team and not meta["team"]:
+            meta["team"] = ev_team
+        if ev_club and not meta["club"]:
+            meta["club"] = ev_club
+
+    sorted_years = sorted(discovered_years)
+    if not selection_counts:
+        return _empty_result(
+            excluded_invalid=excluded_invalid_count,
+            excluded_duplicates=excluded_duplicate_count,
+            years=sorted_years,
+        )
+
+    all_records: list[dict] = []
+    for eval_uid, cnt in selection_counts.items():
+        u_meta = user_lookup.get(eval_uid, {})
+        f_meta = fallback_meta.get(eval_uid, {})
+        resolved_name = u_meta.get("name") or f_meta.get("name") or eval_uid
+        resolved_team = u_meta.get("team") or f_meta.get("team") or "Unassigned"
+        resolved_club = u_meta.get("club") or f_meta.get("club") or ""
+        all_records.append({
+            "evaluator_user_id": eval_uid,
+            "evaluator_name": resolved_name,
+            "team": resolved_team,
+            "club": resolved_club,
+            "selection_count": int(cnt),
+        })
+
+    available_teams = sorted({
+        r["team"] for r in all_records if r["team"] and r["team"] != "Unassigned"
+    })
+
+    norm_team_filter = str(team_filter or "").strip()
+    if norm_team_filter and norm_team_filter.lower() != "all teams":
+        filtered_records = [
+            r for r in all_records if r["team"].strip().lower() == norm_team_filter.lower()
+        ]
+    else:
+        filtered_records = all_records
+
+    if not filtered_records:
+        res = _empty_result(
+            excluded_invalid=excluded_invalid_count,
+            excluded_duplicates=excluded_duplicate_count,
+            years=sorted_years,
+        )
+        res["available_teams"] = available_teams
+        return res
+
+    filtered_records.sort(
+        key=lambda r: (
+            -r["selection_count"],
+            r["evaluator_name"].lower(),
+            r["evaluator_user_id"],
+        )
+    )
+
+    total_selections = sum(r["selection_count"] for r in filtered_records)
+    ranked_rows: list[dict] = []
+    for idx, rec in enumerate(filtered_records, start=1):
+        share = (rec["selection_count"] / total_selections * 100.0) if total_selections else 0.0
+        if idx <= 3:
+            tier = "Top 3"
+        elif idx <= 10:
+            tier = "Top 4–10"
+        else:
+            tier = "Rank 11+"
+        label_name = (
+            rec["evaluator_name"]
+            if rec["evaluator_name"].upper() == rec["evaluator_user_id"]
+            else f"{rec['evaluator_name']} ({rec['evaluator_user_id']})"
+        )
+        ranked_rows.append({
+            "rank": idx,
+            "evaluator_user_id": rec["evaluator_user_id"],
+            "evaluator_name": rec["evaluator_name"],
+            "team": rec["team"],
+            "club": rec["club"],
+            "selection_count": rec["selection_count"],
+            "share_pct": round(share, 2),
+            "rank_label": f"#{idx}  {label_name}",
+            "highlight_tier": tier,
+        })
+
+    df_all_ranked = pd.DataFrame(ranked_rows, columns=PEER_RANKING_COLUMNS)
+    df_ranked = (
+        df_all_ranked.head(int(top_n)).copy()
+        if top_n is not None and int(top_n) > 0
+        else df_all_ranked.copy()
+    )
+    top_row = ranked_rows[0]
+
+    return {
+        "has_data": True,
+        "df_ranked": df_ranked,
+        "df_all_ranked": df_all_ranked,
+        "available_teams": available_teams,
+        "available_years": sorted_years,
+        "summary": {
+            "evaluation_year": target_year,
+            "total_unique_peer_selections": int(total_selections),
+            "unique_peers_selected": len(ranked_rows),
+            "max_selections": int(top_row["selection_count"]),
+            "avg_selections": round(total_selections / len(ranked_rows), 1),
+            "top_peer_id": top_row["evaluator_user_id"],
+            "top_peer_name": top_row["evaluator_name"],
+            "excluded_invalid_count": excluded_invalid_count,
+            "excluded_duplicate_count": excluded_duplicate_count,
+        },
+    }
+
+
+TEAM_PEER_RANKING_COLUMNS = [
+    "rank",
+    "team",
+    "total_selections",
+    "peers_selected_count",
+    "avg_selections_per_peer",
+    "top_peer_name",
+    "top_peer_id",
+    "top_peer_count",
+    "share_pct",
+    "rank_label",
+    "highlight_tier",
+]
+
+
+def compute_peer_selections_by_team(
+    df_all_ranked: pd.DataFrame | None,
+    top_n: int | None = 15,
+    search_query: str = "",
+) -> pd.DataFrame:
+    """Aggregate ranked peer evaluators by team to visualize peer-selection volume across teams."""
+    if df_all_ranked is None or df_all_ranked.empty:
+        return pd.DataFrame(columns=TEAM_PEER_RANKING_COLUMNS)
+
+    grand_total = int(df_all_ranked["selection_count"].sum())
+    grouped_rows: list[dict] = []
+    for team_name, grp in df_all_ranked.groupby("team", sort=False):
+        grp_sorted = grp.sort_values(
+            by=["selection_count", "evaluator_name", "evaluator_user_id"],
+            ascending=[False, True, True],
+        )
+        top_peer = grp_sorted.iloc[0]
+        team_total = int(grp_sorted["selection_count"].sum())
+        peer_cnt = int(len(grp_sorted))
+        grouped_rows.append({
+            "team": str(team_name),
+            "total_selections": team_total,
+            "peers_selected_count": peer_cnt,
+            "avg_selections_per_peer": round(team_total / peer_cnt, 1) if peer_cnt else 0.0,
+            "top_peer_name": str(top_peer["evaluator_name"]),
+            "top_peer_id": str(top_peer["evaluator_user_id"]),
+            "top_peer_count": int(top_peer["selection_count"]),
+        })
+
+    grouped_rows.sort(key=lambda r: (-r["total_selections"], r["team"].lower()))
+
+    ranked_teams: list[dict] = []
+    for idx, rec in enumerate(grouped_rows, start=1):
+        share = (rec["total_selections"] / grand_total * 100.0) if grand_total else 0.0
+        tier = "Top 3" if idx <= 3 else ("Top 4–10" if idx <= 10 else "Rank 11+")
+        ranked_teams.append({
+            "rank": idx,
+            **rec,
+            "share_pct": round(share, 2),
+            "rank_label": f"#{idx}  {rec['team']}",
+            "highlight_tier": tier,
+        })
+
+    df_teams = pd.DataFrame(ranked_teams, columns=TEAM_PEER_RANKING_COLUMNS)
+    q = str(search_query or "").strip().lower()
+    if q:
+        mask = (
+            df_teams["team"].astype(str).str.lower().str.contains(q, regex=False)
+            | df_teams["top_peer_name"].astype(str).str.lower().str.contains(q, regex=False)
+            | df_teams["top_peer_id"].astype(str).str.lower().str.contains(q, regex=False)
+        )
+        df_teams = df_teams[mask].copy()
+
+    if top_n is not None and int(top_n) > 0:
+        return df_teams.head(int(top_n)).copy()
+    return df_teams
