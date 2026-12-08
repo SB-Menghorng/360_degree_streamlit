@@ -713,6 +713,69 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         self.assertEqual(norm_res["updated_count"], 1)
         self.assertEqual(post_calls[-1]["data"], [{"range": "'master_evaluations'!C6", "values": [["Subordinate"]]}])
 
+    def test_invalid_evaluator_preview_delete_stale_and_rbac(self):
+        from src.sheets_client import find_invalid_evaluator_rows, delete_invalid_evaluator_rows
+        from src.ui.tab_monitor import load_invalid_evaluator_preview, execute_invalid_evaluator_resolution
+
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type", "year", "round"],
+            ["KFP1-010", "", "Peer", "2026", "2"],       # row 2 -> BLANK
+            ["KFP1-010", "BAD ID!", "Peer", "2026", "2"], # row 3 -> MALFORMED
+            ["KFP1-010", "G4A-100", "Peer", "2026", "2"], # row 4 -> valid
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "master_evaluations" in url:
+                    resp.json.return_value = {"values": me_values}
+                else:
+                    resp.json.return_value = {
+                        "sheets": [{"properties": {"title": "master_evaluations", "sheetId": 303}}]
+                    }
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_invalid_evaluator_rows(mock_gc, "sid_ga")
+        self.assertEqual(prev["match_count"], 2)
+        self.assertEqual([r["sheet_row_number"] for r in prev["rows"]], [2, 3])
+
+        # Stale fingerprint must block deletion
+        with self.assertRaises(ValueError):
+            delete_invalid_evaluator_rows(
+                mock_gc,
+                "sid_ga",
+                row_numbers=[2, 3],
+                expected_fingerprint="stale_fp",
+            )
+
+        # Valid deletion deletes descending rows 3, 2
+        res = delete_invalid_evaluator_rows(
+            mock_gc,
+            "sid_ga",
+            row_numbers=[2, 3],
+            expected_fingerprint=prev["fingerprint"],
+        )
+        self.assertEqual(res["deleted_row_numbers"], [3, 2])
+        self.assertEqual(res["deleted_count"], 2)
+        reqs = post_calls[-1]["requests"]
+        self.assertEqual([r["deleteDimension"]["range"]["startIndex"] for r in reqs], [2, 1])
+        self.assertEqual(reqs[0]["deleteDimension"]["range"]["sheetId"], 303)
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "General Accounting", "Spreadsheet ID": "sid_ga"}])}}
+        with self.assertRaises(PermissionError):
+            load_invalid_evaluator_preview("viewer", snap, "General Accounting")
+        with self.assertRaises(PermissionError):
+            execute_invalid_evaluator_resolution("viewer", snap, "General Accounting", [2, 3], prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):

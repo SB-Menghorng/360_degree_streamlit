@@ -2271,6 +2271,189 @@ def fill_unknown_relationship_type_cells(
     }
 
 
+def find_invalid_evaluator_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect master_evaluations for non-template rows with blank or malformed evaluator_user_id."""
+    from src.collection_monitoring import validate_employee_id
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for invalid evaluator preview ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_worksheet_header(
+        values,
+        required_headers=("employee_user_id", "evaluator_user_id"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    max_len = len(headers)
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+
+        raw_eval = str(row_map.get("evaluator_user_id", "")).strip()
+        eval_id, eval_issue = validate_employee_id(raw_eval)
+        if eval_issue is None and eval_id is not None:
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        if target_emp and norm_emp != target_emp:
+            continue
+
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+        }
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp or record.get("employee_user_id", "")
+        record["evaluator_user_id"] = raw_eval
+        record["invalid_reason"] = str(eval_issue or "INVALID")
+        record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def delete_invalid_evaluator_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete master_evaluations rows with blank/malformed evaluator_user_id."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = [int(r) for r in row_numbers]
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+    if len(set(target_rows)) != len(target_rows):
+        raise ValueError("row_numbers must not contain duplicate row numbers.")
+
+    current_preview = find_invalid_evaluator_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload invalid-evaluator rows before deleting."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not current_row_numbers:
+        raise ValueError("No invalid-evaluator rows remain to delete.")
+    if set(target_rows) != current_row_numbers:
+        raise ValueError(
+            f"row_numbers {sorted(target_rows)} must match previewed invalid-evaluator rows "
+            f"{sorted(current_row_numbers)}."
+        )
+
+    sheet_id = _get_worksheet_sheet_id(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        tab_name=tab_name,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    sorted_delete_rows = sorted(target_rows, reverse=True)
+    batch_requests = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": row_num - 1,
+                    "endIndex": row_num,
+                }
+            }
+        }
+        for row_num in sorted_delete_rows
+    ]
+    del_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+        json={"requests": batch_requests},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"delete {len(sorted_delete_rows)} invalid evaluator rows in '{tab_name}' ({spreadsheet_id})",
+    )
+    del_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": current_preview["employee_id"],
+        "deleted_row_numbers": sorted_delete_rows,
+        "deleted_count": len(sorted_delete_rows),
+    }
+
+
 _VALID_RELATIONSHIP_TYPES = ("Peer", "Supervisor", "Subordinate")
 
 
