@@ -1344,3 +1344,497 @@ def fill_missing_evaluation_year_cells(
         "updated_row_numbers": sorted_rows,
         "updated_count": len(sorted_rows),
     }
+
+
+def _col_idx_to_letter(idx: int) -> str:
+    col = ""
+    num = int(idx) + 1
+    while num > 0:
+        num, rem = divmod(num - 1, 26)
+        col = chr(65 + rem) + col
+    return col
+
+
+def find_supervisor_conflict_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_ids: list[str] | set[str] | None = None,
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect team_member & master_evaluations for live SUPERVISOR_CONFLICT rows and fingerprint."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    emp_filter = (
+        {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
+        if employee_ids
+        else None
+    )
+
+    def _read_tab(tab_name: str) -> list[list]:
+        rng = f"'{tab_name}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab_name}' for supervisor conflict preview ({spreadsheet_id})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    tm_values = _read_tab("team_member")
+    me_values = _read_tab("master_evaluations")
+
+    def _find_cols(values: list[list], required: tuple[str, ...]) -> tuple[int, dict[str, int]]:
+        for r_idx in range(min(len(values), max_header_scan_rows)):
+            norm_map = {str(c).strip().lower(): c_i for c_i, c in enumerate(values[r_idx]) if str(c).strip()}
+            if all(req in norm_map for req in required):
+                return r_idx, {req: norm_map[req] for req in required}
+        raise ValueError(f"Could not find required header columns {required} in spreadsheet '{spreadsheet_id}'.")
+
+    tm_hdr_idx, tm_cols = _find_cols(tm_values, ("user_id", "user_supervisor_id"))
+    me_hdr_idx, me_cols = _find_cols(me_values, ("employee_user_id", "evaluator_user_id", "relationship_type"))
+
+    tm_by_emp: dict[str, tuple[int, str]] = {}
+    for idx in range(tm_hdr_idx + 1, len(tm_values)):
+        row = tm_values[idx]
+        raw_uid = str(row[tm_cols["user_id"]]).strip() if tm_cols["user_id"] < len(row) else ""
+        if not raw_uid:
+            continue
+        norm_uid = _normalize_roster_user_id(raw_uid)
+        raw_sup = str(row[tm_cols["user_supervisor_id"]]).strip() if tm_cols["user_supervisor_id"] < len(row) else ""
+        norm_sup = _normalize_roster_user_id(raw_sup) if raw_sup else ""
+        tm_by_emp[norm_uid] = (idx + 1, norm_sup)
+
+    me_sup_by_emp: dict[str, list[tuple[int, str]]] = {}
+    for idx in range(me_hdr_idx + 1, len(me_values)):
+        row = me_values[idx]
+        rel = str(row[me_cols["relationship_type"]]).strip().lower() if me_cols["relationship_type"] < len(row) else ""
+        if rel != "supervisor":
+            continue
+        raw_emp = str(row[me_cols["employee_user_id"]]).strip() if me_cols["employee_user_id"] < len(row) else ""
+        raw_eval = str(row[me_cols["evaluator_user_id"]]).strip() if me_cols["evaluator_user_id"] < len(row) else ""
+        if not raw_emp or not raw_eval:
+            continue
+        norm_emp = _normalize_roster_user_id(raw_emp)
+        norm_eval = _normalize_roster_user_id(raw_eval)
+        me_sup_by_emp.setdefault(norm_emp, []).append((idx + 1, norm_eval))
+
+    conflicts: list[dict] = []
+    for emp_id, (tm_row, tm_sup) in sorted(tm_by_emp.items()):
+        if emp_filter is not None and emp_id not in emp_filter:
+            continue
+        sup_entries = me_sup_by_emp.get(emp_id, [])
+        if not tm_sup or len(sup_entries) != 1:
+            continue
+        me_row, me_sup = sup_entries[0]
+        if me_sup and tm_sup != me_sup:
+            conflicts.append({
+                "employee_user_id": emp_id,
+                "tm_sheet_row": tm_row,
+                "expected_value": tm_sup,
+                "me_sheet_row": me_row,
+                "actual_value": me_sup,
+            })
+
+    fp_payload = json.dumps(
+        {
+            "tm_sup_col": tm_cols["user_supervisor_id"],
+            "me_eval_col": me_cols["evaluator_user_id"],
+            "conflicts": conflicts,
+        },
+        sort_keys=True,
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "rows": conflicts,
+        "tm_sup_col_letter": _col_idx_to_letter(tm_cols["user_supervisor_id"]),
+        "me_eval_col_letter": _col_idx_to_letter(me_cols["evaluator_user_id"]),
+        "fingerprint": fingerprint,
+    }
+
+
+def resolve_supervisor_conflict_cells(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    source_choice: str,
+    employee_ids: list[str] | tuple[str, ...],
+    expected_fingerprint: str,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Resolve SUPERVISOR_CONFLICT by updating either master_evaluations (expected) or team_member (actual)."""
+    choice = str(source_choice or "").strip().lower()
+    if choice not in ("expected", "actual"):
+        raise ValueError("source_choice must be 'expected' or 'actual'.")
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+    target_emps = [_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()]
+    if not target_emps:
+        raise ValueError("employee_ids must be non-empty.")
+
+    current = find_supervisor_conflict_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_ids=target_emps,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current["fingerprint"] != expected_fingerprint:
+        raise RuntimeError(
+            "Stale preview detected: Google Sheet supervisor rows changed after preview was loaded. "
+            "Please reload preview before updating."
+        )
+
+    batch_data: list[dict] = []
+    updated_items: list[dict] = []
+    for row in current["rows"]:
+        if choice == "expected":
+            target_tab = "master_evaluations"
+            target_range = f"'{target_tab}'!{current['me_eval_col_letter']}{row['me_sheet_row']}"
+            new_val = row["expected_value"]
+        else:
+            target_tab = "team_member"
+            target_range = f"'{target_tab}'!{current['tm_sup_col_letter']}{row['tm_sheet_row']}"
+            new_val = row["actual_value"]
+        batch_data.append({"range": target_range, "values": [[new_val]]})
+        updated_items.append({
+            "employee_user_id": row["employee_user_id"],
+            "target_tab": target_tab,
+            "target_range": target_range,
+            "new_value": new_val,
+        })
+
+    if not batch_data:
+        raise ValueError("No matching live SUPERVISOR_CONFLICT rows found to update.")
+
+    upd_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchUpdate",
+        json={"valueInputOption": "USER_ENTERED", "data": batch_data},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"resolve {len(batch_data)} supervisor conflict(s) using '{choice}' ({spreadsheet_id})",
+    )
+    upd_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "source_choice": choice,
+        "updated_count": len(updated_items),
+        "updated_items": updated_items,
+    }
+
+
+def find_not_working_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    target_user_ids: list[str] | set[str],
+    include_team_member: bool = True,
+    team_member_tab: str = "team_member",
+    master_evaluations_tab: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect master_evaluations and (optionally) team_member for rows referencing NOT_WORKING IDs."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_ids = sorted(
+        {_normalize_roster_user_id(u) for u in target_user_ids if str(u).strip()}
+    )
+    if not target_ids:
+        raise ValueError("target_user_ids must be non-empty.")
+    target_set = set(target_ids)
+
+    def _read_tab(tab_name: str) -> list[list]:
+        rng = f"'{tab_name}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab_name}' for not-working row preview ({spreadsheet_id})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    def _find_cols(values: list[list], required: tuple[str, ...]) -> tuple[int, dict[str, int]]:
+        for r_idx in range(min(len(values), max_header_scan_rows)):
+            norm_map = {str(c).strip().lower(): c_i for c_i, c in enumerate(values[r_idx]) if str(c).strip()}
+            if all(req in norm_map for req in required):
+                return r_idx, norm_map
+        raise ValueError(f"Could not find required header columns {required} in spreadsheet '{spreadsheet_id}'.")
+
+    me_values = _read_tab(master_evaluations_tab)
+    me_hdr_idx, me_cols = _find_cols(me_values, ("employee_user_id", "evaluator_user_id"))
+
+    me_rows: list[dict] = []
+    for idx in range(me_hdr_idx + 1, len(me_values)):
+        row = me_values[idx]
+        emp_idx = me_cols["employee_user_id"]
+        eval_idx = me_cols["evaluator_user_id"]
+        emp_id = _normalize_roster_user_id(row[emp_idx]) if emp_idx < len(row) else ""
+        eval_id = _normalize_roster_user_id(row[eval_idx]) if eval_idx < len(row) else ""
+        matched_roles: list[str] = []
+        if emp_id in target_set:
+            matched_roles.append("employee")
+        if eval_id in target_set:
+            matched_roles.append("evaluator")
+        if not matched_roles:
+            continue
+        rel_idx = me_cols.get("relationship_type")
+        rel_val = str(row[rel_idx]).strip() if rel_idx is not None and rel_idx < len(row) else ""
+        me_rows.append(
+            {
+                "sheet_row_number": idx + 1,
+                "employee_user_id": emp_id,
+                "evaluator_user_id": eval_id,
+                "relationship_type": rel_val,
+                "matched_roles": matched_roles,
+            }
+        )
+
+    tm_rows: list[dict] = []
+    tm_user_id_col_idx: int | None = None
+    if include_team_member:
+        tm_values = _read_tab(team_member_tab)
+        tm_hdr_idx, tm_cols = _find_cols(tm_values, ("user_id",))
+        tm_user_id_col_idx = tm_cols["user_id"]
+        name_idx = tm_cols.get("user_name")
+        status_idx = tm_cols.get("user_status")
+        for idx in range(tm_hdr_idx + 1, len(tm_values)):
+            row = tm_values[idx]
+            uid = _normalize_roster_user_id(row[tm_user_id_col_idx]) if tm_user_id_col_idx < len(row) else ""
+            if uid not in target_set:
+                continue
+            tm_rows.append(
+                {
+                    "sheet_row_number": idx + 1,
+                    "user_id": uid,
+                    "user_name": str(row[name_idx]).strip() if name_idx is not None and name_idx < len(row) else "",
+                    "user_status": str(row[status_idx]).strip() if status_idx is not None and status_idx < len(row) else "",
+                }
+            )
+
+    fp_payload = json.dumps(
+        {
+            "spreadsheet_id": spreadsheet_id,
+            "target_user_ids": target_ids,
+            "include_team_member": bool(include_team_member),
+            "master_evaluations_rows": [
+                (r["sheet_row_number"], r["employee_user_id"], r["evaluator_user_id"])
+                for r in me_rows
+            ],
+            "team_member_rows": [
+                (r["sheet_row_number"], r["user_id"])
+                for r in tm_rows
+            ],
+        },
+        sort_keys=True,
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "target_user_ids": target_ids,
+        "include_team_member": bool(include_team_member),
+        "master_evaluations_tab": master_evaluations_tab,
+        "team_member_tab": team_member_tab,
+        "team_member_user_id_col_idx": tm_user_id_col_idx,
+        "master_evaluations_rows": me_rows,
+        "team_member_rows": tm_rows,
+        "master_evaluations_count": len(me_rows),
+        "team_member_count": len(tm_rows),
+        "total_count": len(me_rows) + len(tm_rows),
+        "fingerprint": fingerprint,
+    }
+
+
+def delete_not_working_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    target_user_ids: list[str] | set[str],
+    expected_fingerprint: str,
+    include_team_member: bool = True,
+    team_member_tab: str = "team_member",
+    master_evaluations_tab: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete rows referencing NOT_WORKING IDs from master_evaluations and optionally team_member."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    current_preview = find_not_working_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        target_user_ids=target_user_ids,
+        include_team_member=include_team_member,
+        team_member_tab=team_member_tab,
+        master_evaluations_tab=master_evaluations_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: sheet rows changed since preview. "
+            "Reload the preview before deleting."
+        )
+    if current_preview["total_count"] == 0:
+        raise ValueError("No matching NOT_WORKING rows found to delete.")
+
+    me_delete_rows = sorted(
+        [int(r["sheet_row_number"]) for r in current_preview["master_evaluations_rows"]],
+        reverse=True,
+    )
+    if me_delete_rows:
+        me_sheet_id = _get_worksheet_sheet_id(
+            gc=gc,
+            spreadsheet_id=spreadsheet_id,
+            tab_name=master_evaluations_tab,
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+        )
+        me_requests = [
+            {
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": me_sheet_id,
+                        "dimension": "ROWS",
+                        "startIndex": row_num - 1,
+                        "endIndex": row_num,
+                    }
+                }
+            }
+            for row_num in me_delete_rows
+        ]
+        me_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+            json={"requests": me_requests},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"delete {len(me_delete_rows)} not-working rows in '{master_evaluations_tab}' ({spreadsheet_id})",
+        )
+        me_resp.raise_for_status()
+
+    tm_delete_rows = sorted(
+        [int(r["sheet_row_number"]) for r in current_preview["team_member_rows"]],
+        reverse=True,
+    )
+    tm_resolution_method = "none"
+    if include_team_member and tm_delete_rows:
+        tm_sheet_id = _get_worksheet_sheet_id(
+            gc=gc,
+            spreadsheet_id=spreadsheet_id,
+            tab_name=team_member_tab,
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+        )
+        tm_requests = [
+            {
+                "deleteDimension": {
+                    "range": {
+                        "sheetId": tm_sheet_id,
+                        "dimension": "ROWS",
+                        "startIndex": row_num - 1,
+                        "endIndex": row_num,
+                    }
+                }
+            }
+            for row_num in tm_delete_rows
+        ]
+        try:
+            tm_resp = call_with_429_retry(
+                gc.http_client.request,
+                "post",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+                json={"requests": tm_requests},
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"delete {len(tm_delete_rows)} not-working rows in '{team_member_tab}' ({spreadsheet_id})",
+            )
+            tm_resp.raise_for_status()
+            tm_resolution_method = "delete_dimension"
+        except Exception as del_error:
+            if not _is_protected_cell_error(del_error):
+                raise
+            uid_col_idx = current_preview["team_member_user_id_col_idx"]
+            uid_col_letter = _col_index_to_letter(int(uid_col_idx))
+            clear_ranges = [f"'{team_member_tab}'!{uid_col_letter}{row_num}" for row_num in tm_delete_rows]
+            try:
+                clear_resp = call_with_429_retry(
+                    gc.http_client.request,
+                    "post",
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchClear",
+                    json={"ranges": clear_ranges},
+                    max_retries=max_retries,
+                    retry_forever=retry_forever,
+                    initial_wait=initial_wait,
+                    max_wait=max_wait,
+                    context=f"clear not-working user_id cells {clear_ranges} in '{team_member_tab}' ({spreadsheet_id})",
+                )
+                clear_resp.raise_for_status()
+                tm_resolution_method = "clear_user_id"
+            except Exception as clear_error:
+                if _is_protected_cell_error(clear_error):
+                    raise RuntimeError(
+                        f"Cannot remove not-working member row(s) in '{team_member_tab}': "
+                        f"both row deletion and clearing cell(s) {clear_ranges} are blocked by Google Sheets "
+                        "protection. Ask the spreadsheet owner to unprotect column A or grant edit permission."
+                    ) from clear_error
+                raise
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "target_user_ids": current_preview["target_user_ids"],
+        "deleted_master_evaluations_rows": me_delete_rows,
+        "deleted_master_evaluations_count": len(me_delete_rows),
+        "deleted_team_member_rows": tm_delete_rows,
+        "deleted_team_member_count": len(tm_delete_rows),
+        "team_member_resolution_method": tm_resolution_method,
+        "total_deleted_count": len(me_delete_rows) + len(tm_delete_rows),
+    }

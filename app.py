@@ -129,30 +129,44 @@ def _main() -> None:
         st.divider()
         st.subheader("Snapshot")
         if runs:
+            run_options = [r["label"] for r in runs]
+            if report_id:
+                run_options.append("Latest Published (Google Sheets)")
             selected_label = st.selectbox(
                 "Saved Monitoring Run",
-                options=[r["label"] for r in runs],
+                options=run_options,
                 index=0,
                 key="snapshot_selector",
             )
-            for run in runs:
-                if run["label"] == selected_label:
-                    selected_summary_path = run["summary_path"]
-                    break
+            if selected_label == "Latest Published (Google Sheets)":
+                selected_summary_path = None
+            else:
+                for run in runs:
+                    if run["label"] == selected_label:
+                        selected_summary_path = run["summary_path"]
+                        break
         elif report_id:
             st.caption("Cloud mode: loading latest published snapshot from Google Sheets.")
         else:
             st.caption("No saved snapshots found.")
 
-        if st.button("Refresh Data", key="refresh_disk_btn"):
+        if st.button("Refresh Data", key="refresh_disk_btn", width="stretch"):
             _clear_snapshot_caches()
+            st.session_state.pop("snapshot_selector", None)
+            st.session_state["_refresh_feedback"] = "Snapshot data refreshed."
             st.rerun()
 
-        snapshot = (
-            _cached_load_snapshot(str(selected_summary_path))
-            if selected_summary_path
-            else (_cached_load_sheets_snapshot(report_id) if report_id else None)
-        )
+        refresh_msg = st.session_state.pop("_refresh_feedback", "")
+        if refresh_msg:
+            st.toast(refresh_msg)
+            st.caption(refresh_msg)
+
+        with st.spinner("Loading snapshot data..."):
+            snapshot = (
+                _cached_load_snapshot(str(selected_summary_path))
+                if selected_summary_path
+                else (_cached_load_sheets_snapshot(report_id) if report_id else None)
+            )
 
         st.divider()
         st.subheader("Navigation")

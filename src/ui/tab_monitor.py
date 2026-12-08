@@ -28,10 +28,14 @@ from src.monitoring_dashboard import (
 )
 from src.sheets_client import (
     delete_duplicate_team_member_rows,
+    delete_not_working_rows,
     fill_missing_evaluation_year_cells,
     find_duplicate_team_member_rows,
     find_missing_evaluation_year_rows,
+    find_not_working_rows,
+    find_supervisor_conflict_rows,
     get_authenticated_gspread_client,
+    resolve_supervisor_conflict_cells,
 )
 from src.ui.components import (
     render_csv_download,
@@ -519,6 +523,235 @@ def execute_missing_year_resolution(
     return {
         "status": "updated",
         "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_not_working_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | set[str],
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of Google Sheet rows referencing NOT_WORKING IDs."""
+    require_admin(role, "Preview Remove Not Working Employee/Evaluator Rows")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=target_user_ids,
+        include_team_member=include_team_member,
+    )
+
+
+def execute_not_working_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | tuple[str, ...] | set[str],
+    expected_fingerprint: str,
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized deletion of NOT_WORKING rows in Google Sheets and refresh team snapshot."""
+    require_admin(role, "Remove Not Working Employee/Evaluator Rows")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    delete_result = delete_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=list(target_user_ids),
+        expected_fingerprint=expected_fingerprint,
+        include_team_member=include_team_member,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "deleted_but_persistence_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "deleted_but_refresh_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "deleted",
+        "delete": delete_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_supervisor_conflict_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of live SUPERVISOR_CONFLICT rows in Google Sheets."""
+    require_admin(role, "Preview Supervisor Conflict Resolution")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_supervisor_conflict_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_ids=employee_ids,
+    )
+
+
+def execute_supervisor_conflict_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    source_choice: str,
+    employee_ids: list[str] | tuple[str, ...],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized SUPERVISOR_CONFLICT fix on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Resolve Supervisor Conflict")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = resolve_supervisor_conflict_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        source_choice=source_choice,
+        employee_ids=employee_ids,
+        expected_fingerprint=expected_fingerprint,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_not_working_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | set[str],
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of Google Sheet rows referencing NOT_WORKING IDs."""
+    require_admin(role, "Preview Remove Not Working Employee/Evaluator Rows")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=target_user_ids,
+        include_team_member=include_team_member,
+    )
+
+
+def execute_not_working_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | tuple[str, ...] | set[str],
+    expected_fingerprint: str,
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized deletion of NOT_WORKING rows in Google Sheets and refresh team snapshot."""
+    require_admin(role, "Remove Not Working Employee/Evaluator Rows")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    delete_result = delete_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=list(target_user_ids),
+        expected_fingerprint=expected_fingerprint,
+        include_team_member=include_team_member,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "deleted_but_persistence_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "deleted_but_refresh_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "deleted",
+        "delete": delete_result,
         "rescan": rescan_result,
         "snapshot": rescan_result["snapshot"],
     }
@@ -1037,6 +1270,31 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    sup_conflict_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "SUPERVISOR_CONFLICT"
+                    ]
+                    if not sup_conflict_issues.empty:
+                        _render_supervisor_conflict_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            sup_conflict_issues=sup_conflict_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    not_working_issues = filtered_issues[
+                        filtered_issues["Issue Type"]
+                        .astype(str)
+                        .str.strip()
+                        .isin({"NOT_WORKING_EVALUATOR", "NOT_WORKING_EMPLOYEE"})
+                    ]
+                    if not not_working_issues.empty:
+                        _render_not_working_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            not_working_issues=not_working_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -1396,6 +1654,18 @@ def render_monitor_tab(
         st.warning(st.session_state["last_year_resolution_warning"])
     if st.session_state.get("last_year_resolution_error"):
         st.error(st.session_state["last_year_resolution_error"])
+    if st.session_state.get("last_sup_conflict_feedback"):
+        st.success(st.session_state["last_sup_conflict_feedback"])
+    if st.session_state.get("last_sup_conflict_warning"):
+        st.warning(st.session_state["last_sup_conflict_warning"])
+    if st.session_state.get("last_sup_conflict_error"):
+        st.error(st.session_state["last_sup_conflict_error"])
+    if st.session_state.get("last_not_working_feedback"):
+        st.success(st.session_state["last_not_working_feedback"])
+    if st.session_state.get("last_not_working_warning"):
+        st.warning(st.session_state["last_not_working_warning"])
+    if st.session_state.get("last_not_working_error"):
+        st.error(st.session_state["last_not_working_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -1870,4 +2140,310 @@ def _render_missing_year_resolution_panel(
                     "Run a live scan or Refresh Data to update the dashboard."
                 )
                 st.session_state.pop("last_year_resolution_feedback", None)
+                st.rerun()
+
+
+def _render_supervisor_conflict_resolution_panel(
+    role: str,
+    snapshot: dict,
+    sup_conflict_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to resolve SUPERVISOR_CONFLICT by choosing Expected vs Actual value."""
+    require_admin(role, "Resolve Supervisor Conflict")
+    with st.expander(f"Quick Action: Resolve SUPERVISOR_CONFLICT ({len(sup_conflict_issues)})", expanded=True):
+        st.caption(
+            "Choose whether to keep **Expected Value** (`team_member.user_supervisor_id`, updating `master_evaluations`) "
+            "or **Actual Value** (`master_evaluations` Supervisor ID, updating `team_member.user_supervisor_id`)."
+        )
+        teams = sorted({str(t).strip() for t in sup_conflict_issues["Team"].tolist() if str(t).strip()})
+        if not teams:
+            return
+        sel_team = st.selectbox("Team", options=teams, key="sup_conflict_team_sel")
+        team_rows = sup_conflict_issues[sup_conflict_issues["Team"].astype(str).str.strip() == sel_team]
+        emp_opts = sorted({str(e).strip() for e in team_rows["Employee ID"].tolist() if str(e).strip()})
+        sel_emps = st.multiselect(
+            "Employee IDs (leave empty for all listed in team)",
+            options=emp_opts,
+            default=emp_opts,
+            key="sup_conflict_emp_ms",
+        )
+        target_emps = sel_emps or emp_opts
+        source_label = st.radio(
+            "Value to Keep (Source of Truth)",
+            options=[
+                "Expected Value (keep team_member.user_supervisor_id -> update master_evaluations)",
+                "Actual Value (keep master_evaluations Supervisor -> update team_member.user_supervisor_id)",
+            ],
+            index=0,
+            key="sup_conflict_source_radio",
+        )
+        source_choice = "expected" if source_label.startswith("Expected Value") else "actual"
+
+        if st.button("Load Live Preview from Google Sheet", key="sup_conflict_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                prev = load_supervisor_conflict_preview(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=sel_team,
+                    employee_ids=target_emps,
+                    spreadsheet_id=sid_override,
+                )
+                st.session_state["sup_conflict_preview_state"] = {
+                    "team_name": sel_team,
+                    "source_choice": source_choice,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_sup_conflict_error", None)
+            except Exception as error:
+                st.session_state["last_sup_conflict_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_sup_conflict_error"])
+
+        prev_state = st.session_state.get("sup_conflict_preview_state")
+        if not isinstance(prev_state, dict) or prev_state.get("team_name") != sel_team:
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if not rows:
+            st.success(f"No live SUPERVISOR_CONFLICT rows remaining in `{sel_team}`.")
+            return
+
+        preview_table = pd.DataFrame([
+            {
+                "Employee ID": r["employee_user_id"],
+                "Target Tab": "master_evaluations" if source_choice == "expected" else "team_member",
+                "Sheet Row": r["me_sheet_row"] if source_choice == "expected" else r["tm_sheet_row"],
+                "Current Value": r["actual_value"] if source_choice == "expected" else r["expected_value"],
+                "New Value": r["expected_value"] if source_choice == "expected" else r["actual_value"],
+            }
+            for r in rows
+        ])
+        st.dataframe(preview_table, width="stretch", hide_index=True)
+
+        confirm_apply = st.checkbox(
+            f"I confirm updating {len(rows)} row(s) in `{sel_team}` using **{source_choice.upper()} Value**.",
+            key=f"sup_conflict_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        if st.button(
+            "Update Google Sheet & Refresh Team",
+            type="primary",
+            disabled=not confirm_apply,
+            key="sup_conflict_apply_btn",
+        ):
+            try:
+                outcome = execute_supervisor_conflict_resolution(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=sel_team,
+                    source_choice=source_choice,
+                    employee_ids=[r["employee_user_id"] for r in rows],
+                    expected_fingerprint=preview["fingerprint"],
+                    spreadsheet_id=preview["spreadsheet_id"],
+                )
+            except Exception as error:
+                st.session_state["last_sup_conflict_error"] = (
+                    f"Update failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_sup_conflict_error"])
+                return
+
+            st.session_state.pop("sup_conflict_preview_state", None)
+            st.session_state.pop("last_sup_conflict_error", None)
+            upd = outcome["update"]
+            if outcome["status"] == "updated":
+                st.session_state["last_sup_conflict_feedback"] = (
+                    f"Resolved {upd['updated_count']} SUPERVISOR_CONFLICT row(s) in `{sel_team}` "
+                    f"using `{source_choice}` value and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_sup_conflict_warning"] = (
+                    f"Updated {upd['updated_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{sel_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _extract_not_working_ids(team_rows: pd.DataFrame) -> list[str]:
+    """Extract non-working user IDs from NOT_WORKING_EVALUATOR (Actual Value) and NOT_WORKING_EMPLOYEE (Employee ID)."""
+    ids: set[str] = set()
+    for _, row in team_rows.iterrows():
+        itype = str(row.get("Issue Type", "")).strip()
+        if itype == "NOT_WORKING_EVALUATOR":
+            val = str(row.get("Actual Value", "")).strip()
+        elif itype == "NOT_WORKING_EMPLOYEE":
+            val = str(row.get("Employee ID", "")).strip()
+        else:
+            val = ""
+        if val and val != "(blank)":
+            ids.add(val)
+    return sorted(ids)
+
+
+def _render_not_working_resolution_panel(
+    role: str,
+    snapshot: dict,
+    not_working_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to delete all rows related to NOT_WORKING employees/evaluators from target team sheet."""
+    require_admin(role, "Remove Not Working Employee/Evaluator Rows")
+    with st.expander(
+        f"Quick Action: Remove NOT_WORKING Employee/Evaluator Rows ({len(not_working_issues)})",
+        expanded=True,
+    ):
+        st.caption(
+            "Delete rows referencing non-working employee/evaluator IDs from `master_evaluations` "
+            "(and optionally `team_member`) in the target team Google Sheet."
+        )
+        teams = sorted({str(t).strip() for t in not_working_issues["Team"].tolist() if str(t).strip()})
+        if not teams:
+            return
+        sel_team = st.selectbox("Team", options=teams, key="not_working_team_sel")
+        team_rows = not_working_issues[not_working_issues["Team"].astype(str).str.strip() == sel_team]
+        nw_id_opts = _extract_not_working_ids(team_rows)
+        if not nw_id_opts:
+            st.info(f"No valid NOT_WORKING user IDs found in `{sel_team}`.")
+            return
+
+        sel_nw_ids = st.multiselect(
+            "NOT_WORKING User IDs to Remove (leave empty for all listed in team)",
+            options=nw_id_opts,
+            default=nw_id_opts,
+            key="not_working_ids_ms",
+        )
+        target_ids = sel_nw_ids or nw_id_opts
+        include_tm = st.checkbox(
+            "Also delete matching NOT_WORKING rows from `team_member` tab",
+            value=True,
+            key="not_working_include_tm_chk",
+        )
+
+        if st.button("Load Live Preview from Google Sheet", key="not_working_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                prev = load_not_working_preview(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=sel_team,
+                    target_user_ids=target_ids,
+                    include_team_member=include_tm,
+                    spreadsheet_id=sid_override,
+                )
+                st.session_state["not_working_preview_state"] = {
+                    "team_name": sel_team,
+                    "include_team_member": include_tm,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_not_working_error", None)
+            except Exception as error:
+                st.session_state["last_not_working_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_not_working_error"])
+
+        prev_state = st.session_state.get("not_working_preview_state")
+        if not isinstance(prev_state, dict) or prev_state.get("team_name") != sel_team:
+            return
+
+        preview = prev_state["preview"]
+        me_rows = preview.get("master_evaluations_rows") or []
+        tm_rows = preview.get("team_member_rows") or []
+        total_count = int(preview.get("total_count", len(me_rows) + len(tm_rows)))
+        if total_count == 0:
+            st.success(f"No live NOT_WORKING rows remaining in `{sel_team}`.")
+            return
+
+        st.markdown(
+            f"Found **{len(me_rows)}** row(s) in `master_evaluations` and "
+            f"**{len(tm_rows)}** row(s) in `team_member` for {', '.join(f'`{i}`' for i in preview['target_user_ids'])}."
+        )
+        if me_rows:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Tab": "master_evaluations",
+                            "Sheet Row": r["sheet_row_number"],
+                            "Employee ID": r["employee_user_id"],
+                            "Evaluator ID": r["evaluator_user_id"],
+                            "Relationship": r.get("relationship_type", ""),
+                            "Matched As": ", ".join(r.get("matched_roles", [])),
+                        }
+                        for r in me_rows
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+        if tm_rows:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Tab": "team_member",
+                            "Sheet Row": r["sheet_row_number"],
+                            "User ID": r["user_id"],
+                            "Name": r.get("user_name", ""),
+                            "Status": r.get("user_status", ""),
+                        }
+                        for r in tm_rows
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        confirm_delete = st.checkbox(
+            f"I confirm permanently deleting {total_count} row(s) in `{sel_team}` Google Sheet.",
+            key=f"not_working_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        if st.button(
+            "Delete Rows from Google Sheet & Refresh Team",
+            type="primary",
+            disabled=not confirm_delete,
+            key="not_working_apply_btn",
+        ):
+            try:
+                outcome = execute_not_working_resolution(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=sel_team,
+                    target_user_ids=preview["target_user_ids"],
+                    expected_fingerprint=preview["fingerprint"],
+                    include_team_member=bool(prev_state.get("include_team_member", True)),
+                    spreadsheet_id=preview["spreadsheet_id"],
+                )
+            except Exception as error:
+                st.session_state["last_not_working_error"] = (
+                    f"Delete failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_not_working_error"])
+                return
+
+            st.session_state.pop("not_working_preview_state", None)
+            st.session_state.pop("last_not_working_error", None)
+            dres = outcome["delete"]
+            if outcome["status"] == "deleted":
+                st.session_state["last_not_working_feedback"] = (
+                    f"Deleted {dres['deleted_master_evaluations_count']} `master_evaluations` row(s) "
+                    f"and {dres['deleted_team_member_count']} `team_member` row(s) in `{sel_team}`, "
+                    "and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_not_working_warning"] = (
+                    f"Deleted {dres['total_deleted_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{sel_team}` failed: {outcome['refresh_error']}."
+                )
                 st.rerun()

@@ -407,6 +407,157 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             merged_teams = set(res["monitoring_result"]["reports"]["project_tracker"]["Team Name"])
             self.assertEqual(merged_teams, {"CompletedTeam", "PendingTeam"})
 
+    def test_supervisor_conflict_preview_resolve_expected_actual_stale_and_rbac(self):
+        from src.sheets_client import find_supervisor_conflict_rows, resolve_supervisor_conflict_cells
+        from src.ui.tab_monitor import (
+            execute_supervisor_conflict_resolution,
+            load_supervisor_conflict_preview,
+        )
+
+        tm_values = [
+            ["user_id", "user_supervisor_id"],
+            ["G4B-585", "G4A-109"],
+        ]
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type"],
+            ["G4B-585", "G4A-161", "Supervisor"],
+        ]
+        mock_gc = MagicMock()
+        post_calls: list[dict] = []
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "team_member" in url:
+                    resp.json.return_value = {"values": tm_values}
+                else:
+                    resp.json.return_value = {"values": me_values}
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_supervisor_conflict_rows(mock_gc, "sid_kj", employee_ids=["G4B-585"])
+        self.assertEqual(len(prev["rows"]), 1)
+        self.assertEqual(prev["rows"][0]["expected_value"], "G4A-109")
+        self.assertEqual(prev["rows"][0]["actual_value"], "G4A-161")
+
+        # Stale fingerprint must block update
+        with self.assertRaises(RuntimeError):
+            resolve_supervisor_conflict_cells(
+                mock_gc, "sid_kj", "expected", ["G4B-585"], expected_fingerprint="stale_fp"
+            )
+
+        # Keep Expected -> updates master_evaluations.evaluator_user_id
+        res_exp = resolve_supervisor_conflict_cells(
+            mock_gc, "sid_kj", "expected", ["G4B-585"], expected_fingerprint=prev["fingerprint"]
+        )
+        self.assertEqual(res_exp["updated_count"], 1)
+        self.assertEqual(post_calls[-1]["data"][0]["range"], "'master_evaluations'!B2")
+        self.assertEqual(post_calls[-1]["data"][0]["values"], [["G4A-109"]])
+
+        # Keep Actual -> updates team_member.user_supervisor_id
+        res_act = resolve_supervisor_conflict_cells(
+            mock_gc, "sid_kj", "actual", ["G4B-585"], expected_fingerprint=prev["fingerprint"]
+        )
+        self.assertEqual(res_act["updated_count"], 1)
+        self.assertEqual(post_calls[-1]["data"][0]["range"], "'team_member'!B2")
+        self.assertEqual(post_calls[-1]["data"][0]["values"], [["G4A-161"]])
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "Building KJ", "Spreadsheet ID": "sid_kj"}])}}
+        with self.assertRaises(PermissionError):
+            load_supervisor_conflict_preview("viewer", snap, "Building KJ")
+        with self.assertRaises(PermissionError):
+            execute_supervisor_conflict_resolution("viewer", snap, "Building KJ", "expected", ["G4B-585"], prev["fingerprint"])
+
+    def test_not_working_preview_delete_stale_and_rbac(self):
+        from src.sheets_client import find_not_working_rows, delete_not_working_rows
+        from src.ui.tab_monitor import load_not_working_preview, execute_not_working_resolution
+
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type"],
+            ["G4B-2230", "G4B-1942", "Peer"],
+            ["G4B-1771", "G4B-1942", "Peer"],
+            ["G4B-1942", "G4B-2230", "Supervisor"],
+            ["KFP1-070", "KFP3-508", "Peer"],
+        ]
+        tm_values = [
+            ["user_id", "user_name", "user_status"],
+            ["G4B-2230", "Active Emp", "WORKING"],
+            ["G4B-1942", "Left Emp", "NOT_WORKING"],
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "team_member" in url:
+                    resp.json.return_value = {"values": tm_values}
+                elif "master_evaluations" in url:
+                    resp.json.return_value = {"values": me_values}
+                else:
+                    resp.json.return_value = {
+                        "sheets": [
+                            {"properties": {"title": "master_evaluations", "sheetId": 101}},
+                            {"properties": {"title": "team_member", "sheetId": 202}},
+                        ]
+                    }
+            elif method == "post":
+                post_calls.append((url, kwargs["json"]))
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_not_working_rows(mock_gc, "sid_fg", target_user_ids=["G4B-1942"], include_team_member=True)
+        self.assertEqual(prev["master_evaluations_count"], 3)
+        self.assertEqual(prev["team_member_count"], 1)
+        self.assertEqual(prev["total_count"], 4)
+        self.assertEqual([r["sheet_row_number"] for r in prev["master_evaluations_rows"]], [2, 3, 4])
+        self.assertEqual([r["sheet_row_number"] for r in prev["team_member_rows"]], [3])
+
+        # Stale fingerprint must block deletion
+        with self.assertRaises(ValueError):
+            delete_not_working_rows(
+                mock_gc,
+                "sid_fg",
+                target_user_ids=["G4B-1942"],
+                expected_fingerprint="stale_fp",
+                include_team_member=True,
+            )
+
+        # Valid deletion deletes descending row numbers in master_evaluations and team_member
+        res = delete_not_working_rows(
+            mock_gc,
+            "sid_fg",
+            target_user_ids=["G4B-1942"],
+            expected_fingerprint=prev["fingerprint"],
+            include_team_member=True,
+        )
+        self.assertEqual(res["deleted_master_evaluations_rows"], [4, 3, 2])
+        self.assertEqual(res["deleted_team_member_rows"], [3])
+        self.assertEqual(res["total_deleted_count"], 4)
+        self.assertEqual(len(post_calls), 2)
+        me_reqs = post_calls[0][1]["requests"]
+        self.assertEqual([r["deleteDimension"]["range"]["startIndex"] for r in me_reqs], [3, 2, 1])
+        self.assertEqual(me_reqs[0]["deleteDimension"]["range"]["sheetId"], 101)
+        tm_reqs = post_calls[1][1]["requests"]
+        self.assertEqual([r["deleteDimension"]["range"]["startIndex"] for r in tm_reqs], [2])
+        self.assertEqual(tm_reqs[0]["deleteDimension"]["range"]["sheetId"], 202)
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "Finish Goods", "Spreadsheet ID": "sid_fg"}])}}
+        with self.assertRaises(PermissionError):
+            load_not_working_preview("viewer", snap, "Finish Goods", ["G4B-1942"])
+        with self.assertRaises(PermissionError):
+            execute_not_working_resolution("viewer", snap, "Finish Goods", ["G4B-1942"], prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):
