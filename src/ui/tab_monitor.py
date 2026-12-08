@@ -1824,6 +1824,97 @@ def _render_detail_panel_fragment(
             )
 
 
+_COLLECTION_STATUS_RANK = {
+    "COMPLETED": 3,
+    "IN_PROGRESS": 2,
+    "NOT_STARTED": 1,
+}
+
+
+def _compute_overview_member_counts(
+    df_members: pd.DataFrame | None,
+    summary: dict | None = None,
+) -> dict[str, int]:
+    """Compute unique WORKING member counts across teams (matching unique baseline users)."""
+    if df_members is None or df_members.empty or "Employee ID" not in df_members.columns:
+        s = summary or {}
+        return {
+            "working_members": int(s.get("Total Expected Working Members", 0) or 0),
+            "completed_members": int(s.get("Completed Members", 0) or 0),
+            "in_progress_members": int(s.get("In Progress Members", 0) or 0),
+            "not_started_members": int(s.get("Not Started Members", 0) or 0),
+        }
+
+    df_m = df_members.copy()
+    if "Employment Status" in df_m.columns:
+        df_m = df_m[df_m["Employment Status"].astype(str).str.strip().str.upper() == "WORKING"]
+    df_m["_emp_key"] = df_m["Employee ID"].astype(str).str.strip().str.upper()
+    df_m = df_m[df_m["_emp_key"] != ""]
+    if df_m.empty:
+        return {
+            "working_members": 0,
+            "completed_members": 0,
+            "in_progress_members": 0,
+            "not_started_members": 0,
+        }
+
+    if "Collection Status" in df_m.columns:
+        df_m["_st_norm"] = df_m["Collection Status"].astype(str).str.strip().str.upper()
+    else:
+        df_m["_st_norm"] = "NOT_STARTED"
+    df_m["_st_rank"] = df_m["_st_norm"].map(_COLLECTION_STATUS_RANK).fillna(0).astype(int)
+    df_unique = (
+        df_m.sort_values("_st_rank", ascending=False)
+        .drop_duplicates(subset=["_emp_key"], keep="first")
+    )
+    return {
+        "working_members": int(len(df_unique)),
+        "completed_members": int((df_unique["_st_norm"] == "COMPLETED").sum()),
+        "in_progress_members": int((df_unique["_st_norm"] == "IN_PROGRESS").sum()),
+        "not_started_members": int((df_unique["_st_norm"] == "NOT_STARTED").sum()),
+    }
+
+
+def _compute_overview_relationship_counts(
+    df_members: pd.DataFrame | None,
+    df_collected: pd.DataFrame | None = None,
+) -> dict[str, int]:
+    """Compute unique relationship row totals split by Peer, Subordinate, and Supervisor."""
+    if df_collected is not None and not df_collected.empty and "relationship_type" in df_collected.columns:
+        df_rel = df_collected.copy()
+        key_cols = [c for c in ("employee_user_id", "evaluator_user_id", "relationship_type", "year") if c in df_rel.columns]
+        if {"employee_user_id", "evaluator_user_id"}.issubset(df_rel.columns):
+            for c in key_cols:
+                df_rel[c] = df_rel[c].astype(str).str.strip().str.upper()
+            df_rel = df_rel.drop_duplicates(subset=key_cols, keep="first")
+        rel_series = df_rel["relationship_type"].astype(str).str.strip().str.lower()
+        peer = int((rel_series == "peer").sum())
+        sub = int((rel_series == "subordinate").sum())
+        sup = int((rel_series == "supervisor").sum())
+        return {"total": len(df_rel), "peer": peer, "subordinate": sub, "supervisor": sup}
+
+    if df_members is None or df_members.empty:
+        return {"total": 0, "peer": 0, "subordinate": 0, "supervisor": 0}
+
+    df_m = df_members.copy()
+    for col in ("Peer Count", "Subordinate Count", "Supervisor Count"):
+        if col in df_m.columns:
+            df_m[col] = pd.to_numeric(df_m[col], errors="coerce").fillna(0).astype(int)
+        else:
+            df_m[col] = 0
+    if "Employee ID" in df_m.columns:
+        df_m["_emp_key"] = df_m["Employee ID"].astype(str).str.strip().str.upper()
+        df_non_empty = df_m[df_m["_emp_key"] != ""]
+        if not df_non_empty.empty:
+            df_m = df_non_empty.groupby("_emp_key", as_index=False)[
+                ["Peer Count", "Subordinate Count", "Supervisor Count"]
+            ].max()
+    peer = int(df_m["Peer Count"].sum())
+    sub = int(df_m["Subordinate Count"].sum())
+    sup = int(df_m["Supervisor Count"].sum())
+    return {"total": peer + sub + sup, "peer": peer, "subordinate": sub, "supervisor": sup}
+
+
 def render_monitor_tab(
     snapshot: dict | None,
     role: str = "viewer",
@@ -1853,7 +1944,9 @@ def render_monitor_tab(
         cancelling = bool(live_job["cancel_event"].is_set()) if is_scan_running else False
         apply_and_scan_clicked = False
 
-        col_hdr, col_cfg, col_scan, col_pub = st.columns([2.8, 0.9, 1.3, 1.2])
+        col_hdr, col_cfg, col_scan, col_pub = st.columns(
+            [2.8, 0.9, 1.3, 1.2], vertical_alignment="center"
+        )
         with col_hdr:
             render_section_header("Team Progress Overview", subtitle=subtitle)
         with col_cfg:
@@ -2224,14 +2317,27 @@ def render_monitor_tab(
         )
         return
 
+    reports = snapshot["reports"]
+    df_tracker_raw = reports["project_tracker"]
+    df_tracker_display = snapshot["project_tracker_display"]
+    df_members = reports["member_progress"]
+    df_issues = reports["issue_details"]
+    df_sync = reports["team_member_sync"]
+    df_history = snapshot["run_history_all"]
+
     total_teams = int(summary.get("Total Discovered Teams", 0) or 0)
     teams_completed = int(summary.get("Teams Completed", 0) or 0)
-    working_members = int(summary.get("Total Expected Working Members", 0) or 0)
-    completed_members = int(summary.get("Completed Members", 0) or 0)
-    in_progress_members = int(summary.get("In Progress Members", 0) or 0)
-    not_started_members = int(summary.get("Not Started Members", 0) or 0)
+    member_counts = _compute_overview_member_counts(df_members, summary)
+    working_members = member_counts["working_members"]
+    completed_members = member_counts["completed_members"]
+    in_progress_members = member_counts["in_progress_members"]
+    not_started_members = member_counts["not_started_members"]
     total_issues = int(summary.get("Total Issues", 0) or 0)
     completed_pct = (completed_members / working_members * 100.0) if working_members else 0.0
+    rel_counts = _compute_overview_relationship_counts(
+        df_members,
+        st.session_state.get("tab2_df_collected"),
+    )
 
     render_kpi_strip([
         {"label": "Teams Completed", "value": f"{teams_completed} / {total_teams}"},
@@ -2246,13 +2352,16 @@ def render_monitor_tab(
         {"label": "Open Issues", "value": f"{total_issues:,}"},
     ])
 
-    reports = snapshot["reports"]
-    df_tracker_raw = reports["project_tracker"]
-    df_tracker_display = snapshot["project_tracker_display"]
-    df_members = reports["member_progress"]
-    df_issues = reports["issue_details"]
-    df_sync = reports["team_member_sync"]
-    df_history = snapshot["run_history_all"]
+    rel_total = rel_counts["total"]
+    peer_pct = (rel_counts["peer"] / rel_total * 100.0) if rel_total else 0.0
+    sub_pct = (rel_counts["subordinate"] / rel_total * 100.0) if rel_total else 0.0
+    sup_pct = (rel_counts["supervisor"] / rel_total * 100.0) if rel_total else 0.0
+    with st.container(border=True):
+        r_cols = st.columns([1.35, 1, 1, 1])
+        r_cols[0].metric("Relationship Unique Rows", f"{rel_total:,}")
+        r_cols[1].metric("Peer", f"{rel_counts['peer']:,}", delta=f"{peer_pct:.1f}%", delta_color="off")
+        r_cols[2].metric("Subordinate", f"{rel_counts['subordinate']:,}", delta=f"{sub_pct:.1f}%", delta_color="off")
+        r_cols[3].metric("Supervisor", f"{rel_counts['supervisor']:,}", delta=f"{sup_pct:.1f}%", delta_color="off")
 
     with st.container(border=True):
         st.subheader("Team Progress")
@@ -2263,7 +2372,7 @@ def render_monitor_tab(
             selection_mode="single",
             key="tracker_preset_pill",
         )
-        f1, f2, f3 = st.columns([1.2, 1.4, 0.8])
+        f1, f2, f3 = st.columns([1.2, 1.5, 0.7], vertical_alignment="bottom")
         status_opts = (
             sorted([s for s in df_tracker_display["Team Progress Status"].unique() if s])
             if not df_tracker_display.empty

@@ -14,12 +14,15 @@ from src.config import (
 from src.formalize_dashboard import (
     assert_admin_role,
     collect_selected_teams_and_merge,
+    consolidate_unique_master_evaluations,
     load_checkpoints_from_local,
     load_checkpoints_from_sheets,
     load_checkpoints_from_uploads,
     load_collected_teams_from_sheet,
     plan_team_collection,
     save_collected_teams_to_sheet,
+    sync_updated_baseline_to_sheet,
+    update_baseline_users_from_collected,
 )
 from src.monitoring_dashboard import get_dashboard_setting
 from src.registry import load_spreadsheet_registry
@@ -50,6 +53,29 @@ def _extract_incomplete_teams(snapshot: dict | None) -> set[str] | None:
     return {str(v).strip() for v in incomplete["Team Name"].tolist() if str(v).strip()}
 
 
+def _extract_overview_employment_sets(snapshot: dict | None) -> tuple[set[str], set[str]]:
+    """Extract WORKING and NOT_WORKING employee ID sets from the 4A Overview snapshot."""
+    if not isinstance(snapshot, dict):
+        return set(), set()
+    df_members = (snapshot.get("reports") or {}).get("member_progress")
+    if df_members is None or df_members.empty:
+        return set(), set()
+    if "Employee ID" not in df_members.columns or "Employment Status" not in df_members.columns:
+        return set(), set()
+    working: set[str] = set()
+    not_working: set[str] = set()
+    for _, row in df_members.iterrows():
+        uid = str(row.get("Employee ID", "")).strip().upper()
+        emp_st = str(row.get("Employment Status", "")).strip().upper()
+        if not uid:
+            continue
+        if emp_st == "WORKING":
+            working.add(uid)
+        elif emp_st == "NOT_WORKING":
+            not_working.add(uid)
+    return working, not_working
+
+
 def render_collect_page(snapshot: dict | None, role: str | None) -> None:
     """Render the dedicated Collect Updates page for Admin and read-only Viewer."""
     init_formalize_wizard_state()
@@ -66,6 +92,17 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
     if not admin:
         render_readonly_notice("Collect Updates")
 
+    # 4A Completion Readiness Banner
+    if isinstance(snapshot, dict):
+        s_sum = snapshot.get("summary") or {}
+        st.caption(
+            f"4A Overview Snapshot (`{snapshot.get('run_id', 'loaded')}`): "
+            f"Teams Completed `{s_sum.get('Teams Completed', 'N/A')}` / `{s_sum.get('Total Discovered Teams', 'N/A')}` • "
+            f"Open Issues `{s_sum.get('Total Issues', 'N/A')}`"
+        )
+    else:
+        st.info("4A Overview snapshot is not loaded yet. Complete 4A monitoring in **2. Overview** before finalizing updates.")
+
     # Ensure registry is loaded for team summary & selection
     registry = st.session_state.get("tab2_registry")
     if not isinstance(registry, dict) or not registry:
@@ -75,9 +112,9 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
         except Exception:
             registry = {}
 
-    # 3.0 Baseline Checkpoints (needed by Data Processing)
+    # 3.1 Baseline Checkpoints (needed by Data Processing)
     with st.container(border=True):
-        st.markdown("**Baseline Checkpoints (Canonical Roster & Master Baseline)**")
+        st.subheader("3.1 Baseline Checkpoints (Canonical Roster & Master Baseline)")
         default_cp_sheet_id = get_dashboard_setting("CHECKPOINT_SPREADSHEET_ID", CHECKPOINT_SPREADSHEET_ID)
         st.session_state.setdefault("collect_cp_sheet_id", str(default_cp_sheet_id or ""))
         st.session_state.setdefault("collect_cp_users_tab", str(CHECKPOINT_USERS_TAB or "user"))
@@ -146,6 +183,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 if st.button(
                     "Load Checkpoints from Google Sheet",
                     key="collect_load_sheet_cp_btn",
+                    type="primary" if not has_cp else "secondary",
                     disabled=not cfg_cp_sheet_id,
                     width="stretch",
                 ):
@@ -211,7 +249,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
     incomplete_teams = _extract_incomplete_teams(snapshot)
 
     with st.container(border=True):
-        st.subheader("3.1 Collection Summary & 3.2 Configuration")
+        st.subheader("3.2 Team Collection Scope & Execution")
         has_existing_data = bool(
             df_existing is not None
             and not df_existing.empty
@@ -225,26 +263,30 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
         )
         if not has_existing_data and st.session_state.get("collect_source_mode_radio") == "Reuse existing collected data":
             st.session_state.pop("collect_source_mode_radio", None)
-        source_choice = st.radio(
-            "Collection Source",
-            options=source_options,
-            index=0,
-            horizontal=True,
-            key="collect_source_mode_radio",
-            disabled=not admin,
-        )
-        if not has_existing_data:
-            st.caption("No existing team collection is staged yet — collect from source or load Cloud Cache below.")
+
+        cfg_c1, cfg_c2 = st.columns(2)
+        with cfg_c1:
+            source_choice = st.radio(
+                "Collection Source",
+                options=source_options,
+                index=0,
+                horizontal=True,
+                key="collect_source_mode_radio",
+                disabled=not admin,
+            )
+            if not has_existing_data:
+                st.caption("No existing team collection is staged yet — collect from source or load Cloud Cache below.")
         source_mode = "reuse" if source_choice == "Reuse existing collected data" else "recollect"
 
-        scope_choice = st.radio(
-            "Collection Scope",
-            options=["Collect all teams", "Collect only incomplete teams"],
-            index=0,
-            horizontal=True,
-            key="collect_scope_mode_radio",
-            disabled=not admin,
-        )
+        with cfg_c2:
+            scope_choice = st.radio(
+                "Collection Scope",
+                options=["Collect all teams", "Collect only incomplete teams"],
+                index=0,
+                horizontal=True,
+                key="collect_scope_mode_radio",
+                disabled=not admin,
+            )
         scope_mode = "incomplete_only" if scope_choice == "Collect only incomplete teams" else "all"
 
         select_all = st.checkbox(
@@ -429,6 +471,181 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
         st.warning("Collection Errors:")
         st.dataframe(pd.DataFrame(st.session_state["tab2_collection_errors"]), width="stretch", hide_index=True)
 
-    if st.button("Next: Data Processing →", key="collect_next_processing_btn", type="primary"):
-        navigate_to_section("Data Processing")
-        st.rerun()
+    # 3.3 Update Baseline Users & Consolidate Unique Master Evaluations
+    df_staged = st.session_state.get("tab2_df_collected")
+    if df_staged is not None and not df_staged.empty:
+        with st.container(border=True):
+            st.subheader("3.3 Update Baseline Users & Consolidate Unique Master Evaluations")
+            st.caption(
+                "Merges newly discovered users into the baseline `users` dataset (without overwriting existing fields) "
+                "and removes duplicate `master_evaluations` rows across teams before Stage 3 review."
+            )
+            df_base_u = st.session_state.get("tab2_df_users")
+            working_only = st.checkbox(
+                "Only keep working users in Baseline",
+                value=True,
+                key="collect_baseline_working_only",
+                help=(
+                    "Filters out non-working/resigned users and restricts Baseline Users to active working "
+                    "members from the 4A Overview snapshot when loaded."
+                ),
+            )
+            overview_working_ids, overview_not_working_ids = _extract_overview_employment_sets(snapshot)
+            user_preview = update_baseline_users_from_collected(
+                df_base_u,
+                df_staged,
+                working_only=working_only,
+                working_ids=overview_working_ids or None,
+                not_working_ids=overview_not_working_ids or None,
+            )
+            master_preview = consolidate_unique_master_evaluations(
+                df_staged,
+                df_baseline_users=df_base_u,
+            )
+
+            render_kpi_strip([
+                {"label": "Working Baseline Users", "value": user_preview["updated_user_count"]},
+                {"label": "Non-Working Removed", "value": user_preview.get("non_working_removed_count", 0)},
+                {"label": "New Users to Add", "value": user_preview["added_users_count"]},
+                {"label": "Team Updates (Maintain)", "value": user_preview["team_updates_count"]},
+                {"label": "Unique Master Rows", "value": master_preview["unique_rows"]},
+                {"label": "Duplicates Removed", "value": master_preview["duplicates_removed"]},
+            ])
+
+            if not user_preview["team_comparison_df"].empty:
+                with st.expander(
+                    f"Team Comparison: Maintain Team vs Baseline Team ({len(user_preview['team_comparison_df'])} — chooses Maintain Team)",
+                    expanded=True,
+                ):
+                    st.dataframe(user_preview["team_comparison_df"], width="stretch", hide_index=True)
+
+            if not user_preview["added_users_df"].empty:
+                with st.expander(f"Preview New Baseline Users ({user_preview['added_users_count']})", expanded=False):
+                    st.dataframe(user_preview["added_users_df"], width="stretch", hide_index=True)
+
+            if not master_preview["duplicate_preview_df"].empty:
+                with st.expander(
+                    f"Preview Consolidated Duplicates ({master_preview['duplicates_removed']} to remove, "
+                    f"{master_preview['cross_team_duplicates']} cross-team)",
+                    expanded=False,
+                ):
+                    st.dataframe(master_preview["duplicate_preview_df"], width="stretch", hide_index=True)
+
+            if admin:
+                has_consolidation_changes = (
+                    user_preview["added_users_count"] > 0
+                    or user_preview["filled_fields_count"] > 0
+                    or user_preview["team_updates_count"] > 0
+                    or user_preview.get("non_working_removed_count", 0) > 0
+                    or master_preview["duplicates_removed"] > 0
+                )
+                if st.button(
+                    "Apply Baseline Users & Master Consolidation",
+                    key="collect_consolidate_apply_btn",
+                    type="primary" if has_consolidation_changes else "secondary",
+                    disabled=not has_consolidation_changes,
+                ):
+                    assert_admin_role(role, "consolidate baseline users and master evaluations")
+                    st.session_state["tab2_df_users"] = user_preview["df_updated_users"]
+                    st.session_state["tab2_df_collected"] = master_preview["df_consolidated"]
+                    st.session_state["tab2_review_confirmed"] = False
+                    st.session_state["tab2_review_confirmed_hash"] = ""
+                    invalidate_from_collection()
+                    nw_removed = int(user_preview.get("non_working_removed_count", 0) or 0)
+                    record_stage_audit_event(
+                        "baseline_consolidation",
+                        role,
+                        (
+                            f"Added {user_preview['added_users_count']} user(s), removed {nw_removed} non-working user(s), "
+                            f"updated {user_preview['team_updates_count']} team(s) to Maintain Team, "
+                            f"filled {user_preview['filled_fields_count']} field(s), "
+                            f"consolidated to {master_preview['unique_rows']} unique master rows "
+                            f"({master_preview['duplicates_removed']} duplicate(s) removed)"
+                        ),
+                    )
+                    st.success(
+                        f"Updated baseline users ({user_preview['updated_user_count']} working user(s), "
+                        f"+{user_preview['added_users_count']} new, -{nw_removed} non-working, "
+                        f"{user_preview['team_updates_count']} team(s) updated to Maintain Team, "
+                        f"{user_preview['filled_fields_count']} field(s) filled) and consolidated "
+                        f"{master_preview['unique_rows']} unique master evaluation row(s)."
+                    )
+                    st.rerun()
+
+                cp_sid_live = str(
+                    st.session_state.get("collect_cp_sheet_id")
+                    or get_dashboard_setting("CHECKPOINT_SPREADSHEET_ID", CHECKPOINT_SPREADSHEET_ID)
+                    or ""
+                ).strip()
+                cp_utab_live = str(
+                    st.session_state.get("collect_cp_users_tab") or CHECKPOINT_USERS_TAB or "user"
+                ).strip()
+                cp_mtab_live = str(
+                    st.session_state.get("collect_cp_master_tab") or CHECKPOINT_MASTER_TAB or "master_evaluations"
+                ).strip()
+                if cp_sid_live and df_base_u is not None and not df_base_u.empty:
+                    with st.expander(
+                        f"Sync Updated Baseline (`{cp_utab_live}` & `{cp_mtab_live}`) to Baseline Google Sheet",
+                        expanded=False,
+                    ):
+                        st.caption(
+                            f"Target Baseline Spreadsheet: `{cp_sid_live}` • "
+                            f"Users Tab: `{cp_utab_live}` (`{len(df_base_u)}` row(s)) • "
+                            f"Master Tab: `{cp_mtab_live}` (`{len(df_staged)}` row(s))"
+                        )
+                        confirm_sync_u = st.checkbox(
+                            (
+                                f"I confirm writing {len(df_base_u)} user row(s) to '{cp_utab_live}' and "
+                                f"{len(df_staged)} master row(s) to '{cp_mtab_live}' in '{cp_sid_live}'."
+                            ),
+                            key="collect_sync_baseline_users_chk",
+                        )
+                        if st.button(
+                            f"Update Baseline '{cp_utab_live}' & '{cp_mtab_live}'",
+                            key="collect_sync_baseline_users_btn",
+                            disabled=not confirm_sync_u,
+                        ):
+                            assert_admin_role(role, "sync updated baseline to Google Sheet")
+                            try:
+                                with st.spinner(
+                                    f"Updating `{cp_utab_live}` and `{cp_mtab_live}` in Baseline Google Sheet..."
+                                ):
+                                    gc = get_authenticated_gspread_client()
+                                    sync_res = sync_updated_baseline_to_sheet(
+                                        role=role,
+                                        gc=gc,
+                                        df_updated_users=df_base_u,
+                                        df_updated_master=df_staged,
+                                        spreadsheet_id=cp_sid_live,
+                                        users_tab=cp_utab_live,
+                                        master_tab=cp_mtab_live,
+                                    )
+                                if sync_res.get("df_master_synced") is not None:
+                                    st.session_state["tab2_df_master_baseline"] = sync_res["df_master_synced"]
+                                    st.session_state["tab2_df_master"] = sync_res["df_master_synced"]
+                                    invalidate_from_collection()
+                                record_stage_audit_event(
+                                    "baseline_sheet_sync",
+                                    role,
+                                    (
+                                        f"Synced {sync_res['users_rows_written']} user row(s) to {sync_res['users_worksheet']} "
+                                        f"and {sync_res['master_rows_written']} master row(s) to {sync_res['master_worksheet']}"
+                                    ),
+                                )
+                                st.success(
+                                    f"Synced `{sync_res['users_rows_written']}` user row(s) to `{sync_res['users_worksheet']}` "
+                                    f"and `{sync_res['master_rows_written']}` master row(s) to `{sync_res['master_worksheet']}` "
+                                    f"in `{sync_res['spreadsheet_id']}`."
+                                )
+                            except Exception as exc:
+                                st.error(f"Baseline sheet sync failed: {exc}")
+
+    col_nav = st.columns([1, 2, 1])
+    with col_nav[0]:
+        if st.button("← Back to Overview", key="collect_back_overview_btn", width="stretch"):
+            navigate_to_section("Overview")
+            st.rerun()
+    with col_nav[2]:
+        if st.button("Next: Data Processing →", key="collect_next_processing_btn", type="primary", width="stretch"):
+            navigate_to_section("Data Processing")
+            st.rerun()

@@ -165,79 +165,95 @@ def render_overview_page(
                 if only_ready
                 else df_sync_status
             )
-            st.dataframe(df_view, width="stretch", hide_index=True)
+            st.dataframe(
+                df_view,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Staged Rows": st.column_config.NumberColumn("Staged Rows", format="%d"),
+                    "Updated / Added Rows": st.column_config.NumberColumn("Updated / Added Rows", format="%d"),
+                },
+            )
         else:
             st.info("No team progress or staged collection data available yet.")
 
         if not is_admin_role(role):
             render_readonly_notice("Overview Synchronization")
-            return
+        else:
+            workflow = compute_workflow_stage_statuses(snapshot)
+            if not workflow["reconcile_fresh"] or workflow["stages"]["Data Processing"]["status"] != "Completed":
+                st.info(
+                    "Run or complete **Data Processing** before synchronizing updated team data."
+                )
+                if st.button("Go to Data Processing →", key="overview_goto_processing_btn"):
+                    navigate_to_section("Data Processing")
+                    st.rerun()
+            else:
+                val_rec = st.session_state.get("tab2_validation_reconcile")
+                df_users = st.session_state.get("tab2_df_users")
+                readiness = current_step4_readiness(role)
+                target_sid = str(
+                    st.session_state.get("tab2_target_master_sid") or FINAL_MASTER_SPREADSHEET_ID
+                ).strip()
+                target_gid_str = str(
+                    st.session_state.get("tab2_target_master_gid") or FINAL_MASTER_WORKSHEET_GID
+                ).strip()
+                target_gid = int(target_gid_str) if target_gid_str.isdigit() else target_gid_str
 
-        workflow = compute_workflow_stage_statuses(snapshot)
-        if not workflow["reconcile_fresh"] or workflow["stages"]["Data Processing"]["status"] != "Completed":
-            st.info(
-                "Run or complete **Data Processing** before synchronizing updated team data."
-            )
-            if st.button("Go to Data Processing →", key="overview_goto_processing_btn"):
-                navigate_to_section("Data Processing")
-                st.rerun()
-            return
+                col_prev, col_sync = st.columns(2)
+                with col_prev:
+                    if st.button(
+                        "Preview Affected Sync Records",
+                        key="overview_preview_sync_btn",
+                        disabled=not readiness["can_preview"],
+                        width="stretch",
+                    ):
+                        assert_admin_role(role, "preview Master synchronization from Overview")
+                        try:
+                            gc = get_authenticated_gspread_client()
+                            preview = prepare_master_export_preview(
+                                gc=gc,
+                                reconciliation_result=val_rec["reconciliation"],
+                                df_standardized_users=df_users,
+                                spreadsheet_id=target_sid,
+                                worksheet_gid=target_gid,
+                                previous_batch=st.session_state.get("tab2_previous_batch"),
+                            )
+                            st.session_state["tab2_export_preview"] = preview
+                            preview_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
+                            st.session_state["tab2_preview_reconcile_hash"] = preview_hash
+                            st.session_state["tab2_previous_batch"] = preview["batch_info"]
+                            st.session_state["tab2_sync_error"] = ""
+                            record_stage_audit_event(
+                                "synchronization_preview",
+                                role,
+                                f"Prepared sync preview ({len(preview['df_export'])} rows)",
+                                data_hash=preview_hash,
+                            )
+                        except Exception as exc:
+                            st.session_state["tab2_export_preview"] = None
+                            st.session_state["tab2_preview_reconcile_hash"] = ""
+                            st.error(f"Unable to prepare sync preview ({type(exc).__name__}): {exc or repr(exc)}")
 
-        val_rec = st.session_state.get("tab2_validation_reconcile")
-        df_users = st.session_state.get("tab2_df_users")
-        readiness = current_step4_readiness(role)
-        target_sid = str(
-            st.session_state.get("tab2_target_master_sid") or FINAL_MASTER_SPREADSHEET_ID
-        ).strip()
-        target_gid_str = str(
-            st.session_state.get("tab2_target_master_gid") or FINAL_MASTER_WORKSHEET_GID
-        ).strip()
-        target_gid = int(target_gid_str) if target_gid_str.isdigit() else target_gid_str
+                readiness = current_step4_readiness(role)
+                with col_sync:
+                    if st.button(
+                        "Synchronize Updated Team Data…",
+                        key="overview_sync_btn",
+                        type="primary",
+                        disabled=not readiness["can_sync"],
+                        width="stretch",
+                    ):
+                        open_master_sync_dialog(role)
 
-        col_prev, col_sync = st.columns(2)
-        with col_prev:
-            if st.button(
-                "Preview Affected Sync Records",
-                key="overview_preview_sync_btn",
-                disabled=not readiness["can_preview"],
-                width="stretch",
-            ):
-                assert_admin_role(role, "preview Master synchronization from Overview")
-                try:
-                    gc = get_authenticated_gspread_client()
-                    preview = prepare_master_export_preview(
-                        gc=gc,
-                        reconciliation_result=val_rec["reconciliation"],
-                        df_standardized_users=df_users,
-                        spreadsheet_id=target_sid,
-                        worksheet_gid=target_gid,
-                        previous_batch=st.session_state.get("tab2_previous_batch"),
-                    )
-                    st.session_state["tab2_export_preview"] = preview
-                    preview_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
-                    st.session_state["tab2_preview_reconcile_hash"] = preview_hash
-                    st.session_state["tab2_previous_batch"] = preview["batch_info"]
-                    st.session_state["tab2_sync_error"] = ""
-                    record_stage_audit_event(
-                        "synchronization_preview",
-                        role,
-                        f"Prepared sync preview ({len(preview['df_export'])} rows)",
-                        data_hash=preview_hash,
-                    )
-                except Exception as exc:
-                    st.session_state["tab2_export_preview"] = None
-                    st.session_state["tab2_preview_reconcile_hash"] = ""
-                    st.error(f"Unable to prepare sync preview ({type(exc).__name__}): {exc or repr(exc)}")
+                render_step4_sync_result(role)
 
-        readiness = current_step4_readiness(role)
-        with col_sync:
-            if st.button(
-                "Synchronize Updated Team Data…",
-                key="overview_sync_btn",
-                type="primary",
-                disabled=not readiness["can_sync"],
-                width="stretch",
-            ):
-                open_master_sync_dialog(role)
-
-        render_step4_sync_result(role)
+    ov_nav = st.columns([1, 2, 1])
+    with ov_nav[0]:
+        if st.button("← Back to Home", key="overview_back_home_btn", width="stretch"):
+            navigate_to_section("Home")
+            st.rerun()
+    with ov_nav[2]:
+        if st.button("Next: Collect Updates →", key="overview_next_collect_btn", type="primary", width="stretch"):
+            navigate_to_section("Collect Updates")
+            st.rerun()

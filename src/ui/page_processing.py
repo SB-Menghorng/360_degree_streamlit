@@ -48,12 +48,32 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
 
     render_section_header(
         "Data Processing",
-        subtitle="Validate collected updates, reconcile against Master baseline, and verify employees against Accounting records.",
+        subtitle="Clean and validate collected updates against the updated working baseline so the dataset is ready for Export.",
         badge_status=stage_info["status"],
     )
 
     if not admin:
         render_readonly_notice("Data Processing")
+
+    df_u_live = st.session_state.get("tab2_df_users")
+    df_coll_live = st.session_state.get("tab2_df_collected")
+    val_rec_live = st.session_state.get("tab2_validation_reconcile")
+    r_sum_live = (val_rec_live or {}).get("reconciliation", {}).get("summary", {}) if isinstance(val_rec_live, dict) else {}
+    df_ready_live = (val_rec_live or {}).get("reconciliation", {}).get("df_updated_master") if isinstance(val_rec_live, dict) else None
+    ready_count = len(df_ready_live) if df_ready_live is not None and hasattr(df_ready_live, "__len__") else 0
+    is_confirmed_live = (
+        bool(st.session_state.get("tab2_review_confirmed", False))
+        and str(st.session_state.get("tab2_review_confirmed_hash") or "") == str(st.session_state.get("tab2_reconcile_input_hash") or "")
+        and bool(st.session_state.get("tab2_reconcile_input_hash"))
+    )
+    render_kpi_strip([
+        {"label": "Working Baseline Users", "value": f"{len(df_u_live):,}" if df_u_live is not None else "0"},
+        {"label": "Collected Master Rows", "value": f"{len(df_coll_live):,}" if df_coll_live is not None else "0"},
+        {"label": "Cleaned Ready Rows", "value": f"{ready_count:,}" if val_rec_live is not None else "Pending"},
+        {"label": "Conflicts", "value": f"{int(r_sum_live.get('conflict_rows', 0) or 0):,}" if val_rec_live is not None else "0"},
+        {"label": "Rejected Rows", "value": f"{int(r_sum_live.get('rejected_rows', 0) or 0):,}" if val_rec_live is not None else "0"},
+        {"label": "Export Sign-Off", "value": "Confirmed" if is_confirmed_live else "Pending"},
+    ])
 
     tab_val, tab_acc = st.tabs([
         "Validation, Reconciliation & Staging Fixes",
@@ -96,12 +116,94 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
     with tab_acc:
         _render_accounting_verification_panel(role, admin)
 
-    with st.container(horizontal=True):
-        if st.button("← Back to Collect Updates", key="processing_back_collect_btn"):
-            st.session_state["tab2_step"] = 1
-            navigate_to_section("Collect Updates")
-            st.rerun()
-        if st.button("Next: Export →", key="processing_next_export_btn", type="primary"):
+    # Explicit User Review & Confirmation Gate before Configurable Export
+    current_r_hash = str(st.session_state.get("tab2_reconcile_input_hash") or "")
+    processing_completed = (
+        stage_info["status"] == "Completed"
+        and bool(workflow.get("reconcile_fresh"))
+        and bool(current_r_hash)
+    )
+    if admin and processing_completed:
+        with st.container(border=True):
+            st.markdown("**Review Sign-Off (Required Before Export)**")
+            is_already_confirmed = (
+                bool(st.session_state.get("tab2_review_confirmed", False))
+                and str(st.session_state.get("tab2_review_confirmed_hash") or "") == current_r_hash
+            )
+            confirmed_ready = st.checkbox(
+                "I have reviewed missing/inconsistent data and confirm the consolidated dataset is ready for export.",
+                value=is_already_confirmed,
+                key=f"processing_review_confirm_chk_{current_r_hash[:8]}",
+            )
+            if confirmed_ready != is_already_confirmed:
+                st.session_state["tab2_review_confirmed"] = bool(confirmed_ready)
+                st.session_state["tab2_review_confirmed_hash"] = current_r_hash if confirmed_ready else ""
+                if confirmed_ready:
+                    record_stage_audit_event(
+                        "review_confirmation",
+                        role,
+                        "Admin confirmed consolidated dataset is ready for export",
+                        data_hash=current_r_hash,
+                    )
+            if confirmed_ready:
+                st.success("Dataset confirmed ready for Configurable Export.")
+    elif admin:
+        with st.container(border=True):
+            st.markdown("**Review Sign-Off (Locked Until Validation Passes)**")
+            if val_rec_live is None:
+                st.caption("Run **Validation & Reconciliation** above to inspect data quality and unlock Export Sign-Off.")
+            else:
+                st.caption(
+                    f"Resolve remaining blocking issues ({stage_info['detail']}) in **Review & Fix Issues** "
+                    "to unlock Export Sign-Off."
+                )
+
+    step_now = int(st.session_state.get("tab2_step", 2))
+    show_to_review = admin and step_now == 2 and val_rec_live is not None
+    show_to_validate = admin and step_now == 3
+    nav_cols = st.columns(3) if (show_to_review or show_to_validate) else st.columns([1, 2, 1])
+    with nav_cols[0]:
+        if show_to_validate:
+            if st.button("← Back to Validate & Reconcile", key="processing_to_validate_btn", width="stretch"):
+                st.session_state["tab2_step"] = 2
+                st.session_state["_pending_processing_subview"] = "Validate & Reconcile"
+                st.rerun()
+        else:
+            if st.button("← Back to Collect Updates", key="processing_back_collect_btn", width="stretch"):
+                st.session_state["tab2_step"] = 1
+                navigate_to_section("Collect Updates")
+                st.rerun()
+    if show_to_review:
+        with nav_cols[1]:
+            if st.button(
+                "Next: Review & Fix Issues →",
+                key="processing_to_review_btn",
+                type="secondary" if is_confirmed_live else "primary",
+                width="stretch",
+            ):
+                st.session_state["tab2_step"] = 3
+                st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
+                st.rerun()
+    elif show_to_validate:
+        with nav_cols[1]:
+            if st.button("← Back to Collect Updates", key="processing_back_collect_btn", width="stretch"):
+                st.session_state["tab2_step"] = 1
+                navigate_to_section("Collect Updates")
+                st.rerun()
+    with nav_cols[2]:
+        export_ready = bool(processing_completed and is_confirmed_live)
+        if st.button(
+            "Next: Export →",
+            key="processing_next_export_btn",
+            type="primary" if export_ready else "secondary",
+            disabled=not export_ready,
+            help=(
+                "Proceed to Configurable Export."
+                if export_ready
+                else "Complete validation with 0 blocking errors and check Review Sign-Off above first."
+            ),
+            width="stretch",
+        ):
             navigate_to_section("Export")
             st.rerun()
 
@@ -263,7 +365,13 @@ def _render_accounting_verification_panel(role: str | None, admin: bool) -> None
             invalidate_from_reconciliation()
 
             # Re-run validation & reconciliation if collected data exists so SSOT stays fresh
-            df_master = st.session_state.get("tab2_df_master")
+            df_master = (
+                st.session_state.get("tab2_df_master_baseline")
+                if st.session_state.get("tab2_df_master_baseline") is not None
+                else st.session_state.get("tab2_df_master")
+            )
+            if df_master is None and df_collected is not None:
+                df_master = df_collected
             if df_master is not None and df_collected is not None:
                 inc_u = bool(st.session_state.get("tab2_include_unreturned", False))
                 inc_c = bool(st.session_state.get("tab2_include_conflicted_baseline", False))

@@ -5,15 +5,23 @@ It does not store or duplicate persistent business datasets.
 """
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
 from typing import Any, Mapping
 
+import pandas as pd
 import streamlit as st
 
+from src.config import CHECKPOINTS_DIR
 from src.formalize_dashboard import (
     compute_preview_source_hash,
     compute_reconcile_input_hash,
     evaluate_step4_readiness,
+    run_formalize_validation_and_reconciliation,
 )
+
+SESSION_SNAPSHOT_DIR = CHECKPOINTS_DIR / ".session_snapshot"
 
 NAV_SECTIONS: tuple[str, ...] = (
     "Home",
@@ -88,12 +96,12 @@ def compute_workflow_stage_statuses(
     s = st.session_state if state is None else state
 
     df_users = s.get("tab2_df_users")
+    df_collected = s.get("tab2_df_collected")
     df_master = (
         s.get("tab2_df_master_baseline")
         if s.get("tab2_df_master_baseline") is not None
-        else s.get("tab2_df_master")
+        else (s.get("tab2_df_master") if s.get("tab2_df_master") is not None else df_collected)
     )
-    df_collected = s.get("tab2_df_collected")
     registry = s.get("tab2_registry") or {}
     collection_errors = list(s.get("tab2_collection_errors") or [])
     val_rec = s.get("tab2_validation_reconcile") or s.get("tab2_val_rec")
@@ -138,14 +146,15 @@ def compute_workflow_stage_statuses(
         collect_detail = (
             f"{len(df_collected)} row(s) collected with {len(collection_errors)} team error(s)."
         )
-    elif has_collected and (total_reg_teams > 0 and len(collected_teams) < total_reg_teams):
-        collect_status = STAGE_STATUS_IN_PROGRESS
-        collect_detail = (
-            f"{len(collected_teams)}/{total_reg_teams} team(s) collected ({len(df_collected)} row(s) staged)."
-        )
     elif has_collected:
         collect_status = STAGE_STATUS_COMPLETED
-        collect_detail = f"{len(df_collected)} row(s) staged for processing."
+        if total_reg_teams > 0 and collected_teams:
+            collect_detail = (
+                f"{len(df_collected)} row(s) across {len(collected_teams)}/{total_reg_teams} "
+                "team(s) staged for processing."
+            )
+        else:
+            collect_detail = f"{len(df_collected)} row(s) staged for processing."
     elif has_checkpoints:
         collect_status = STAGE_STATUS_IN_PROGRESS
         collect_detail = "Checkpoints loaded; ready to collect team updates."
@@ -302,3 +311,166 @@ def compute_workflow_stage_statuses(
         "reconcile_fresh": reconcile_fresh,
         "preview_fresh": preview_fresh,
     }
+
+
+def _session_snapshot_signature(s: Mapping[str, Any]) -> str:
+    df_u = s.get("tab2_df_users")
+    df_m = s.get("tab2_df_master_baseline") if s.get("tab2_df_master_baseline") is not None else s.get("tab2_df_master")
+    df_c = s.get("tab2_df_collected")
+    parts = [
+        str(len(df_u) if df_u is not None and hasattr(df_u, "__len__") else 0),
+        str(len(df_m) if df_m is not None and hasattr(df_m, "__len__") else 0),
+        str(len(df_c) if df_c is not None and hasattr(df_c, "__len__") else 0),
+        str(s.get("nav_active_section", "")),
+        str(s.get("tab2_step", 1)),
+        str(bool(s.get("tab2_review_confirmed", False))),
+        str(s.get("tab2_review_confirmed_hash", "")),
+        str(s.get("tab2_reconcile_input_hash", "")),
+        str(bool(s.get("tab2_include_unreturned", False))),
+        str(bool(s.get("tab2_include_conflicted_baseline", False))),
+    ]
+    return "|".join(parts)
+
+
+def save_local_session_snapshot(
+    snapshot_dir: Path | None = None,
+    state: dict[str, Any] | None = None,
+) -> bool:
+    """Persist loaded workflow DataFrames and stage metadata locally so browser refresh preserves progress."""
+    import sys
+
+    if snapshot_dir is None:
+        if "unittest" in sys.modules:
+            return False
+        snapshot_dir = SESSION_SNAPSHOT_DIR
+    s = st.session_state if state is None else state
+    df_u = s.get("tab2_df_users")
+    df_m = s.get("tab2_df_master_baseline") if s.get("tab2_df_master_baseline") is not None else s.get("tab2_df_master")
+    df_c = s.get("tab2_df_collected")
+
+    if not any(_has_rows(df) for df in (df_u, df_m, df_c)):
+        return False
+
+    sig = _session_snapshot_signature(s)
+    if s.get("_session_snapshot_sig") == sig and (snapshot_dir / "meta.json").exists():
+        return False
+
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    for fname, df in (
+        ("tab2_df_users.csv", df_u),
+        ("tab2_df_master_baseline.csv", df_m),
+        ("tab2_df_collected.csv", df_c),
+    ):
+        fpath = snapshot_dir / fname
+        if _has_rows(df):
+            df.to_csv(fpath, index=False, encoding="utf-8-sig")
+        elif fpath.exists():
+            fpath.unlink()
+
+    meta = {
+        "nav_active_section": str(s.get("nav_active_section") or "Home"),
+        "tab2_step": int(s.get("tab2_step", 1) or 1),
+        "tab2_checkpoint_source": str(s.get("tab2_checkpoint_source") or ""),
+        "tab2_collection_source": str(s.get("tab2_collection_source") or ""),
+        "tab2_last_collected_at": str(s.get("tab2_last_collected_at") or ""),
+        "tab2_include_unreturned": bool(s.get("tab2_include_unreturned", False)),
+        "tab2_include_conflicted_baseline": bool(s.get("tab2_include_conflicted_baseline", False)),
+        "tab2_reconcile_input_hash": str(s.get("tab2_reconcile_input_hash") or ""),
+        "tab2_review_confirmed": bool(s.get("tab2_review_confirmed", False)),
+        "tab2_review_confirmed_hash": str(s.get("tab2_review_confirmed_hash") or ""),
+        "collect_cp_sheet_id": str(s.get("collect_cp_sheet_id") or ""),
+        "collect_cp_users_tab": str(s.get("collect_cp_users_tab") or ""),
+        "collect_cp_master_tab": str(s.get("collect_cp_master_tab") or ""),
+        "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    (snapshot_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    s["_session_snapshot_sig"] = sig
+    return True
+
+
+def restore_local_session_snapshot(
+    snapshot_dir: Path | None = None,
+    state: dict[str, Any] | None = None,
+    restore_nav: bool = False,
+) -> bool:
+    """Restore workflow DataFrames and stage metadata on a fresh session after browser refresh."""
+    import sys
+
+    if snapshot_dir is None:
+        if "unittest" in sys.modules:
+            return False
+        snapshot_dir = SESSION_SNAPSHOT_DIR
+    s = st.session_state if state is None else state
+    if s.get("_session_snapshot_restored"):
+        return False
+    s["_session_snapshot_restored"] = True
+
+    if any(_has_rows(s.get(k)) for k in ("tab2_df_users", "tab2_df_master_baseline", "tab2_df_collected")):
+        return False
+
+    meta_path = snapshot_dir / "meta.json"
+    if not meta_path.exists():
+        return False
+
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for key, fname in (
+            ("tab2_df_users", "tab2_df_users.csv"),
+            ("tab2_df_master_baseline", "tab2_df_master_baseline.csv"),
+            ("tab2_df_collected", "tab2_df_collected.csv"),
+        ):
+            fpath = snapshot_dir / fname
+            if fpath.exists():
+                s[key] = pd.read_csv(fpath, dtype=str, keep_default_na=False)
+        if s.get("tab2_df_master_baseline") is not None:
+            s["tab2_df_master"] = s["tab2_df_master_baseline"]
+
+        if restore_nav:
+            nav = str(meta.get("nav_active_section") or "")
+            if nav in NAV_SECTIONS:
+                s["nav_active_section"] = nav
+        for k in (
+            "tab2_step",
+            "tab2_checkpoint_source",
+            "tab2_collection_source",
+            "tab2_last_collected_at",
+            "tab2_include_unreturned",
+            "tab2_include_conflicted_baseline",
+            "tab2_reconcile_input_hash",
+            "tab2_review_confirmed",
+            "tab2_review_confirmed_hash",
+            "collect_cp_sheet_id",
+            "collect_cp_users_tab",
+            "collect_cp_master_tab",
+        ):
+            if k in meta and meta[k] != "":
+                s[k] = meta[k]
+
+        if (
+            meta.get("tab2_reconcile_input_hash")
+            and _has_rows(s.get("tab2_df_users"))
+            and _has_rows(s.get("tab2_df_master_baseline"))
+            and _has_rows(s.get("tab2_df_collected"))
+        ):
+            inc_u = bool(s.get("tab2_include_unreturned", False))
+            inc_c = bool(s.get("tab2_include_conflicted_baseline", False))
+            s["tab2_validation_reconcile"] = run_formalize_validation_and_reconciliation(
+                df_collected=s["tab2_df_collected"],
+                df_master_baseline=s["tab2_df_master_baseline"],
+                df_standardized_users=s["tab2_df_users"],
+                include_unreturned=inc_u,
+                include_conflicted_baseline=inc_c,
+            )
+            s["tab2_reconcile_input_hash"] = compute_reconcile_input_hash(
+                s["tab2_df_users"], s["tab2_df_master_baseline"], s["tab2_df_collected"], inc_u, inc_c
+            )
+        s["_session_snapshot_sig"] = _session_snapshot_signature(s)
+        return True
+    except Exception:
+        return False
+
+
+def clear_local_session_snapshot(snapshot_dir: Path = SESSION_SNAPSHOT_DIR) -> None:
+    """Delete the local session snapshot directory when signing out or resetting."""
+    if snapshot_dir.exists():
+        shutil.rmtree(snapshot_dir, ignore_errors=True)

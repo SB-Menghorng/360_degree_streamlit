@@ -342,7 +342,7 @@ def _render_step_navigation_bar() -> None:
     for step_num, col in enumerate(cols, start=1):
         label = _STEP_TITLES[step_num]
         button_type = "primary" if step_num == current_step else "secondary"
-        if col.button(label, key=f"tab2_nav_step_{step_num}", type=button_type, use_container_width=True):
+        if col.button(label, key=f"tab2_nav_step_{step_num}", type=button_type, width="stretch"):
             st.session_state["tab2_step"] = step_num
             st.rerun()
 
@@ -677,7 +677,7 @@ def _render_step_1_collect(role: str | None) -> None:
             )
         if coll_errors:
             st.warning(f"{len(coll_errors)} team(s) reported collection errors. You can safely re-collect.")
-            st.dataframe(pd.DataFrame(coll_errors), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(coll_errors), width="stretch", hide_index=True)
 
     col_next, _ = st.columns([0.3, 0.7])
     if col_next.button(
@@ -689,11 +689,22 @@ def _render_step_1_collect(role: str | None) -> None:
         st.rerun()
 
 
+def _resolve_session_master_baseline() -> pd.DataFrame | None:
+    df_m = (
+        st.session_state.get("tab2_df_master_baseline")
+        if st.session_state.get("tab2_df_master_baseline") is not None
+        else st.session_state.get("tab2_df_master")
+    )
+    if df_m is None:
+        df_m = st.session_state.get("tab2_df_collected")
+    return df_m
+
+
 def _render_step_2_validate_reconcile(role: str | None) -> None:
     st.markdown("### Step 2 — Validate & Reconcile")
     df_coll = st.session_state.get("tab2_df_collected")
     df_u = st.session_state.get("tab2_df_users")
-    df_m = st.session_state.get("tab2_df_master_baseline")
+    df_m = _resolve_session_master_baseline()
 
     if df_coll is None or df_u is None or df_m is None:
         st.info("Complete Step 1 (load checkpoints and collect team updates) before validating.")
@@ -804,22 +815,22 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
         if not errors and not warnings:
             st.success("Validation and reconciliation completed with zero errors or warnings.")
 
-    with st.container(horizontal=True):
-        if st.session_state.get("nav_active_section") != "Data Processing":
+    if st.session_state.get("nav_active_section") != "Data Processing":
+        with st.container(horizontal=True):
             if st.button("← Back to Collect", key="tab2_step2_back_btn"):
                 from src.workflow_state import navigate_to_section
 
                 st.session_state["tab2_step"] = 1
                 navigate_to_section("Collect Updates")
                 st.rerun()
-        if st.button(
-            "Next: Review Changes →",
-            key="tab2_step2_next_btn",
-            disabled=val_rec is None,
-        ):
-            st.session_state["tab2_step"] = 3
-            st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
-            st.rerun()
+            if st.button(
+                "Next: Review Changes →",
+                key="tab2_step2_next_btn",
+                disabled=val_rec is None,
+            ):
+                st.session_state["tab2_step"] = 3
+                st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
+                st.rerun()
 
 
 def _commit_staging_update(
@@ -833,7 +844,7 @@ def _commit_staging_update(
     assert_admin_role(role, action_label)
     df_orig = st.session_state.get("tab2_df_collected")
     df_u = df_candidate_users if df_candidate_users is not None else st.session_state.get("tab2_df_users")
-    df_m = st.session_state.get("tab2_df_master_baseline")
+    df_m = _resolve_session_master_baseline()
     save_cache = bool(
         st.session_state.get(
             "tab2_step3_save_cache",
@@ -906,11 +917,18 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
         st.session_state["tab2_wrong_team_confirm"] = False
         st.session_state["tab2_incomp_confirm"] = False
         st.session_state["tab2_conflict_res_confirm"] = False
+        st.session_state["tab2_unknown_del_confirm"] = False
+        st.session_state["tab2_missing_teams_confirm"] = False
     df_collected = st.session_state.get("tab2_df_collected")
     if df_collected is None or df_collected.empty:
         return
 
     validation = val_rec.get("validation", {})
+    reconciliation = val_rec.get("reconciliation", {})
+    df_missing_from_teams = reconciliation.get("df_missing_from_teams")
+    has_missing_from_teams = (
+        isinstance(df_missing_from_teams, pd.DataFrame) and not df_missing_from_teams.empty
+    )
     dup_plan = preview_staging_duplicate_resolution(df_collected, validation)
 
     active_specs = [
@@ -918,7 +936,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
         for key, label, sev in _VALIDATION_ISSUE_SPECS
         if isinstance(validation.get(key), pd.DataFrame) and not validation[key].empty
     ]
-    if not active_specs:
+    if not active_specs and not has_missing_from_teams:
         return
 
     with st.expander("Quick Actions — Staging Cleanup (Does Not Modify Source Team Sheets)", expanded=True):
@@ -953,62 +971,89 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                 action_label="Save Staging to Cache",
                 action_details=f"Persisted {len(df_collected)} row(s) to '{cache_ws_now}'.",
             )
-        q1, q2 = st.columns(2)
-        with q1:
-            st.markdown("**1. Resolve Duplicate Records**")
-            if dup_plan["drop_count"] == 0:
-                st.caption("No duplicate records found.")
-            else:
-                st.caption(
-                    f"Found **{dup_plan['group_count']}** duplicate group(s): "
-                    f"will keep **{dup_plan['keep_count']}** canonical row(s) and remove **{dup_plan['drop_count']}** duplicate(s)."
+        if active_specs:
+            q1, q2 = st.columns(2)
+            with q1:
+                st.markdown("**1. Resolve Duplicate Records**")
+                if dup_plan["drop_count"] == 0:
+                    st.caption("No duplicate records found.")
+                else:
+                    st.caption(
+                        f"Found **{dup_plan['group_count']}** duplicate group(s): "
+                        f"will keep **{dup_plan['keep_count']}** canonical row(s) and remove **{dup_plan['drop_count']}** duplicate(s)."
+                    )
+                    with st.expander("Preview Keep vs. Delete", expanded=False):
+                        st.dataframe(dup_plan["preview_df"], width="stretch", hide_index=True)
+                    dedup_ok = st.checkbox(
+                        f"Confirm removing {dup_plan['drop_count']} duplicate row(s) from staging",
+                        key="tab2_dedup_confirm",
+                    )
+                    if st.button(
+                        "Deduplicate & Re-Validate",
+                        type="primary",
+                        disabled=not dedup_ok,
+                        key="tab2_dedup_apply_btn",
+                    ):
+                        df_cand = apply_staging_duplicate_resolution(df_collected, dup_plan["drop_indices"])
+                        _commit_staging_update(
+                            role=role,
+                            df_candidate=df_cand,
+                            action_label="Deduplicate Staging Records",
+                            action_details=f"Kept {dup_plan['keep_count']}, removed {dup_plan['drop_count']} duplicate(s).",
+                        )
+
+            with q2:
+                st.markdown("**2. Bulk Delete by Issue Category**")
+                cat_labels = [f"{label} ({sev}) — {len(validation[key])} row(s)" for key, label, sev in active_specs]
+                sel_cat_label = st.selectbox(
+                    "Issue Category to Delete",
+                    options=cat_labels,
+                    index=0,
+                    key="tab2_cat_del_select",
                 )
-                with st.expander("Preview Keep vs. Delete", expanded=False):
-                    st.dataframe(dup_plan["preview_df"], width="stretch", hide_index=True)
-                dedup_ok = st.checkbox(
-                    f"Confirm removing {dup_plan['drop_count']} duplicate row(s) from staging",
-                    key="tab2_dedup_confirm",
+                sel_key, sel_name, _ = active_specs[cat_labels.index(sel_cat_label)]
+                del_plan = preview_staging_category_deletion(df_collected, validation, sel_key)
+                cat_ok = st.checkbox(
+                    f"Confirm deleting {del_plan['delete_count']} '{sel_name}' row(s) from staging",
+                    key="tab2_cat_del_confirm",
                 )
                 if st.button(
-                    "Deduplicate & Re-Validate",
-                    type="primary",
-                    disabled=not dedup_ok,
-                    key="tab2_dedup_apply_btn",
+                    "Delete Matching Rows & Re-Validate",
+                    disabled=not cat_ok or del_plan["delete_count"] == 0,
+                    key="tab2_cat_del_apply_btn",
                 ):
-                    df_cand = apply_staging_duplicate_resolution(df_collected, dup_plan["drop_indices"])
+                    df_cand = apply_staging_category_deletion(df_collected, del_plan["target_indices"])
                     _commit_staging_update(
                         role=role,
                         df_candidate=df_cand,
-                        action_label="Deduplicate Staging Records",
-                        action_details=f"Kept {dup_plan['keep_count']}, removed {dup_plan['drop_count']} duplicate(s).",
+                        action_label=f"Bulk Delete ({sel_name})",
+                        action_details=f"Deleted {del_plan['delete_count']} row(s) in '{sel_key}'.",
                     )
 
-        with q2:
-            st.markdown("**2. Bulk Delete by Issue Category**")
-            cat_labels = [f"{label} ({sev}) — {len(validation[key])} row(s)" for key, label, sev in active_specs]
-            sel_cat_label = st.selectbox(
-                "Issue Category to Delete",
-                options=cat_labels,
-                index=0,
-                key="tab2_cat_del_select",
+        unk_plan = preview_staging_category_deletion(df_collected, validation, "unknown_user_ids")
+        if unk_plan["delete_count"] > 0:
+            st.divider()
+            st.markdown("**2b. Remove Rows Referencing Non-Working / Unknown Users**")
+            st.caption(
+                f"Detected **{unk_plan['delete_count']}** row(s) where `employee_user_id` or `evaluator_user_id` "
+                "is not present in the working `standardized_users` baseline."
             )
-            sel_key, sel_name, _ = active_specs[cat_labels.index(sel_cat_label)]
-            del_plan = preview_staging_category_deletion(df_collected, validation, sel_key)
-            cat_ok = st.checkbox(
-                f"Confirm deleting {del_plan['delete_count']} '{sel_name}' row(s) from staging",
-                key="tab2_cat_del_confirm",
+            unk_ok = st.checkbox(
+                f"Confirm removing all {unk_plan['delete_count']} row(s) referencing non-working/unknown user IDs",
+                key="tab2_unknown_del_confirm",
             )
             if st.button(
-                "Delete Matching Rows & Re-Validate",
-                disabled=not cat_ok or del_plan["delete_count"] == 0,
-                key="tab2_cat_del_apply_btn",
+                "Remove Non-Working / Unknown User Rows & Re-Validate",
+                type="primary",
+                disabled=not unk_ok,
+                key="tab2_unknown_del_apply_btn",
             ):
-                df_cand = apply_staging_category_deletion(df_collected, del_plan["target_indices"])
+                df_cand = apply_staging_category_deletion(df_collected, unk_plan["target_indices"])
                 _commit_staging_update(
                     role=role,
                     df_candidate=df_cand,
-                    action_label=f"Bulk Delete ({sel_name})",
-                    action_details=f"Deleted {del_plan['delete_count']} row(s) in '{sel_key}'.",
+                    action_label="Remove Non-Working / Unknown User Rows",
+                    action_details=f"Removed {unk_plan['delete_count']} row(s) referencing non-working/unknown user IDs.",
                 )
 
         rel_fix_plan = preview_relationship_typo_fixes(df_collected, validation)
@@ -1152,6 +1197,94 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                         action_details=f"Auto-filled {inc_plan['fixable_count']} row(s) (year='{inc_year}', status='{inc_status}').",
                     )
 
+        if has_missing_from_teams:
+            if active_specs:
+                st.divider()
+            st.markdown("**Handle Missing from Teams (Unreturned Baseline Rows)**")
+            st.caption(
+                f"**{len(df_missing_from_teams)}** baseline relationship row(s) are not in the current staged team collection. "
+                "Choose whether to **Accept Removal** (if intentionally deleted from teams) or **Restore into Staging** (to keep in Export)."
+            )
+            mt_ok = st.checkbox(
+                f"Confirm action on {len(df_missing_from_teams)} Missing from Teams row(s)",
+                key="tab2_missing_teams_confirm",
+            )
+            mt_col1, mt_col2 = st.columns(2)
+            if mt_col1.button(
+                "Accept Removal from Session Baseline",
+                type="primary",
+                disabled=not mt_ok,
+                key="tab2_missing_drop_baseline_btn",
+                width="stretch",
+            ):
+                assert_admin_role(role, "accept removal of missing baseline rows")
+                df_m_curr = _resolve_session_master_baseline()
+                df_u_curr2 = st.session_state.get("tab2_df_users")
+                if df_m_curr is not None and not df_m_curr.empty:
+                    drop_keys = {
+                        (
+                            str(r.get("employee_user_id", "")).strip().upper(),
+                            str(r.get("evaluator_user_id", "")).strip().upper(),
+                            str(r.get("relationship_type", "")).strip().lower(),
+                        )
+                        for _, r in df_missing_from_teams.iterrows()
+                    }
+                    keep_mask = [
+                        (
+                            str(r.get("employee_user_id", "")).strip().upper(),
+                            str(r.get("evaluator_user_id", "")).strip().upper(),
+                            str(r.get("relationship_type", "")).strip().lower(),
+                        ) not in drop_keys
+                        for _, r in df_m_curr.iterrows()
+                    ]
+                    df_m_new = df_m_curr.loc[keep_mask].reset_index(drop=True)
+                    st.session_state["tab2_df_master_baseline"] = df_m_new
+                    st.session_state["tab2_df_master"] = df_m_new
+                    inc_u = bool(st.session_state.get("tab2_include_unreturned", False))
+                    inc_c = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
+                    st.session_state["tab2_validation_reconcile"] = run_formalize_validation_and_reconciliation(
+                        df_collected=df_collected,
+                        df_master_baseline=df_m_new,
+                        df_standardized_users=df_u_curr2,
+                        include_unreturned=inc_u,
+                        include_conflicted_baseline=inc_c,
+                    )
+                    st.session_state["tab2_reconcile_input_hash"] = compute_reconcile_input_hash(
+                        df_u_curr2, df_m_new, df_collected, inc_u, inc_c
+                    )
+                    invalidate_from_reconciliation()
+                    st.session_state["_reset_step3_confirms"] = True
+                    st.session_state["tab2_staging_feedback"] = (
+                        f"Accepted removal of {len(df_missing_from_teams)} unreturned baseline row(s) from session baseline."
+                    )
+                    st.rerun()
+            if mt_col2.button(
+                "Restore Missing Rows into Staging",
+                disabled=not mt_ok,
+                key="tab2_missing_restore_btn",
+                width="stretch",
+            ):
+                df_add = df_missing_from_teams.copy()
+                if "_source_team" not in df_add.columns:
+                    df_add["_source_team"] = df_add.get("employee_team", "Baseline_Restored")
+                if "_source_spreadsheet_id" not in df_add.columns:
+                    df_add["_source_spreadsheet_id"] = ""
+                if "_source_row_number" not in df_add.columns:
+                    df_add["_source_row_number"] = ""
+                for col in df_collected.columns:
+                    if col not in df_add.columns:
+                        df_add[col] = ""
+                df_cand = pd.concat([df_collected, df_add[df_collected.columns]], ignore_index=True)
+                _commit_staging_update(
+                    role=role,
+                    df_candidate=df_cand,
+                    action_label="Restore Missing from Teams",
+                    action_details=f"Restored {len(df_add)} baseline row(s) into staging.",
+                )
+
+    if not active_specs:
+        return
+
     with st.expander("Inline Issue Editor (Manual Fix / Delete Individual Rows)", expanded=False):
         edit_labels = ["All Active Issues"] + [f"{label} ({sev})" for _, label, sev in active_specs]
         sel_edit_label = st.selectbox(
@@ -1259,6 +1392,29 @@ def _render_step_3_review(role: str | None = None) -> None:
         st.error(st.session_state["tab2_staging_error"])
 
     errors, warnings = split_validation_errors_and_warnings(val_rec)
+    df_val_issues, _ = get_review_category_dataframe(val_rec, "Validation Issues")
+    df_conf_cat, _ = get_review_category_dataframe(val_rec, "Conflicts")
+    df_rej_cat, _ = get_review_category_dataframe(val_rec, "Rejected Rows")
+    df_add_upd_cat, _ = get_review_category_dataframe(val_rec, "Added / Updated")
+    df_miss_cat, _ = get_review_category_dataframe(val_rec, "Missing from Teams")
+    blocking_rows_cnt = (
+        int((df_val_issues["severity"].astype(str).str.upper() == "BLOCKING").sum())
+        if not df_val_issues.empty and "severity" in df_val_issues.columns
+        else 0
+    )
+    render_kpi_strip([
+        {
+            "label": "Validation Issues",
+            "value": len(df_val_issues),
+            "delta": f"{blocking_rows_cnt} blocking" if blocking_rows_cnt else "0 blocking",
+            "delta_color": "inverse" if blocking_rows_cnt else "normal",
+        },
+        {"label": "Conflicts", "value": len(df_conf_cat)},
+        {"label": "Rejected Rows", "value": len(df_rej_cat)},
+        {"label": "Added / Updated", "value": len(df_add_upd_cat)},
+        {"label": "Missing from Teams", "value": len(df_miss_cat)},
+    ])
+
     col_err, col_warn = st.columns(2)
     with col_err:
         if errors:
@@ -1295,7 +1451,7 @@ def _render_step_3_review(role: str | None = None) -> None:
     else:
         st.info(classification_note)
 
-    if category == "Validation Issues":
+    if category in ("Validation Issues", "Missing from Teams"):
         _render_step_3_resolution_tools(role, val_rec)
     elif category == "Conflicts" and role == "admin" and not df_raw.empty:
         if st.session_state.pop("_reset_step3_confirms", False):
@@ -1339,22 +1495,29 @@ def _render_step_3_review(role: str | None = None) -> None:
         with st.expander(f"Staging Modification Audit Log ({len(audit_log)})", expanded=False):
             st.dataframe(pd.DataFrame(audit_log), width="stretch", hide_index=True)
 
-    st.caption(f"Showing {len(df_filtered)} of {len(df_raw)} record(s) in **{category}**.")
+    st.caption(f"Showing **{len(df_filtered):,}** of **{len(df_raw):,}** record(s) in **{category}**.")
     df_display = df_filtered.copy()
     column_config = {}
-    if not df_display.empty and "_source_spreadsheet_id" in df_display.columns:
-        df_display["Source Sheet"] = df_display["_source_spreadsheet_id"].map(
-            lambda sid: f"https://docs.google.com/spreadsheets/d/{str(sid).strip()}"
-            if str(sid).strip()
-            else ""
-        )
-        column_config["Source Sheet"] = st.column_config.LinkColumn(
-            "Source Sheet",
-            display_text="Open Sheet",
-        )
+    if not df_display.empty:
+        if "severity" in df_display.columns:
+            column_config["severity"] = st.column_config.TextColumn("Severity")
+        if "issue_category" in df_display.columns:
+            column_config["issue_category"] = st.column_config.TextColumn("Issue Type")
+        if "_source_spreadsheet_id" in df_display.columns:
+            df_display["Source Sheet"] = df_display["_source_spreadsheet_id"].map(
+                lambda sid: f"https://docs.google.com/spreadsheets/d/{str(sid).strip()}"
+                if str(sid).strip()
+                else ""
+            )
+            column_config["Source Sheet"] = st.column_config.LinkColumn(
+                "Source Sheet",
+                display_text="Open Sheet",
+            )
+    if df_display.empty and category in ("Validation Issues", "Conflicts", "Rejected Rows"):
+        st.success(f"Zero records in **{category}** — this check is clean.")
     st.dataframe(
         df_display,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config=column_config or None,
     )
@@ -1367,23 +1530,24 @@ def _render_step_3_review(role: str | None = None) -> None:
         key=f"tab2_download_{slug}",
     )
 
-    col_back, col_next, _ = st.columns([0.3, 0.35, 0.35])
-    if col_back.button("← Back to Validate & Reconcile", key="tab2_step3_back_btn"):
-        st.session_state["tab2_step"] = 2
-        st.session_state["_pending_processing_subview"] = "Validate & Reconcile"
-        st.rerun()
-    if col_next.button("Next: Sync Master Sheet →", key="tab2_step3_next_btn"):
-        st.session_state["tab2_step"] = 4
-        if "nav_active_section" in st.session_state:
-            st.session_state["nav_active_section"] = "Export"
-        st.rerun()
+    if st.session_state.get("nav_active_section") != "Data Processing":
+        col_back, col_next, _ = st.columns([0.3, 0.35, 0.35])
+        if col_back.button("← Back to Validate & Reconcile", key="tab2_step3_back_btn"):
+            st.session_state["tab2_step"] = 2
+            st.session_state["_pending_processing_subview"] = "Validate & Reconcile"
+            st.rerun()
+        if col_next.button("Next: Sync Master Sheet →", key="tab2_step3_next_btn"):
+            st.session_state["tab2_step"] = 4
+            if "nav_active_section" in st.session_state:
+                st.session_state["nav_active_section"] = "Export"
+            st.rerun()
 
 
 def _current_step4_readiness(role: str | None) -> dict:
     return evaluate_step4_readiness(
         role=role,
         df_users=st.session_state.get("tab2_df_users"),
-        df_master_baseline=st.session_state.get("tab2_df_master_baseline"),
+        df_master_baseline=_resolve_session_master_baseline(),
         df_collected=st.session_state.get("tab2_df_collected"),
         registry=st.session_state.get("tab2_registry"),
         collection_errors=st.session_state.get("tab2_collection_errors", []),
@@ -1557,7 +1721,7 @@ def _render_step_4_sync(role: str | None) -> None:
                 f"**Partial Collection Detected:** {failed_teams} team(s) failed during collection. "
                 "Synchronization is blocked until you explicitly acknowledge partial collection."
             )
-            st.dataframe(pd.DataFrame(coll_errors), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(coll_errors), width="stretch", hide_index=True)
             st.checkbox(
                 "I acknowledge the partial collection and understand unreturned records from failed teams follow the selected reconciliation options.",
                 key="tab2_ack_partial_collection",

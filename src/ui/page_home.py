@@ -55,19 +55,27 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
             "Administrative actions require Admin sign-in."
         )
 
+    df_users = st.session_state.get("tab2_df_users")
+    df_collected = st.session_state.get("tab2_df_collected")
+    snap_sum = (snapshot.get("summary") or {}) if isinstance(snapshot, dict) else {}
+    teams_str = (
+        f"{snap_sum.get('Teams Completed', 0)} / {snap_sum.get('Total Discovered Teams', 0)}"
+        if snap_sum
+        else "Not Scanned"
+    )
     render_kpi_strip([
-        {"label": "Current Stage", "value": current_stage},
-        {"label": "Overview", "value": stages["Overview"]["status"]},
-        {"label": "Collect Updates", "value": stages["Collect Updates"]["status"]},
-        {"label": "Data Processing", "value": stages["Data Processing"]["status"]},
-        {"label": "Export", "value": stages["Export"]["status"]},
+        {"label": "Active Stage", "value": current_stage},
+        {"label": "Teams Completed (4A)", "value": teams_str},
+        {"label": "Working Baseline Users", "value": f"{len(df_users):,}" if df_users is not None else "0"},
+        {"label": "Staged Master Rows", "value": f"{len(df_collected):,}" if df_collected is not None else "0"},
+        {"label": "Pipeline Status", "value": overall_status},
     ])
 
     with st.container(border=True):
-        act_col1, act_col2 = st.columns([3, 1], vertical_alignment="center")
+        act_col1, act_col2 = st.columns([3.2, 1.1], vertical_alignment="center")
         act_col1.markdown(
-            f"**Current Processing Stage:** `{current_stage}`  \n"
-            f"**Next Available Action:** {next_action['description']}"
+            f"**Recommended Next Step — `{current_stage}`**  \n"
+            f"{next_action['description']}"
         )
         if act_col2.button(
             f"{next_action['label']} →",
@@ -78,11 +86,10 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
             navigate_to_section(next_action["section"])
             st.rerun()
 
-    st.markdown("### Interactive Processing Roadmap")
-    st.caption("Click any stage node below to jump directly to that section.")
+    st.markdown("### End-to-End Single-Pipeline Roadmap")
+    st.caption("Select any stage card below to open its workspace directly.")
 
-    # Render 4 connected workflow nodes with directional arrow columns
-    cols = st.columns([4, 1, 4, 1, 4, 1, 4], vertical_alignment="center")
+    cols = st.columns([4, 0.6, 4, 0.6, 4, 0.6, 4], vertical_alignment="center")
     for idx, node in enumerate(_ROADMAP_NODES):
         node_col = cols[idx * 2]
         section_name = node["section"]
@@ -91,11 +98,11 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
 
         with node_col:
             with st.container(border=True):
-                active_tag = " *(Active)*" if is_current else ""
-                st.markdown(f"**{node['step']}: {node['title']}**{active_tag}")
-                st.caption(node["subtitle"])
+                active_tag = " • **Active**" if is_current else ""
+                st.caption(f"{node['step']}{active_tag}")
+                st.markdown(f"**{node['title']}**")
                 st.markdown(format_status_badge(stage_info["status"]))
-                st.caption(stage_info["detail"])
+                st.caption(f"{node['subtitle']} — {stage_info['detail']}")
                 btn_key = f"home_node_{section_name.lower().replace(' ', '_')}_btn"
                 if st.button(
                     f"Open {node['title']}",
@@ -109,7 +116,8 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
         if idx < len(_ROADMAP_NODES) - 1:
             arrow_col = cols[idx * 2 + 1]
             arrow_col.markdown(
-                "<div style='text-align:center; font-size:1.5rem; font-weight:700;'>→</div>",
+                "<div style='display:flex; align-items:center; justify-content:center; height:100%; "
+                "padding-top:3.2rem; color:#64748B; font-size:1.35rem; font-weight:700;'>→</div>",
                 unsafe_allow_html=True,
             )
 

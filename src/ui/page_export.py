@@ -15,11 +15,13 @@ from src.formalize_dashboard import (
     compute_preview_source_hash,
     execute_safe_target_export,
     inspect_master_template,
+    list_target_spreadsheet_worksheets,
     prepare_configurable_export_preview,
 )
 from src.sheets_client import get_authenticated_gspread_client
 from src.ui.components import (
     is_admin_role,
+    render_csv_download,
     render_kpi_strip,
     render_readonly_notice,
     render_section_header,
@@ -77,12 +79,34 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
     df_users = st.session_state.get("tab2_df_users")
     reconcile_fresh = bool(workflow["reconcile_fresh"])
     processing_ok = workflow["stages"]["Data Processing"]["status"] == "Completed"
+    stored_r_hash = str(st.session_state.get("tab2_reconcile_input_hash") or "")
+    review_confirmed = (
+        bool(st.session_state.get("tab2_review_confirmed", False))
+        and bool(stored_r_hash)
+        and str(st.session_state.get("tab2_review_confirmed_hash") or "") == stored_r_hash
+    )
+
+    target_sid_preview = str(st.session_state.get("export_target_sid") or EXPORT_TARGET_SPREADSHEET_ID or "").strip()
+    is_non_master_ok = bool(target_sid_preview and target_sid_preview != str(FINAL_MASTER_SPREADSHEET_ID).strip())
+    render_kpi_strip([
+        {"label": "Data Processing", "value": "Ready" if (processing_ok and reconcile_fresh) else "Pending"},
+        {"label": "Review Sign-Off", "value": "Confirmed" if review_confirmed else "Required"},
+        {"label": "Master Guardrail", "value": "Protected" if is_non_master_ok else "Check ID"},
+        {"label": "Export Status", "value": stage_info["status"]},
+    ])
 
     if not isinstance(val_rec, dict) or not reconcile_fresh or not processing_ok:
         st.warning(
             "Data Processing must be completed cleanly before configuring and executing an export."
         )
         if st.button("Go to Data Processing →", key="export_goto_processing_btn"):
+            navigate_to_section("Data Processing")
+            st.rerun()
+    elif not review_confirmed:
+        st.warning(
+            "User review confirmation is required in **Data Processing** before exporting."
+        )
+        if st.button("Review & Confirm in Data Processing →", key="export_goto_review_confirm_btn"):
             navigate_to_section("Data Processing")
             st.rerun()
 
@@ -164,6 +188,43 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             width="stretch",
         )
 
+        if admin and target_sid:
+            ws_c1, ws_c2 = st.columns([1.2, 2.8], vertical_alignment="bottom")
+            if ws_c1.button(
+                "Load Target Worksheets",
+                key="export_load_target_ws_btn",
+                width="stretch",
+            ):
+                assert_admin_role(role, "inspect target export worksheets")
+                try:
+                    with st.spinner("Reading worksheets from target spreadsheet..."):
+                        gc = get_authenticated_gspread_client()
+                        ws_titles = list_target_spreadsheet_worksheets(
+                            gc,
+                            target_spreadsheet_id=target_sid,
+                            master_spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
+                        )
+                    st.session_state["export_target_ws_options"] = ws_titles
+                    st.session_state["export_target_ws_sid"] = target_sid
+                except Exception as exc:
+                    st.error(f"Could not list worksheets: {exc}")
+
+            loaded_ws_opts = (
+                st.session_state.get("export_target_ws_options")
+                if st.session_state.get("export_target_ws_sid") == target_sid
+                else None
+            )
+            if isinstance(loaded_ws_opts, list) and loaded_ws_opts:
+                picked_ws = ws_c2.selectbox(
+                    "Or Select Existing Target Worksheet",
+                    options=["(Keep custom name above)", *loaded_ws_opts],
+                    key="export_existing_ws_sel",
+                )
+                if picked_ws != "(Keep custom name above)" and picked_ws != target_ws:
+                    st.session_state["export_target_ws_name"] = picked_ws
+                    _invalidate_export_preview()
+                    st.rerun()
+
         g_c1, g_c2 = st.columns(2)
         grid_rows = int(
             g_c1.number_input(
@@ -222,6 +283,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             and df_users is not None
             and reconcile_fresh
             and processing_ok
+            and review_confirmed
         )
         if admin and st.button(
             "5.2 Preview Export",
@@ -290,6 +352,13 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             st.caption(f"Showing {len(df_shown)} of {len(df_f)} matching row(s) (total: {len(df_disp)}).")
             st.dataframe(df_shown, width="stretch", hide_index=True)
 
+            render_csv_download(
+                "Download Export Preview CSV",
+                df_disp,
+                file_name=f"export_preview_{prev['worksheet_name']}.csv",
+                key="export_download_preview_csv_btn",
+            )
+
             if admin:
                 confirm_export = st.checkbox(
                     f"I confirm exporting {len(df_export)} rows to `{prev['target_spreadsheet_id']}` / `{prev['worksheet_name']}`.",
@@ -336,3 +405,9 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             f"`{res.get('spreadsheet_title')}` → `{res.get('worksheet_name')}`. "
             f"Local backup: `{res.get('backup_path')}`"
         )
+
+    exp_nav = st.columns([1, 2, 1])
+    with exp_nav[0]:
+        if st.button("← Back to Data Processing", key="export_back_processing_btn", width="stretch"):
+            navigate_to_section("Data Processing")
+            st.rerun()

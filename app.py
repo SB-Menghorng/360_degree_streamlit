@@ -27,9 +27,11 @@ from src.ui.components import (
     is_admin_role,
     render_auth_gate,
     render_kpi_strip,
+    render_pipeline_stepper,
     render_readonly_notice,
     render_section_header,
 )
+from src.ui.theme import inject_global_styles, stage_status_icon
 from src.ui.page_collect import render_collect_page
 from src.ui.page_export import render_export_page
 from src.ui.page_home import render_home_page
@@ -37,9 +39,12 @@ from src.ui.page_overview import render_overview_page
 from src.ui.page_processing import render_processing_page
 from src.workflow_state import (
     NAV_SECTIONS,
+    clear_local_session_snapshot,
     compute_workflow_stage_statuses,
     init_workflow_state,
     navigate_to_section,
+    restore_local_session_snapshot,
+    save_local_session_snapshot,
 )
 
 st.set_page_config(
@@ -94,23 +99,44 @@ def _main() -> None:
     viewer_pw, admin_pw = read_dashboard_passwords()
     role = render_auth_gate(viewer_pw, admin_pw)
     init_workflow_state()
-
-    st.title("KFP 360° Evaluation Management")
+    inject_global_styles()
+    if restore_local_session_snapshot():
+        st.toast("Restored your previous session data from local cache.")
 
     report_id = get_dashboard_setting("REPORT_SPREADSHEET_ID", REPORT_SPREADSHEET_ID)
     runs = list_monitoring_runs(MONITORING_REPORTS_DIR)
     selected_summary_path: Path | None = runs[0]["summary_path"] if runs else None
 
     with st.sidebar:
-        st.subheader("Workspace")
-        st.caption(f"Cycle: Year `{DEFAULT_EVALUATION_YEAR}` • Round `{DEFAULT_EVALUATION_ROUND}`")
-        if role == "admin":
-            st.success("Role: ADMIN")
-        else:
-            st.info("Role: VIEWER (Read-Only)")
+        st.markdown("### KFP 360° Workspace")
+        role_cls = "kfp-role-admin" if role == "admin" else "kfp-role-viewer"
+        role_label = "ADMIN" if role == "admin" else "VIEWER (Read-Only)"
+        st.markdown(
+            f"<div class='kfp-role-banner {role_cls}'>"
+            f"<span>Role: {role_label}</span>"
+            f"<span>{DEFAULT_EVALUATION_YEAR} • R{DEFAULT_EVALUATION_ROUND}</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
 
-        if st.button("Sign Out", key="sign_out_btn"):
+        sb_c1, sb_c2 = st.columns(2)
+        if sb_c1.button("Sign Out", key="sign_out_btn", width="stretch"):
+            clear_local_session_snapshot()
             st.session_state.clear()
+            st.rerun()
+        if sb_c2.button(
+            "Reset Cache",
+            key="reset_session_btn",
+            help="Clear in-memory staged datasets and local session snapshot while staying signed in.",
+            width="stretch",
+        ):
+            saved_role = st.session_state.get("auth_role")
+            saved_nav = st.session_state.get("nav_active_section", "Home")
+            clear_local_session_snapshot()
+            st.session_state.clear()
+            if saved_role:
+                st.session_state["auth_role"] = saved_role
+            st.session_state["nav_active_section"] = saved_nav
             st.rerun()
 
         if role == "viewer" and admin_pw:
@@ -173,14 +199,23 @@ def _main() -> None:
             )
 
         st.divider()
-        st.subheader("Navigation")
+        st.markdown("**Workflow Navigation**")
         nav_summary = compute_workflow_stage_statuses(snapshot)
+        pipeline_secs = ("Overview", "Collect Updates", "Data Processing", "Export")
+        done_stages = sum(
+            1 for sec in pipeline_secs if nav_summary["stages"][sec]["status"] == "Completed"
+        )
+        st.progress(
+            done_stages / len(pipeline_secs),
+            text=f"Pipeline Progress: {done_stages}/{len(pipeline_secs)} stages completed",
+        )
         active_section = str(st.session_state.get("nav_active_section", "Home"))
         for idx, section_name in enumerate(NAV_SECTIONS, start=1):
             sec_status = nav_summary["stages"][section_name]["status"]
+            icon = stage_status_icon(sec_status)
             btn_key = f"nav_btn_{section_name.lower().replace(' ', '_')}"
             if st.button(
-                f"{idx}. {section_name} ({sec_status})",
+                f"{icon}  {idx}. {section_name} ({sec_status})",
                 key=btn_key,
                 type="primary" if active_section == section_name else "secondary",
                 width="stretch",
@@ -189,6 +224,8 @@ def _main() -> None:
                 st.rerun()
 
     active_section = str(st.session_state.get("nav_active_section", "Home"))
+    st.title("KFP 360° Evaluation Management")
+    render_pipeline_stepper(nav_summary["stages"], active_section)
     if active_section == "Home":
         render_home_page(snapshot, role)
     elif active_section == "Overview":
@@ -206,6 +243,8 @@ def _main() -> None:
         render_export_page(snapshot, role)
     else:
         render_home_page(snapshot, role)
+
+    save_local_session_snapshot()
 
 
 _main()

@@ -1540,7 +1540,7 @@ def commit_staging_changes_and_revalidate(
     df_original_collected: pd.DataFrame,
     df_candidate_collected: pd.DataFrame,
     df_users: pd.DataFrame,
-    df_master_baseline: pd.DataFrame,
+    df_master_baseline: pd.DataFrame | None,
     action_label: str,
     action_details: str,
     include_unreturned: bool = False,
@@ -1554,6 +1554,8 @@ def commit_staging_changes_and_revalidate(
     assert_admin_role(role, "modify staging evaluation records")
     if df_original_collected is None or df_candidate_collected is None:
         raise ValueError("Both original and candidate collected DataFrames are required.")
+    if df_users is None:
+        raise ValueError("Standardized users baseline is required.")
 
     candidate_norm = _normalize_dataframe_strings(df_candidate_collected)
     expected_cols = EVALUATION_COLUMNS + _COLLECTION_METADATA_COLUMNS
@@ -1561,16 +1563,18 @@ def commit_staging_changes_and_revalidate(
     if missing_cols:
         raise ValueError(f"Staging update aborted: missing required columns {missing_cols}.")
 
+    master_base = df_master_baseline if df_master_baseline is not None else candidate_norm
+
     val_rec = run_formalize_validation_and_reconciliation(
         df_collected=candidate_norm,
-        df_master_baseline=df_master_baseline,
+        df_master_baseline=master_base,
         df_standardized_users=df_users,
         include_unreturned=include_unreturned,
         include_conflicted_baseline=include_conflicted_baseline,
     )
     new_rec_hash = compute_reconcile_input_hash(
         df_users=df_users,
-        df_master_baseline=df_master_baseline,
+        df_master_baseline=master_base,
         df_collected=candidate_norm,
         include_unreturned=include_unreturned,
         include_conflicted_baseline=include_conflicted_baseline,
@@ -2047,3 +2051,466 @@ def apply_conflict_resolution(
 ) -> pd.DataFrame:
     """Remove losing conflict rows from a copy of df_collected."""
     return apply_staging_duplicate_resolution(df_collected, drop_indices)
+
+
+def _resolve_maintain_teams(
+    df_collected: pd.DataFrame | None,
+    df_baseline_users: pd.DataFrame | None,
+) -> tuple[dict[str, str], dict[str, str], pd.DataFrame]:
+    """Compare Baseline Team vs collected Maintain Team per employee, choosing the Maintain Team."""
+    baseline_team_by_uid: dict[str, str] = {}
+    baseline_name_by_uid: dict[str, str] = {}
+    if df_baseline_users is not None and not df_baseline_users.empty:
+        for _, row in df_baseline_users.iterrows():
+            uid = str(row.get("user_id", "")).strip().upper()
+            if not uid:
+                continue
+            baseline_team_by_uid[uid] = str(row.get("team", "")).strip()
+            baseline_name_by_uid[uid] = str(row.get("user_eng_name", "")).strip()
+
+    maintain_team_by_uid: dict[str, str] = {}
+    if df_collected is not None and not df_collected.empty:
+        team_counts_by_uid: dict[str, dict[str, int]] = {}
+        name_by_uid: dict[str, str] = {}
+        for _, row in df_collected.iterrows():
+            uid = str(row.get("employee_user_id", "")).strip().upper()
+            if not uid:
+                continue
+            src_team = str(row.get("_source_team", "")).strip()
+            emp_team = str(row.get("employee_team", "")).strip()
+            cand_team = src_team or emp_team
+            if not cand_team:
+                continue
+            team_counts_by_uid.setdefault(uid, {})
+            team_counts_by_uid[uid][cand_team] = team_counts_by_uid[uid].get(cand_team, 0) + 1
+            ename = str(row.get("employee_name", "")).strip()
+            if ename and uid not in name_by_uid:
+                name_by_uid[uid] = ename
+
+        for uid, counts in team_counts_by_uid.items():
+            base_team = baseline_team_by_uid.get(uid, "")
+            # Prefer a non-baseline maintaining team when the employee exists in multiple teams
+            non_base = {t: c for t, c in counts.items() if t.lower() != base_team.lower()} if base_team else counts
+            pool = non_base if non_base else counts
+            chosen = sorted(pool.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            maintain_team_by_uid[uid] = chosen
+            if uid not in baseline_name_by_uid and uid in name_by_uid:
+                baseline_name_by_uid[uid] = name_by_uid[uid]
+
+    comp_rows: list[dict[str, str]] = []
+    for uid in sorted(maintain_team_by_uid.keys()):
+        base_team = baseline_team_by_uid.get(uid, "")
+        maint_team = maintain_team_by_uid[uid]
+        if base_team and maint_team and base_team.lower() != maint_team.lower():
+            comp_rows.append({
+                "user_id": uid,
+                "user_eng_name": baseline_name_by_uid.get(uid, ""),
+                "Baseline Team": base_team,
+                "Maintain Team": maint_team,
+                "Chosen Team": maint_team,
+            })
+
+    return baseline_team_by_uid, maintain_team_by_uid, pd.DataFrame(comp_rows)
+
+
+def consolidate_unique_master_evaluations(
+    df_collected: pd.DataFrame,
+    default_year: str = DEFAULT_EVALUATION_YEAR,
+    df_baseline_users: pd.DataFrame | None = None,
+) -> dict:
+    """Deduplicate and consolidate collected team master_evaluations into a single unique dataset.
+
+    Groups by canonical key (employee_user_id, evaluator_user_id, relationship_type, year),
+    preferring the employee's Maintain Team over Baseline Team on cross-team duplicates, then
+    highest-scoring completeness. Never mutates the input DataFrame.
+    """
+    if df_collected is None or df_collected.empty:
+        empty = pd.DataFrame(columns=list(EVALUATION_COLUMNS))
+        return {
+            "df_consolidated": empty,
+            "input_rows": 0,
+            "unique_rows": 0,
+            "duplicates_removed": 0,
+            "cross_team_duplicates": 0,
+            "teams_covered": 0,
+            "duplicate_preview_df": pd.DataFrame(),
+        }
+
+    df = _normalize_dataframe_strings(df_collected)
+    for col in EVALUATION_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+
+    baseline_team_by_uid, maintain_team_by_uid, _ = _resolve_maintain_teams(df, df_baseline_users)
+
+    groups: dict[tuple[str, str, str, str], list[int]] = {}
+    for pos, idx in enumerate(df.index):
+        emp_id = str(df.at[idx, "employee_user_id"]).strip().upper()
+        eval_id = str(df.at[idx, "evaluator_user_id"]).strip().upper()
+        raw_rel = str(df.at[idx, "relationship_type"]).strip()
+        canon_rel, _, _ = normalize_relationship_type(raw_rel)
+        rel_key = canon_rel or raw_rel
+        yr = str(df.at[idx, "year"]).strip() or str(default_year or "").strip()
+        if not emp_id or not eval_id:
+            groups[(f"__UNKEYED_{pos}", "", "", "")] = [idx]
+            continue
+        groups.setdefault((emp_id, eval_id, rel_key, yr), []).append(idx)
+
+    keep_indices: list[int] = []
+    dup_preview_rows: list[dict[str, str]] = []
+    duplicates_removed = 0
+    cross_team_duplicates = 0
+
+    for key, idx_list in groups.items():
+        if len(idx_list) == 1:
+            keep_indices.append(idx_list[0])
+            continue
+
+        emp_key = key[0]
+        maint_team = maintain_team_by_uid.get(emp_key, "")
+        base_team = baseline_team_by_uid.get(emp_key, "")
+
+        scored = sorted(
+            idx_list,
+            key=lambda i: (
+                1 if (maint_team and str(df.at[i, "_source_team"]).strip().lower() == maint_team.lower()) else 0,
+                _score_canonical_duplicate_row(
+                    df.loc[i].to_dict(),
+                    int(df.index.get_loc(i)),
+                ),
+            ),
+            reverse=True,
+        )
+        winner = scored[0]
+        keep_indices.append(winner)
+        teams_in_group = {
+            str(df.at[i, "_source_team"]).strip()
+            for i in idx_list
+            if "_source_team" in df.columns and str(df.at[i, "_source_team"]).strip()
+        }
+        if len(teams_in_group) > 1:
+            cross_team_duplicates += len(idx_list) - 1
+        duplicates_removed += len(idx_list) - 1
+
+        for i in idx_list:
+            dup_preview_rows.append({
+                "Action": "KEEP" if i == winner else "REMOVE_DUPLICATE",
+                "employee_user_id": str(df.at[i, "employee_user_id"]).strip(),
+                "evaluator_user_id": str(df.at[i, "evaluator_user_id"]).strip(),
+                "relationship_type": str(df.at[i, "relationship_type"]).strip(),
+                "year": str(df.at[i, "year"]).strip(),
+                "Maintain Team": maint_team,
+                "Baseline Team": base_team,
+                "_source_team": str(df.at[i, "_source_team"]).strip() if "_source_team" in df.columns else "",
+                "_source_row_number": str(df.at[i, "_source_row_number"]).strip() if "_source_row_number" in df.columns else "",
+            })
+
+    keep_set = set(keep_indices)
+    df_out = df.loc[[i for i in df.index if i in keep_set]].reset_index(drop=True)
+    teams_covered = (
+        len({str(v).strip() for v in df_out["_source_team"].tolist() if str(v).strip()})
+        if "_source_team" in df_out.columns
+        else 0
+    )
+
+    return {
+        "df_consolidated": df_out,
+        "input_rows": len(df),
+        "unique_rows": len(df_out),
+        "duplicates_removed": duplicates_removed,
+        "cross_team_duplicates": cross_team_duplicates,
+        "teams_covered": teams_covered,
+        "duplicate_preview_df": pd.DataFrame(dup_preview_rows),
+    }
+
+
+_NON_WORKING_STATUS_VALUES = {
+    "resigned",
+    "not working",
+    "not_working",
+    "not-working",
+    "inactive",
+    "terminated",
+    "left",
+}
+
+
+def update_baseline_users_from_collected(
+    df_baseline_users: pd.DataFrame | None,
+    df_collected: pd.DataFrame,
+    working_only: bool = False,
+    working_ids: set[str] | None = None,
+    not_working_ids: set[str] | None = None,
+) -> dict:
+    """Update baseline standardized users from collected team master_evaluations without losing existing fields.
+
+    - Preserves all existing baseline users and populated metadata (Khmer name, role, unit, status).
+    - Appends valid newly discovered users found in collected master_evaluations.
+    - Compares Baseline Team vs Maintain Team and chooses the Maintain Team when they differ.
+    - Fills blank user_eng_name / club fields on existing baseline users from collected records.
+    - When working_only=True, filters out resigned/non-working users (and restricts to working_ids when provided).
+    """
+    from src.account_data import validate_employee_id
+    from src.config import STANDARDIZED_USER_COLUMNS
+
+    base_cols = list(STANDARDIZED_USER_COLUMNS)
+    if df_baseline_users is not None and not df_baseline_users.empty:
+        df_base = _normalize_dataframe_strings(df_baseline_users)
+        for col in base_cols:
+            if col not in df_base.columns:
+                df_base[col] = ""
+        ordered_cols = base_cols + [c for c in df_base.columns if c not in base_cols]
+        df_base = df_base[ordered_cols].copy()
+    else:
+        ordered_cols = base_cols
+        df_base = pd.DataFrame(columns=ordered_cols)
+
+    norm_working_ids = {str(x).strip().upper() for x in (working_ids or set()) if str(x).strip()}
+    norm_not_working_ids = {str(x).strip().upper() for x in (not_working_ids or set()) if str(x).strip()}
+
+    def _is_working_user(uid: str, status_val: str = "working") -> bool:
+        if not working_only:
+            return True
+        st_low = str(status_val or "").strip().lower()
+        if st_low in _NON_WORKING_STATUS_VALUES:
+            return False
+        if uid in norm_not_working_ids:
+            return False
+        if norm_working_ids and uid not in norm_working_ids:
+            return False
+        return True
+
+    non_working_removed_count = 0
+    if working_only and not df_base.empty:
+        keep_mask = [
+            _is_working_user(
+                str(row.get("user_id", "")).strip().upper(),
+                str(row.get("status", "")).strip(),
+            )
+            for _, row in df_base.iterrows()
+        ]
+        non_working_removed_count = sum(1 for k in keep_mask if not k)
+        df_base = df_base.loc[keep_mask].reset_index(drop=True)
+
+    if df_collected is None or df_collected.empty:
+        return {
+            "df_updated_users": df_base,
+            "baseline_user_count": len(df_base),
+            "updated_user_count": len(df_base),
+            "added_users_count": 0,
+            "filled_fields_count": 0,
+            "team_updates_count": 0,
+            "non_working_removed_count": non_working_removed_count,
+            "added_users_df": pd.DataFrame(columns=ordered_cols),
+            "team_comparison_df": pd.DataFrame(),
+        }
+
+    df_coll = _normalize_dataframe_strings(df_collected)
+    _, maintain_team_by_uid, team_comparison_df = _resolve_maintain_teams(df_coll, df_base)
+
+    # Extract unique profiles from collected master_evaluations (employees first, then evaluators)
+    collected_profiles: dict[str, dict[str, str]] = {}
+    for _, row in df_coll.iterrows():
+        for prefix in ("employee", "evaluator"):
+            raw_id = str(row.get(f"{prefix}_user_id", "")).strip()
+            if not raw_id:
+                continue
+            norm_id, id_issue = validate_employee_id(raw_id)
+            if id_issue is not None or not norm_id:
+                continue
+            uid = norm_id.upper()
+            if not _is_working_user(uid, "working"):
+                continue
+            prof = collected_profiles.setdefault(
+                uid,
+                {"user_id": uid, "user_eng_name": "", "club": "", "team": ""},
+            )
+            name_val = str(row.get(f"{prefix}_name", "")).strip()
+            club_val = str(row.get(f"{prefix}_club", "")).strip()
+            team_val = str(row.get(f"{prefix}_team", "")).strip()
+            if name_val and not prof["user_eng_name"]:
+                prof["user_eng_name"] = name_val
+            if club_val and not prof["club"]:
+                prof["club"] = club_val
+            if team_val and not prof["team"]:
+                prof["team"] = team_val
+
+    existing_idx_by_uid: dict[str, int] = {}
+    for idx, row in df_base.iterrows():
+        uid = str(row.get("user_id", "")).strip().upper()
+        if uid and uid not in existing_idx_by_uid:
+            existing_idx_by_uid[uid] = idx
+
+    filled_fields_count = 0
+    team_updates_count = 0
+    added_rows: list[dict[str, str]] = []
+
+    for uid in sorted(collected_profiles.keys()):
+        prof = collected_profiles[uid]
+        chosen_team = maintain_team_by_uid.get(uid) or prof["team"]
+        if uid in existing_idx_by_uid:
+            idx = existing_idx_by_uid[uid]
+            for field in ("user_eng_name", "club"):
+                if not str(df_base.at[idx, field]).strip() and prof[field]:
+                    df_base.at[idx, field] = prof[field]
+                    filled_fields_count += 1
+            cur_team = str(df_base.at[idx, "team"]).strip()
+            if chosen_team and cur_team.lower() != chosen_team.lower():
+                df_base.at[idx, "team"] = chosen_team
+                team_updates_count += 1
+        else:
+            new_row = {col: "" for col in ordered_cols}
+            new_row.update({
+                "user_id": uid,
+                "user_eng_name": prof["user_eng_name"],
+                "club": prof["club"],
+                "team": chosen_team,
+                "status": "working",
+            })
+            added_rows.append(new_row)
+
+    added_df = pd.DataFrame(added_rows, columns=ordered_cols) if added_rows else pd.DataFrame(columns=ordered_cols)
+    df_out = (
+        pd.concat([df_base, added_df], ignore_index=True)
+        if not added_df.empty
+        else df_base.reset_index(drop=True)
+    )
+
+    return {
+        "df_updated_users": df_out,
+        "baseline_user_count": len(df_base),
+        "updated_user_count": len(df_out),
+        "added_users_count": len(added_rows),
+        "filled_fields_count": filled_fields_count,
+        "team_updates_count": team_updates_count,
+        "non_working_removed_count": non_working_removed_count,
+        "added_users_df": added_df,
+        "team_comparison_df": team_comparison_df,
+    }
+
+
+def list_target_spreadsheet_worksheets(
+    gc: gspread.Client,
+    target_spreadsheet_id: str,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+) -> list[str]:
+    """Read-only lookup of worksheet titles in a validated non-Master destination spreadsheet."""
+    from src.export_builder import assert_not_master_spreadsheet
+
+    assert_not_master_spreadsheet(target_spreadsheet_id, master_spreadsheet_id)
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        str(target_spreadsheet_id).strip(),
+        context=f"inspect worksheets in target spreadsheet {target_spreadsheet_id}",
+    )
+    return [ws.title for ws in sh.worksheets()]
+
+
+def sync_updated_users_to_baseline_sheet(
+    role: str | None,
+    gc: gspread.Client,
+    df_updated_users: pd.DataFrame,
+    spreadsheet_id: str = "",
+    users_tab: str = CHECKPOINT_USERS_TAB,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+) -> dict:
+    """Persist updated standardized baseline users to the Baseline Checkpoint Google Sheet."""
+    from src.export_builder import assert_not_master_spreadsheet
+
+    assert_admin_role(role, "sync updated baseline users to Google Sheet")
+    sid = str(spreadsheet_id or CHECKPOINT_SPREADSHEET_ID or TARGET_SPREADSHEET_ID).strip()
+    if not sid:
+        raise ValueError("Baseline Checkpoint Spreadsheet ID must be configured before syncing.")
+    assert_not_master_spreadsheet(sid, master_spreadsheet_id=master_spreadsheet_id)
+
+    u_tab = str(users_tab or CHECKPOINT_USERS_TAB).strip()
+    if not u_tab:
+        raise ValueError("Baseline Users worksheet name cannot be blank.")
+    if df_updated_users is None or df_updated_users.empty:
+        raise ValueError("df_updated_users must be non-empty before syncing to Baseline Google Sheet.")
+
+    df_out = _normalize_dataframe_strings(df_updated_users)
+    if "user_id" not in df_out.columns or df_out["user_id"].eq("").all():
+        raise ValueError("df_updated_users must contain valid user_id rows.")
+
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        sid,
+        context=f"open baseline spreadsheet {sid} for user sync",
+    )
+    rep = replace_worksheet_snapshot(sh, u_tab, df_out)
+    return {
+        "status": "synced",
+        "spreadsheet_id": sid,
+        "worksheet_name": u_tab,
+        "rows_written": int(rep.get("rows_written", len(df_out))),
+    }
+
+
+def sync_updated_baseline_to_sheet(
+    role: str | None,
+    gc: gspread.Client,
+    df_updated_users: pd.DataFrame,
+    df_updated_master: pd.DataFrame | None = None,
+    spreadsheet_id: str = "",
+    users_tab: str = CHECKPOINT_USERS_TAB,
+    master_tab: str = CHECKPOINT_MASTER_TAB,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+) -> dict:
+    """Persist updated baseline `user` and `master_evaluations`/`evaluation_master` worksheets to Baseline Google Sheet."""
+    from src.export_builder import assert_not_master_spreadsheet
+
+    assert_admin_role(role, "sync updated baseline to Google Sheet")
+    sid = str(spreadsheet_id or CHECKPOINT_SPREADSHEET_ID or TARGET_SPREADSHEET_ID).strip()
+    if not sid:
+        raise ValueError("Baseline Checkpoint Spreadsheet ID must be configured before syncing.")
+    assert_not_master_spreadsheet(sid, master_spreadsheet_id=master_spreadsheet_id)
+
+    u_tab = str(users_tab or CHECKPOINT_USERS_TAB).strip()
+    if not u_tab:
+        raise ValueError("Baseline Users worksheet name cannot be blank.")
+    if df_updated_users is None or df_updated_users.empty:
+        raise ValueError("df_updated_users must be non-empty before syncing to Baseline Google Sheet.")
+
+    df_users_out = _normalize_dataframe_strings(df_updated_users)
+    if "user_id" not in df_users_out.columns or df_users_out["user_id"].eq("").all():
+        raise ValueError("df_updated_users must contain valid user_id rows.")
+
+    m_tab = str(master_tab or CHECKPOINT_MASTER_TAB).strip()
+    df_master_out: pd.DataFrame | None = None
+    if df_updated_master is not None and not df_updated_master.empty:
+        if not m_tab:
+            raise ValueError("Baseline Master Evaluations worksheet name cannot be blank.")
+        df_m_norm = _normalize_dataframe_strings(df_updated_master)
+        if "employee_user_id" not in df_m_norm.columns or df_m_norm["employee_user_id"].eq("").all():
+            raise ValueError("df_updated_master must contain valid employee_user_id rows.")
+        meta_cols = set(_COLLECTION_METADATA_COLUMNS)
+        ordered_m_cols = [c for c in EVALUATION_COLUMNS if c in df_m_norm.columns] + [
+            c for c in df_m_norm.columns if c not in EVALUATION_COLUMNS and c not in meta_cols
+        ]
+        df_master_out = df_m_norm[ordered_m_cols].copy()
+
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        sid,
+        context=f"open baseline spreadsheet {sid} for baseline sync",
+    )
+    rep_u = replace_worksheet_snapshot(sh, u_tab, df_users_out)
+    users_rows_written = int(rep_u.get("rows_written", len(df_users_out)))
+
+    master_rows_written = 0
+    synced_master_tab = ""
+    if df_master_out is not None:
+        rep_m = replace_worksheet_snapshot(sh, m_tab, df_master_out)
+        master_rows_written = int(rep_m.get("rows_written", len(df_master_out)))
+        synced_master_tab = m_tab
+
+    return {
+        "status": "synced",
+        "spreadsheet_id": sid,
+        "users_worksheet": u_tab,
+        "users_rows_written": users_rows_written,
+        "master_worksheet": synced_master_tab,
+        "master_rows_written": master_rows_written,
+        "df_master_synced": df_master_out,
+    }

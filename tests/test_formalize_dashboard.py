@@ -1306,6 +1306,358 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(len(df_again), len(df_out))
         self.assertEqual(audit_again, [])
 
+    def test_single_pipeline_consolidate_master_update_users_and_list_worksheets(self):
+        from src.formalize_dashboard import (
+            consolidate_unique_master_evaluations,
+            list_target_spreadsheet_worksheets,
+            update_baseline_users_from_collected,
+        )
+
+        df_base_users = pd.DataFrame([
+            {
+                "user_id": "G4A-100",
+                "user_kh_name": "សុខ",
+                "user_eng_name": "",
+                "user_supervisor_id": "G4A-001",
+                "supervisor_name": "Boss",
+                "role": "Lead",
+                "club": "",
+                "team": "Security",
+                "unit": "Tech",
+                "status": "working",
+            }
+        ])
+        df_collected = pd.DataFrame([
+            {
+                "employee_user_id": "G4A-100", "employee_name": "Sok Eng", "employee_club": "Eng", "employee_team": "IT",
+                "evaluator_user_id": "G4A-200", "evaluator_name": "New Eval", "evaluator_club": "Eng", "evaluator_team": "IT",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "IT", "_source_row_number": "2",
+            },
+            # Cross-team duplicate of G4A-100 -> G4A-200 (Peer, 2026) in old Baseline Team 'Security' -> should choose Maintain Team 'IT'
+            {
+                "employee_user_id": "G4A-100", "employee_name": "Sok Eng", "employee_club": "Eng", "employee_team": "Security",
+                "evaluator_user_id": "G4A-200", "evaluator_name": "New Eval", "evaluator_club": "Eng", "evaluator_team": "Security",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "Security", "_source_row_number": "5",
+            },
+        ])
+
+        # 1. Consolidate unique master_evaluations -> chooses Maintain Team ('IT') over Baseline Team ('Security')
+        cons = consolidate_unique_master_evaluations(df_collected, df_baseline_users=df_base_users)
+        self.assertEqual(cons["input_rows"], 2)
+        self.assertEqual(cons["unique_rows"], 1)
+        self.assertEqual(cons["duplicates_removed"], 1)
+        self.assertEqual(cons["cross_team_duplicates"], 1)
+        self.assertEqual(cons["df_consolidated"].iloc[0]["_source_team"], "IT")
+        self.assertEqual(cons["duplicate_preview_df"].iloc[0]["Baseline Team"], "Security")
+        self.assertEqual(cons["duplicate_preview_df"].iloc[0]["Maintain Team"], "IT")
+
+        # 2. Update baseline users (updates team from 'Security' -> 'IT', preserves Khmer name, adds G4A-200)
+        ures = update_baseline_users_from_collected(df_base_users, cons["df_consolidated"])
+        self.assertEqual(ures["added_users_count"], 1)
+        self.assertEqual(ures["filled_fields_count"], 2)
+        self.assertEqual(ures["team_updates_count"], 1)
+        self.assertEqual(ures["team_comparison_df"].iloc[0]["Baseline Team"], "Security")
+        self.assertEqual(ures["team_comparison_df"].iloc[0]["Maintain Team"], "IT")
+        self.assertEqual(ures["team_comparison_df"].iloc[0]["Chosen Team"], "IT")
+        u_by_id = ures["df_updated_users"].set_index("user_id")
+        self.assertEqual(u_by_id.loc["G4A-100", "user_kh_name"], "សុខ")
+        self.assertEqual(u_by_id.loc["G4A-100", "user_eng_name"], "Sok Eng")
+        self.assertEqual(u_by_id.loc["G4A-100", "club"], "Eng")
+        self.assertEqual(u_by_id.loc["G4A-100", "team"], "IT")
+        self.assertEqual(u_by_id.loc["G4A-200", "user_eng_name"], "New Eval")
+
+        # 3. Target worksheet listing blocks Master spreadsheet and lists target sheets
+        mock_gc = MagicMock()
+        ws1, ws2 = MagicMock(), MagicMock()
+        ws1.title, ws2.title = "list Name 360-Degree", "Export_2026_R2"
+        mock_gc.open_by_key.return_value.worksheets.return_value = [ws1, ws2]
+        titles = list_target_spreadsheet_worksheets(mock_gc, "target_123", master_spreadsheet_id="master_999")
+        self.assertEqual(titles, ["list Name 360-Degree", "Export_2026_R2"])
+        with self.assertRaises(PermissionError):
+            list_target_spreadsheet_worksheets(mock_gc, "master_999", master_spreadsheet_id="master_999")
+
+        # 4. Sync updated baseline users to Baseline Google Sheet (blocks Viewer & Master Sheet)
+        from src.formalize_dashboard import sync_updated_users_to_baseline_sheet
+
+        with self.assertRaises(PermissionError):
+            sync_updated_users_to_baseline_sheet("viewer", mock_gc, ures["df_updated_users"], spreadsheet_id="cp_123")
+        with self.assertRaises(PermissionError):
+            sync_updated_users_to_baseline_sheet(
+                "admin", mock_gc, ures["df_updated_users"], spreadsheet_id="master_999", master_spreadsheet_id="master_999"
+            )
+        with patch(
+            "src.formalize_dashboard.replace_worksheet_snapshot",
+            return_value={"status": "replaced", "rows_written": len(ures["df_updated_users"])},
+        ) as mock_rep:
+            sres = sync_updated_users_to_baseline_sheet(
+                "admin", mock_gc, ures["df_updated_users"], spreadsheet_id="cp_123", users_tab="user"
+            )
+        mock_rep.assert_called_once()
+        self.assertEqual(sres["status"], "synced")
+        self.assertEqual(sres["rows_written"], 2)
+
+    def test_working_only_baseline_users_and_dual_sheet_sync(self):
+        from src.formalize_dashboard import (
+            sync_updated_baseline_to_sheet,
+            update_baseline_users_from_collected,
+        )
+
+        df_base_users = pd.DataFrame([
+            {
+                "user_id": "G4A-100", "user_kh_name": "សុខ", "user_eng_name": "Sok",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Lead", "club": "Eng", "team": "IT", "unit": "Tech", "status": "working",
+            },
+            {
+                "user_id": "G4A-901", "user_kh_name": "", "user_eng_name": "Resigned User",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "Eng", "team": "IT", "unit": "Tech", "status": "resigned",
+            },
+            {
+                "user_id": "G4A-902", "user_kh_name": "", "user_eng_name": "Overview Not Working",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "Eng", "team": "IT", "unit": "Tech", "status": "working",
+            },
+        ])
+        df_collected = pd.DataFrame([
+            {
+                "employee_user_id": "G4A-100", "employee_name": "Sok", "employee_club": "Eng", "employee_team": "IT",
+                "evaluator_user_id": "G4A-200", "evaluator_name": "Active Eval", "evaluator_club": "Eng", "evaluator_team": "IT",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "IT", "_source_row_number": "2",
+            },
+        ])
+
+        ures = update_baseline_users_from_collected(
+            df_base_users,
+            df_collected,
+            working_only=True,
+            working_ids={"G4A-100", "G4A-200"},
+            not_working_ids={"G4A-902"},
+        )
+        self.assertEqual(ures["non_working_removed_count"], 2)
+        self.assertEqual(ures["updated_user_count"], 2)
+        self.assertEqual(set(ures["df_updated_users"]["user_id"]), {"G4A-100", "G4A-200"})
+
+        mock_gc = MagicMock()
+        with self.assertRaises(PermissionError):
+            sync_updated_baseline_to_sheet(
+                "viewer", mock_gc, ures["df_updated_users"], df_updated_master=df_collected, spreadsheet_id="cp_123"
+            )
+        with self.assertRaises(PermissionError):
+            sync_updated_baseline_to_sheet(
+                "admin", mock_gc, ures["df_updated_users"], df_updated_master=df_collected,
+                spreadsheet_id="master_999", master_spreadsheet_id="master_999"
+            )
+
+        with patch(
+            "src.formalize_dashboard.replace_worksheet_snapshot",
+            side_effect=[
+                {"status": "replaced", "rows_written": len(ures["df_updated_users"])},
+                {"status": "replaced", "rows_written": len(df_collected)},
+            ],
+        ) as mock_rep:
+            sres = sync_updated_baseline_to_sheet(
+                "admin",
+                mock_gc,
+                ures["df_updated_users"],
+                df_updated_master=df_collected,
+                spreadsheet_id="cp_123",
+                users_tab="user",
+                master_tab="evaluation_master",
+            )
+        self.assertEqual(mock_rep.call_count, 2)
+        self.assertEqual(sres["status"], "synced")
+        self.assertEqual(sres["users_worksheet"], "user")
+        self.assertEqual(sres["users_rows_written"], 2)
+        self.assertEqual(sres["master_worksheet"], "evaluation_master")
+        self.assertEqual(sres["master_rows_written"], 1)
+        written_master_df = mock_rep.call_args_list[1].args[2]
+        self.assertNotIn("_source_team", written_master_df.columns)
+        self.assertIn("employee_user_id", written_master_df.columns)
+
+    def test_overview_relationship_unique_rows_split_by_type(self):
+        from src.ui.tab_monitor import _compute_overview_relationship_counts
+
+        df_members = pd.DataFrame([
+            {"Employee ID": "G4A-100", "Peer Count": "5", "Subordinate Count": "2", "Supervisor Count": "1"},
+            {"Employee ID": "G4A-100", "Peer Count": "5", "Subordinate Count": "2", "Supervisor Count": "1"},
+            {"Employee ID": "G4A-200", "Peer Count": "4", "Subordinate Count": "0", "Supervisor Count": "1"},
+        ])
+        res_m = _compute_overview_relationship_counts(df_members)
+        self.assertEqual(res_m, {"total": 13, "peer": 9, "subordinate": 2, "supervisor": 2})
+
+        df_collected = pd.DataFrame([
+            {"employee_user_id": "G4A-100", "evaluator_user_id": "G4A-200", "relationship_type": "Peer", "year": "2026"},
+            {"employee_user_id": "G4A-100", "evaluator_user_id": "G4A-200", "relationship_type": "Peer", "year": "2026"},
+            {"employee_user_id": "G4A-100", "evaluator_user_id": "G4A-001", "relationship_type": "Supervisor", "year": "2026"},
+            {"employee_user_id": "G4A-100", "evaluator_user_id": "G4A-300", "relationship_type": "Subordinate", "year": "2026"},
+        ])
+        res_c = _compute_overview_relationship_counts(df_members, df_collected)
+        self.assertEqual(res_c, {"total": 3, "peer": 1, "subordinate": 1, "supervisor": 1})
+
+    def test_overview_working_members_matches_collect_working_baseline_users(self):
+        from src.formalize_dashboard import update_baseline_users_from_collected
+        from src.ui.page_collect import _extract_overview_employment_sets
+        from src.ui.tab_monitor import _compute_overview_member_counts
+
+        df_members = pd.DataFrame([
+            {"Team": "Ingredients", "Employee ID": "G4B-400", "Employment Status": "WORKING", "Collection Status": "COMPLETED"},
+            {"Team": "Finish Goods", "Employee ID": "G4B-400", "Employment Status": "WORKING", "Collection Status": "COMPLETED"},
+            {"Team": "Electrical", "Employee ID": "G4A-285", "Employment Status": "WORKING", "Collection Status": "COMPLETED"},
+            {"Team": "Electricity", "Employee ID": "G4A-285", "Employment Status": "WORKING", "Collection Status": "NOT_STARTED"},
+            {"Team": "IT", "Employee ID": "G4A-100", "Employment Status": "WORKING", "Collection Status": "IN_PROGRESS"},
+            {"Team": "IT", "Employee ID": "G4A-999", "Employment Status": "NOT_WORKING", "Collection Status": "NOT_STARTED"},
+        ])
+        snapshot = {"reports": {"member_progress": df_members}}
+        ov_counts = _compute_overview_member_counts(df_members)
+        working_ids, not_working_ids = _extract_overview_employment_sets(snapshot)
+
+        df_base_users = pd.DataFrame([
+            {
+                "user_id": "G4B-400", "user_kh_name": "", "user_eng_name": "Kheun",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "Ops", "team": "Finish Goods", "unit": "Ops", "status": "working",
+            },
+            {
+                "user_id": "G4A-285", "user_kh_name": "", "user_eng_name": "Khun",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "Eng", "team": "Electrical", "unit": "Eng", "status": "working",
+            },
+            {
+                "user_id": "G4A-100", "user_kh_name": "", "user_eng_name": "Sok",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Lead", "club": "IT", "team": "IT", "unit": "Tech", "status": "working",
+            },
+            {
+                "user_id": "G4A-999", "user_kh_name": "", "user_eng_name": "Old",
+                "user_supervisor_id": "G4A-001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "IT", "team": "IT", "unit": "Tech", "status": "resigned",
+            },
+        ])
+        df_collected = pd.DataFrame([
+            {
+                "employee_user_id": "G4B-400", "employee_name": "Kheun", "employee_club": "Ops", "employee_team": "Ingredients",
+                "evaluator_user_id": "G4A-100", "evaluator_name": "Sok", "evaluator_club": "IT", "evaluator_team": "IT",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "Ingredients", "_source_row_number": "2",
+            },
+        ])
+
+        ures = update_baseline_users_from_collected(
+            df_base_users,
+            df_collected,
+            working_only=True,
+            working_ids=working_ids,
+            not_working_ids=not_working_ids,
+        )
+        self.assertEqual(ov_counts["working_members"], 3)
+        self.assertEqual(ov_counts["completed_members"], 2)
+        self.assertEqual(ov_counts["in_progress_members"], 1)
+        self.assertEqual(ov_counts["not_started_members"], 0)
+        self.assertEqual(ov_counts["working_members"], ures["updated_user_count"])
+
+    def test_local_session_snapshot_save_restore_and_clear(self):
+        import tempfile
+        from src.workflow_state import (
+            clear_local_session_snapshot,
+            restore_local_session_snapshot,
+            save_local_session_snapshot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            snap_dir = Path(tmpdir) / ".session_snapshot"
+            state_src = {
+                "tab2_df_users": pd.DataFrame([
+                    {
+                        "user_id": "00123", "user_kh_name": "", "user_eng_name": "Sok",
+                        "user_supervisor_id": "00001", "supervisor_name": "Boss",
+                        "role": "Lead", "club": "IT", "team": "IT", "unit": "Tech", "status": "working",
+                    },
+                    {
+                        "user_id": "00456", "user_kh_name": "", "user_eng_name": "Peer",
+                        "user_supervisor_id": "00001", "supervisor_name": "Boss",
+                        "role": "Staff", "club": "IT", "team": "IT", "unit": "Tech", "status": "working",
+                    },
+                ]),
+                "tab2_df_master_baseline": pd.DataFrame([
+                    {
+                        "employee_user_id": "00123", "employee_name": "Sok", "employee_club": "IT", "employee_team": "IT",
+                        "evaluator_user_id": "00456", "evaluator_name": "Peer", "evaluator_club": "IT", "evaluator_team": "IT",
+                        "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                    }
+                ]),
+                "tab2_df_collected": pd.DataFrame([
+                    {
+                        "employee_user_id": "00123", "employee_name": "Sok", "employee_club": "IT", "employee_team": "IT",
+                        "evaluator_user_id": "00456", "evaluator_name": "Peer", "evaluator_club": "IT", "evaluator_team": "IT",
+                        "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                    }
+                ]),
+                "nav_active_section": "Data Processing",
+                "tab2_step": 2,
+                "tab2_reconcile_input_hash": "abc123",
+                "tab2_review_confirmed": True,
+                "tab2_review_confirmed_hash": "abc123",
+            }
+            self.assertTrue(save_local_session_snapshot(snapshot_dir=snap_dir, state=state_src))
+            self.assertFalse(save_local_session_snapshot(snapshot_dir=snap_dir, state=state_src))
+
+            state_new = {}
+            self.assertTrue(restore_local_session_snapshot(snapshot_dir=snap_dir, state=state_new, restore_nav=True))
+            self.assertEqual(state_new["nav_active_section"], "Data Processing")
+            self.assertEqual(state_new["tab2_df_users"].iloc[0]["user_id"], "00123")
+            self.assertIsNotNone(state_new.get("tab2_validation_reconcile"))
+            self.assertTrue(state_new["tab2_review_confirmed"])
+
+            clear_local_session_snapshot(snapshot_dir=snap_dir)
+            self.assertFalse(snap_dir.exists())
+
+    def test_workflow_stage_processing_completed_without_separate_master_baseline(self):
+        from src.formalize_dashboard import commit_staging_changes_and_revalidate
+        from src.workflow_state import STAGE_STATUS_COMPLETED, compute_workflow_stage_statuses
+
+        df_u = pd.DataFrame([
+            {
+                "user_id": "00123", "user_kh_name": "", "user_eng_name": "Sok",
+                "user_supervisor_id": "00001", "supervisor_name": "Boss",
+                "role": "Lead", "club": "IT", "team": "IT", "unit": "Tech", "status": "working",
+            },
+            {
+                "user_id": "00456", "user_kh_name": "", "user_eng_name": "Peer",
+                "user_supervisor_id": "00001", "supervisor_name": "Boss",
+                "role": "Staff", "club": "IT", "team": "IT", "unit": "Tech", "status": "working",
+            },
+        ])
+        df_c = pd.DataFrame([
+            {
+                "employee_user_id": "00123", "employee_name": "Sok", "employee_club": "IT", "employee_team": "IT",
+                "evaluator_user_id": "00456", "evaluator_name": "Peer", "evaluator_club": "IT", "evaluator_team": "IT",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "IT", "_source_spreadsheet_id": "s1", "_source_row_number": "2",
+            }
+        ])
+        res = commit_staging_changes_and_revalidate(
+            role="admin",
+            df_original_collected=df_c,
+            df_candidate_collected=df_c,
+            df_users=df_u,
+            df_master_baseline=None,
+            action_label="Test",
+            action_details="Test",
+        )
+        state = {
+            "tab2_df_users": df_u,
+            "tab2_df_collected": res["df_collected"],
+            "tab2_validation_reconcile": res["validation_reconcile"],
+            "tab2_reconcile_input_hash": res["reconcile_input_hash"],
+        }
+        wf = compute_workflow_stage_statuses(None, state=state)
+        self.assertTrue(wf["reconcile_fresh"])
+        self.assertEqual(wf["stages"]["Data Processing"]["status"], STAGE_STATUS_COMPLETED)
+
 
 if __name__ == "__main__":
     unittest.main()
