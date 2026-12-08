@@ -933,6 +933,103 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_duplicate_relationship_resolution("viewer", snap, "Building BC", [3, 5], prev["fingerprint"])
 
+    def test_missing_supervisor_preview_add_stale_and_rbac(self):
+        from src.sheets_client import find_missing_supervisor_candidates, add_missing_supervisor_rows
+        from src.ui.tab_monitor import load_missing_supervisor_preview, execute_missing_supervisor_resolution
+
+        tm_values = [
+            ["user_id", "user_name", "user_club", "user_team", "user_supervisor_id"],
+            ["KFP3-369", "Emp A", "Simi", "Simi", "G4A-100"],  # from team_member.user_supervisor_id
+            ["G4B-342", "Emp B", "Simi", "Simi", ""],          # blank in team_member -> reverse Subordinate
+            ["G4A-100", "Sup A", "Simi", "Simi", ""],
+            ["G4A-200", "Sup B", "Simi", "Simi", ""],
+        ]
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type", "strength", "status", "year", "round"],
+            ["G4A-200", "G4B-342", "Subordinate", "1", "ACTIVE", "2026", "2"],
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "team_member" in url:
+                    resp.json.return_value = {"values": tm_values}
+                else:
+                    resp.json.return_value = {"values": me_values}
+            elif method == "post":
+                post_calls.append((url, kwargs["json"]))
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_missing_supervisor_candidates(
+            mock_gc,
+            "sid_simi",
+            employee_ids=["KFP3-369", "G4B-342"],
+            default_year="2026",
+            default_round="2",
+        )
+        self.assertEqual(prev["matched_count"], 2)
+        by_emp = {r["employee_user_id"]: r for r in prev["rows"]}
+        self.assertEqual(by_emp["KFP3-369"]["supervisor_user_id"], "G4A-100")
+        self.assertEqual(by_emp["KFP3-369"]["source"], "team_member.user_supervisor_id")
+        self.assertEqual(by_emp["G4B-342"]["supervisor_user_id"], "G4A-200")
+        self.assertEqual(by_emp["G4B-342"]["source"], "master_evaluations (reverse Subordinate)")
+
+        rows_to_add = [
+            {
+                "employee_user_id": r["employee_user_id"],
+                "supervisor_user_id": r["supervisor_user_id"],
+                "year": r["year"],
+                "round": r["round"],
+            }
+            for r in prev["rows"]
+        ]
+
+        # Stale fingerprint must block append
+        with self.assertRaises(ValueError):
+            add_missing_supervisor_rows(
+                mock_gc,
+                "sid_simi",
+                rows_to_add=rows_to_add,
+                expected_fingerprint="stale_fp",
+                employee_ids=["KFP3-369", "G4B-342"],
+                default_year="2026",
+                default_round="2",
+            )
+
+        # Valid append writes Supervisor rows aligned with headers
+        res = add_missing_supervisor_rows(
+            mock_gc,
+            "sid_simi",
+            rows_to_add=rows_to_add,
+            expected_fingerprint=prev["fingerprint"],
+            employee_ids=["KFP3-369", "G4B-342"],
+            default_year="2026",
+            default_round="2",
+        )
+        self.assertEqual(res["added_count"], 2)
+        app_url, app_body = post_calls[-1]
+        self.assertIn(":append", app_url)
+        self.assertEqual(
+            app_body["values"],
+            [
+                ["G4B-342", "G4A-200", "Supervisor", "1", "ACTIVE", "2026", "2"],
+                ["KFP3-369", "G4A-100", "Supervisor", "1", "ACTIVE", "2026", "2"],
+            ],
+        )
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "simi", "Spreadsheet ID": "sid_simi"}])}}
+        with self.assertRaises(PermissionError):
+            load_missing_supervisor_preview("viewer", snap, "simi")
+        with self.assertRaises(PermissionError):
+            execute_missing_supervisor_resolution("viewer", snap, "simi", rows_to_add, prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):

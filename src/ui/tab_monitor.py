@@ -27,6 +27,7 @@ from src.monitoring_dashboard import (
     run_live_monitoring_scan,
 )
 from src.sheets_client import (
+    add_missing_supervisor_rows,
     delete_duplicate_relationship_rows,
     delete_duplicate_team_member_rows,
     delete_extra_supervisor_rows,
@@ -41,6 +42,7 @@ from src.sheets_client import (
     find_invalid_evaluator_rows,
     find_missing_evaluation_year_rows,
     find_missing_relationship_status_rows,
+    find_missing_supervisor_candidates,
     find_not_working_rows,
     find_supervisor_conflict_rows,
     find_unknown_relationship_type_rows,
@@ -1081,6 +1083,85 @@ def execute_duplicate_relationship_resolution(
     }
 
 
+def load_missing_supervisor_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only lookup of missing Supervisor evaluators for MISSING_SUPERVISOR."""
+    require_admin(role, "Preview Add Missing Supervisor")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_missing_supervisor_candidates(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_ids=employee_ids,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+
+
+def execute_missing_supervisor_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    employee_ids: list[str] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized append of missing Supervisor row(s) and refresh team snapshot."""
+    require_admin(role, "Add Missing Supervisor")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    add_result = add_missing_supervisor_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        rows_to_add=rows_to_add,
+        expected_fingerprint=expected_fingerprint,
+        employee_ids=employee_ids,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "added_but_persistence_failed",
+            "add": add_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "added_but_refresh_failed",
+            "add": add_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "added",
+        "add": add_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
 @st.dialog("Publish Monitoring Snapshot to Google Sheets", width="large")
 def _open_publish_dialog(
     role: str,
@@ -1705,6 +1786,17 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    missing_sup_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "MISSING_SUPERVISOR"
+                    ]
+                    if not missing_sup_issues.empty:
+                        _render_missing_supervisor_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            missing_sup_issues=missing_sup_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -2106,6 +2198,12 @@ def render_monitor_tab(
         st.warning(st.session_state["last_dup_rel_warning"])
     if st.session_state.get("last_dup_rel_error"):
         st.error(st.session_state["last_dup_rel_error"])
+    if st.session_state.get("last_missing_sup_feedback"):
+        st.success(st.session_state["last_missing_sup_feedback"])
+    if st.session_state.get("last_missing_sup_warning"):
+        st.warning(st.session_state["last_missing_sup_warning"])
+    if st.session_state.get("last_missing_sup_error"):
+        st.error(st.session_state["last_missing_sup_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -3748,6 +3846,169 @@ def _render_duplicate_relationship_resolution_panel(
             else:
                 st.session_state["last_dup_rel_warning"] = (
                     f"Deleted {dres['deleted_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_missing_supervisor_resolution_panel(
+    role: str,
+    snapshot: dict,
+    missing_sup_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to find & add missing Supervisor evaluation rows."""
+    require_admin(role, "Add Missing Supervisor")
+    teams = sorted({str(t).strip() for t in missing_sup_issues["Team"].tolist() if str(t).strip()})
+    if not teams:
+        return
+
+    with st.expander(
+        f"Quick Action: Find & Add MISSING_SUPERVISOR ({len(missing_sup_issues)})",
+        expanded=(len(teams) == 1),
+    ):
+        st.caption(
+            "Looks up each employee's supervisor from `team_member.user_supervisor_id` "
+            "(or reverse `Subordinate` rows in `master_evaluations`), lets you review/edit `Supervisor ID`, "
+            "and appends the missing `Supervisor` row(s) to `master_evaluations`."
+        )
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox("Team", options=teams, key="missing_sup_team_sel")
+        team_emps = sorted({
+            str(e).strip()
+            for e in missing_sup_issues[
+                missing_sup_issues["Team"].astype(str).str.strip() == target_team
+            ]["Employee ID"].tolist()
+            if str(e).strip()
+        })
+        sel_emps = c2.multiselect(
+            "Employee IDs (leave empty for all listed in team)",
+            options=team_emps,
+            default=team_emps,
+            key="missing_sup_emp_ms",
+        )
+        target_emps = sel_emps or team_emps
+
+        if st.button("Find Supervisor Relationships", key="missing_sup_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                with st.spinner(f"Searching `{target_team}` Google Sheet for Supervisor relationships..."):
+                    prev = load_missing_supervisor_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_ids=target_emps,
+                        spreadsheet_id=sid_override,
+                    )
+                st.session_state["missing_sup_preview_state"] = {
+                    "team_name": target_team,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_missing_sup_error", None)
+            except Exception as error:
+                st.session_state["last_missing_sup_error"] = (
+                    f"Lookup failed ({type(error).__name__}): {error}"
+                )
+                _render_quick_action_error(
+                    st.session_state["last_missing_sup_error"],
+                    snapshot,
+                    target_team,
+                    sid_override,
+                )
+
+        prev_state = st.session_state.get("missing_sup_preview_state")
+        if not isinstance(prev_state, dict) or prev_state.get("team_name") != target_team:
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if not rows:
+            st.success(f"No MISSING_SUPERVISOR rows remaining for the selected employees in `{target_team}`.")
+            return
+
+        st.markdown(
+            f"Found supervisor IDs for **{preview['matched_count']} / {preview['total_count']}** employee(s). "
+            "You can edit `Supervisor ID` below before adding."
+        )
+        preview_table = pd.DataFrame([
+            {
+                "Employee ID": r["employee_user_id"],
+                "Employee Name": r.get("employee_name", ""),
+                "Supervisor ID": r.get("supervisor_user_id", ""),
+                "Supervisor Name": r.get("supervisor_name", ""),
+                "Source": r.get("source", ""),
+                "Year": r.get("year", ""),
+                "Round": r.get("round", ""),
+            }
+            for r in rows
+        ])
+        edited_df = st.data_editor(
+            preview_table,
+            width="stretch",
+            hide_index=True,
+            disabled=[c for c in preview_table.columns if c != "Supervisor ID"],
+            key=f"missing_sup_editor_{preview['fingerprint'][:8]}",
+        )
+
+        rows_to_add = [
+            {
+                "employee_user_id": str(erow["Employee ID"]).strip(),
+                "supervisor_user_id": str(erow["Supervisor ID"]).strip(),
+                "year": str(erow["Year"]).strip(),
+                "round": str(erow["Round"]).strip(),
+            }
+            for _, erow in edited_df.iterrows()
+            if str(erow["Supervisor ID"]).strip()
+        ]
+        confirm_add = st.checkbox(
+            f"I confirm adding {len(rows_to_add)} Supervisor row(s) to `{target_team}` (`master_evaluations`).",
+            disabled=(len(rows_to_add) == 0),
+            key=f"missing_sup_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        if st.button(
+            "Add Supervisor Row(s) & Refresh Team",
+            type="primary",
+            disabled=(not confirm_add or len(rows_to_add) == 0),
+            key="missing_sup_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Adding {len(rows_to_add)} Supervisor row(s) to '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_missing_supervisor_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        rows_to_add=rows_to_add,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_ids=[r["employee_user_id"] for r in rows],
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["last_missing_sup_error"] = (
+                    f"Add failed ({type(error).__name__}): {error}"
+                )
+                _render_quick_action_error(
+                    st.session_state["last_missing_sup_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("missing_sup_preview_state", None)
+            st.session_state.pop("last_missing_sup_error", None)
+            ares = outcome["add"]
+            if outcome["status"] == "added":
+                st.session_state["last_missing_sup_feedback"] = (
+                    f"Added {ares['added_count']} Supervisor row(s) "
+                    f"in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_missing_sup_warning"] = (
+                    f"Added {ares['added_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
                 st.rerun()
