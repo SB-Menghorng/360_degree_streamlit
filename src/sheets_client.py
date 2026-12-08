@@ -2466,6 +2466,279 @@ def delete_invalid_evaluator_rows(
     }
 
 
+def find_missing_supervisor_candidates(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_ids: list[str] | set[str] | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
+    from src.collection_monitoring import normalize_relationship_type
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    def _read_tab(tab: str) -> list[list]:
+        rng = f"'{tab}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab}' for missing supervisor lookup ({spreadsheet_id})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    tm_values = _read_tab(team_member_tab)
+    tm_hdr_idx, tm_headers = _detect_worksheet_header(
+        tm_values,
+        required_headers=("user_id", "user_supervisor_id"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=team_member_tab,
+    )
+    tm_max_len = len(tm_headers)
+    tm_info_by_uid: dict[str, dict[str, str]] = {}
+    tm_sup_by_uid: dict[str, str] = {}
+    for raw_row in tm_values[tm_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (tm_max_len - len(raw_row)))[:tm_max_len]
+        rmap = {
+            tm_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(tm_max_len)
+            if tm_headers[idx]
+        }
+        uid = _normalize_roster_user_id(rmap.get("user_id", ""))
+        if not uid:
+            continue
+        tm_info_by_uid[uid] = {
+            "name": rmap.get("user_name", ""),
+            "club": rmap.get("user_club", ""),
+            "team": rmap.get("user_team", ""),
+        }
+        sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
+        if sup and sup != uid:
+            tm_sup_by_uid[uid] = sup
+
+    me_values = _read_tab(tab_name)
+    me_hdr_idx, me_headers = _detect_worksheet_header(
+        me_values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    me_max_len = len(me_headers)
+    has_status = "status" in me_headers
+    existing_active_sups: set[str] = set()
+    reverse_sup_by_emp: dict[str, str] = {}
+    me_info_by_uid: dict[str, dict[str, str]] = {}
+
+    for raw_row in me_values[me_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (me_max_len - len(raw_row)))[:me_max_len]
+        rmap = {
+            me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(me_max_len)
+            if me_headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(rmap):
+            continue
+        emp_id = _normalize_roster_user_id(rmap.get("employee_user_id", ""))
+        eval_id = _normalize_roster_user_id(rmap.get("evaluator_user_id", ""))
+        if emp_id and emp_id not in me_info_by_uid:
+            me_info_by_uid[emp_id] = {
+                "name": rmap.get("employee_name", ""),
+                "club": rmap.get("employee_club", ""),
+                "team": rmap.get("employee_team", ""),
+            }
+        if eval_id and eval_id not in me_info_by_uid:
+            me_info_by_uid[eval_id] = {
+                "name": rmap.get("evaluator_name", ""),
+                "club": rmap.get("evaluator_club", ""),
+                "team": rmap.get("evaluator_team", ""),
+            }
+        if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+        canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
+        if canon_rel == "Supervisor" and emp_id and eval_id:
+            existing_active_sups.add(emp_id)
+        elif canon_rel == "Subordinate" and emp_id and eval_id and eval_id != emp_id:
+            reverse_sup_by_emp.setdefault(eval_id, emp_id)
+
+    if employee_ids:
+        target_emps = sorted(
+            {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
+        )
+    else:
+        target_emps = sorted(uid for uid in tm_info_by_uid if uid not in existing_active_sups)
+
+    candidates: list[dict] = []
+    for emp_id in target_emps:
+        if emp_id in existing_active_sups:
+            continue
+        sup_id = tm_sup_by_uid.get(emp_id, "")
+        source = "team_member.user_supervisor_id" if sup_id else ""
+        if not sup_id:
+            sup_id = reverse_sup_by_emp.get(emp_id, "")
+            if sup_id:
+                source = "master_evaluations (reverse Subordinate)"
+        if not source:
+            source = "Not found (enter manually)"
+
+        emp_meta = tm_info_by_uid.get(emp_id) or me_info_by_uid.get(emp_id) or {}
+        sup_meta = tm_info_by_uid.get(sup_id) or me_info_by_uid.get(sup_id) or {}
+        candidates.append(
+            {
+                "employee_user_id": emp_id,
+                "employee_name": emp_meta.get("name", ""),
+                "employee_club": emp_meta.get("club", ""),
+                "employee_team": emp_meta.get("team", ""),
+                "supervisor_user_id": sup_id,
+                "supervisor_name": sup_meta.get("name", ""),
+                "supervisor_club": sup_meta.get("club", ""),
+                "supervisor_team": sup_meta.get("team", ""),
+                "source": source,
+                "year": str(default_year).strip(),
+                "round": str(default_round).strip(),
+            }
+        )
+
+    matched_count = sum(1 for c in candidates if c["supervisor_user_id"])
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "headers": me_headers,
+        "rows": candidates,
+        "matched_count": matched_count,
+        "total_count": len(candidates),
+        "tm_info_by_uid": tm_info_by_uid,
+        "me_info_by_uid": me_info_by_uid,
+        "fingerprint": compute_roster_preview_fingerprint(candidates),
+    }
+
+
+def add_missing_supervisor_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    employee_ids: list[str] | set[str] | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    clean_items: list[dict[str, str]] = []
+    for item in rows_to_add:
+        emp_id = _normalize_roster_user_id(item.get("employee_user_id", ""))
+        sup_id = _normalize_roster_user_id(item.get("supervisor_user_id", ""))
+        if not emp_id or not sup_id:
+            continue
+        if emp_id == sup_id:
+            raise ValueError(f"Employee '{emp_id}' cannot be their own supervisor.")
+        clean_items.append(
+            {
+                "employee_user_id": emp_id,
+                "supervisor_user_id": sup_id,
+                "year": str(item.get("year") or default_year).strip(),
+                "round": str(item.get("round") or default_round).strip(),
+            }
+        )
+    if not clean_items:
+        raise ValueError("No valid employee/supervisor pairs provided to add.")
+
+    current_preview = find_missing_supervisor_candidates(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_ids=employee_ids,
+        default_year=default_year,
+        default_round=default_round,
+        tab_name=tab_name,
+        team_member_tab=team_member_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations or team_member changed since preview. "
+            "Reload missing-supervisor preview before adding rows."
+        )
+
+    headers = current_preview["headers"]
+    tm_info = current_preview["tm_info_by_uid"]
+    me_info = current_preview["me_info_by_uid"]
+
+    append_values: list[list[str]] = []
+    for item in clean_items:
+        emp_id = item["employee_user_id"]
+        sup_id = item["supervisor_user_id"]
+        emp_meta = tm_info.get(emp_id) or me_info.get(emp_id) or {}
+        sup_meta = tm_info.get(sup_id) or me_info.get(sup_id) or {}
+        row_dict = {
+            "employee_user_id": emp_id,
+            "employee_name": emp_meta.get("name", ""),
+            "employee_club": emp_meta.get("club", ""),
+            "employee_team": emp_meta.get("team", ""),
+            "evaluator_user_id": sup_id,
+            "evaluator_name": sup_meta.get("name", ""),
+            "evaluator_club": sup_meta.get("club", ""),
+            "evaluator_team": sup_meta.get("team", ""),
+            "relationship_type": "Supervisor",
+            "strength": "1",
+            "status": "ACTIVE",
+            "year": item["year"],
+            "evaluation_year": item["year"],
+            "round": item["round"],
+            "evaluation_round": item["round"],
+        }
+        append_values.append([row_dict.get(h, "") for h in headers])
+
+    app_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/'{tab_name}'!A1:append",
+        params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+        json={"values": append_values},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"append {len(append_values)} missing supervisor row(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    app_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "added_count": len(append_values),
+        "added_rows": clean_items,
+    }
+
+
 def find_extra_supervisor_rows(
     gc: gspread.Client,
     spreadsheet_id: str,
@@ -2504,6 +2777,7 @@ def find_extra_supervisor_rows(
         return resp.json().get("values", [])
 
     roster_sup_id = ""
+    tm_names: dict[str, str] = {}
     try:
         tm_values = _read_tab(team_member_tab)
         tm_hdr_idx, tm_headers = _detect_worksheet_header(
@@ -2514,11 +2788,17 @@ def find_extra_supervisor_rows(
         )
         uid_idx = tm_headers.index("user_id")
         sup_idx = tm_headers.index("user_supervisor_id")
+        name_idx = tm_headers.index("user_name") if "user_name" in tm_headers else None
         for raw_row in tm_values[tm_hdr_idx + 1 :]:
             uid = _normalize_roster_user_id(raw_row[uid_idx]) if uid_idx < len(raw_row) else ""
+            if not uid:
+                continue
+            if name_idx is not None and name_idx < len(raw_row):
+                uname = str(raw_row[name_idx]).strip()
+                if uname:
+                    tm_names[uid] = uname
             if uid == target_emp:
                 roster_sup_id = _normalize_roster_user_id(raw_row[sup_idx]) if sup_idx < len(raw_row) else ""
-                break
     except Exception:
         roster_sup_id = ""
 
@@ -2533,6 +2813,8 @@ def find_extra_supervisor_rows(
     has_status = "status" in headers
 
     matching_rows: list[dict] = []
+    employee_name = tm_names.get(target_emp, "")
+    roster_sup_name = tm_names.get(roster_sup_id, "") if roster_sup_id else ""
     for offset, raw_row in enumerate(me_values[header_idx + 1 :]):
         padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
         row_map = {
@@ -2546,6 +2828,8 @@ def find_extra_supervisor_rows(
         norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
         if norm_emp != target_emp:
             continue
+        if not employee_name and row_map.get("employee_name"):
+            employee_name = str(row_map["employee_name"]).strip()
 
         canon_rel, _, _ = normalize_relationship_type(row_map.get("relationship_type", ""))
         if canon_rel != "Supervisor":
@@ -2555,14 +2839,19 @@ def find_extra_supervisor_rows(
             continue
 
         norm_eval = _normalize_roster_user_id(row_map.get("evaluator_user_id", ""))
+        eval_name = str(row_map.get("evaluator_name", "")).strip() or tm_names.get(norm_eval, "")
+        if roster_sup_id and norm_eval == roster_sup_id and eval_name and not roster_sup_name:
+            roster_sup_name = eval_name
+
         record: dict[str, object] = {
             "sheet_row_number": header_idx + 2 + offset,
         }
         for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
             record[field] = row_map.get(field, "")
         record["employee_user_id"] = norm_emp
+        record["employee_name"] = employee_name
         record["evaluator_user_id"] = norm_eval
-        record["evaluator_name"] = row_map.get("evaluator_name", "")
+        record["evaluator_name"] = eval_name
         record["matches_team_member_supervisor"] = bool(roster_sup_id and norm_eval == roster_sup_id)
         record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
         matching_rows.append(record)
@@ -2571,7 +2860,9 @@ def find_extra_supervisor_rows(
         "spreadsheet_id": spreadsheet_id,
         "tab_name": tab_name,
         "employee_id": target_emp,
+        "employee_name": employee_name,
         "roster_supervisor_id": roster_sup_id,
+        "roster_supervisor_name": roster_sup_name,
         "header_row_number": header_idx + 1,
         "headers": headers,
         "rows": matching_rows,
@@ -2895,6 +3186,279 @@ def delete_duplicate_relationship_rows(
         "employee_id": current_preview["employee_id"],
         "deleted_row_numbers": sorted_delete_rows,
         "deleted_count": len(sorted_delete_rows),
+    }
+
+
+def find_missing_supervisor_candidates(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_ids: list[str] | set[str] | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
+    from src.collection_monitoring import normalize_relationship_type
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    def _read_tab(tab: str) -> list[list]:
+        rng = f"'{tab}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab}' for missing supervisor lookup ({spreadsheet_id})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    tm_values = _read_tab(team_member_tab)
+    tm_hdr_idx, tm_headers = _detect_worksheet_header(
+        tm_values,
+        required_headers=("user_id", "user_supervisor_id"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=team_member_tab,
+    )
+    tm_max_len = len(tm_headers)
+    tm_info_by_uid: dict[str, dict[str, str]] = {}
+    tm_sup_by_uid: dict[str, str] = {}
+    for raw_row in tm_values[tm_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (tm_max_len - len(raw_row)))[:tm_max_len]
+        rmap = {
+            tm_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(tm_max_len)
+            if tm_headers[idx]
+        }
+        uid = _normalize_roster_user_id(rmap.get("user_id", ""))
+        if not uid:
+            continue
+        tm_info_by_uid[uid] = {
+            "name": rmap.get("user_name", ""),
+            "club": rmap.get("user_club", ""),
+            "team": rmap.get("user_team", ""),
+        }
+        sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
+        if sup and sup != uid:
+            tm_sup_by_uid[uid] = sup
+
+    me_values = _read_tab(tab_name)
+    me_hdr_idx, me_headers = _detect_worksheet_header(
+        me_values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    me_max_len = len(me_headers)
+    has_status = "status" in me_headers
+    existing_active_sups: set[str] = set()
+    reverse_sup_by_emp: dict[str, str] = {}
+    me_info_by_uid: dict[str, dict[str, str]] = {}
+
+    for raw_row in me_values[me_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (me_max_len - len(raw_row)))[:me_max_len]
+        rmap = {
+            me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(me_max_len)
+            if me_headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(rmap):
+            continue
+        emp_id = _normalize_roster_user_id(rmap.get("employee_user_id", ""))
+        eval_id = _normalize_roster_user_id(rmap.get("evaluator_user_id", ""))
+        if emp_id and emp_id not in me_info_by_uid:
+            me_info_by_uid[emp_id] = {
+                "name": rmap.get("employee_name", ""),
+                "club": rmap.get("employee_club", ""),
+                "team": rmap.get("employee_team", ""),
+            }
+        if eval_id and eval_id not in me_info_by_uid:
+            me_info_by_uid[eval_id] = {
+                "name": rmap.get("evaluator_name", ""),
+                "club": rmap.get("evaluator_club", ""),
+                "team": rmap.get("evaluator_team", ""),
+            }
+        if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+        canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
+        if canon_rel == "Supervisor" and emp_id and eval_id:
+            existing_active_sups.add(emp_id)
+        elif canon_rel == "Subordinate" and emp_id and eval_id and eval_id != emp_id:
+            reverse_sup_by_emp.setdefault(eval_id, emp_id)
+
+    if employee_ids:
+        target_emps = sorted(
+            {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
+        )
+    else:
+        target_emps = sorted(uid for uid in tm_info_by_uid if uid not in existing_active_sups)
+
+    candidates: list[dict] = []
+    for emp_id in target_emps:
+        if emp_id in existing_active_sups:
+            continue
+        sup_id = tm_sup_by_uid.get(emp_id, "")
+        source = "team_member.user_supervisor_id" if sup_id else ""
+        if not sup_id:
+            sup_id = reverse_sup_by_emp.get(emp_id, "")
+            if sup_id:
+                source = "master_evaluations (reverse Subordinate)"
+        if not source:
+            source = "Not found (enter manually)"
+
+        emp_meta = tm_info_by_uid.get(emp_id) or me_info_by_uid.get(emp_id) or {}
+        sup_meta = tm_info_by_uid.get(sup_id) or me_info_by_uid.get(sup_id) or {}
+        candidates.append(
+            {
+                "employee_user_id": emp_id,
+                "employee_name": emp_meta.get("name", ""),
+                "employee_club": emp_meta.get("club", ""),
+                "employee_team": emp_meta.get("team", ""),
+                "supervisor_user_id": sup_id,
+                "supervisor_name": sup_meta.get("name", ""),
+                "supervisor_club": sup_meta.get("club", ""),
+                "supervisor_team": sup_meta.get("team", ""),
+                "source": source,
+                "year": str(default_year).strip(),
+                "round": str(default_round).strip(),
+            }
+        )
+
+    matched_count = sum(1 for c in candidates if c["supervisor_user_id"])
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "headers": me_headers,
+        "rows": candidates,
+        "matched_count": matched_count,
+        "total_count": len(candidates),
+        "tm_info_by_uid": tm_info_by_uid,
+        "me_info_by_uid": me_info_by_uid,
+        "fingerprint": compute_roster_preview_fingerprint(candidates),
+    }
+
+
+def add_missing_supervisor_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    employee_ids: list[str] | set[str] | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    clean_items: list[dict[str, str]] = []
+    for item in rows_to_add:
+        emp_id = _normalize_roster_user_id(item.get("employee_user_id", ""))
+        sup_id = _normalize_roster_user_id(item.get("supervisor_user_id", ""))
+        if not emp_id or not sup_id:
+            continue
+        if emp_id == sup_id:
+            raise ValueError(f"Employee '{emp_id}' cannot be their own supervisor.")
+        clean_items.append(
+            {
+                "employee_user_id": emp_id,
+                "supervisor_user_id": sup_id,
+                "year": str(item.get("year") or default_year).strip(),
+                "round": str(item.get("round") or default_round).strip(),
+            }
+        )
+    if not clean_items:
+        raise ValueError("No valid employee/supervisor pairs provided to add.")
+
+    current_preview = find_missing_supervisor_candidates(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_ids=employee_ids,
+        default_year=default_year,
+        default_round=default_round,
+        tab_name=tab_name,
+        team_member_tab=team_member_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations or team_member changed since preview. "
+            "Reload missing-supervisor preview before adding rows."
+        )
+
+    headers = current_preview["headers"]
+    tm_info = current_preview["tm_info_by_uid"]
+    me_info = current_preview["me_info_by_uid"]
+
+    append_values: list[list[str]] = []
+    for item in clean_items:
+        emp_id = item["employee_user_id"]
+        sup_id = item["supervisor_user_id"]
+        emp_meta = tm_info.get(emp_id) or me_info.get(emp_id) or {}
+        sup_meta = tm_info.get(sup_id) or me_info.get(sup_id) or {}
+        row_dict = {
+            "employee_user_id": emp_id,
+            "employee_name": emp_meta.get("name", ""),
+            "employee_club": emp_meta.get("club", ""),
+            "employee_team": emp_meta.get("team", ""),
+            "evaluator_user_id": sup_id,
+            "evaluator_name": sup_meta.get("name", ""),
+            "evaluator_club": sup_meta.get("club", ""),
+            "evaluator_team": sup_meta.get("team", ""),
+            "relationship_type": "Supervisor",
+            "strength": "1",
+            "status": "ACTIVE",
+            "year": item["year"],
+            "evaluation_year": item["year"],
+            "round": item["round"],
+            "evaluation_round": item["round"],
+        }
+        append_values.append([row_dict.get(h, "") for h in headers])
+
+    app_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/'{tab_name}'!A1:append",
+        params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+        json={"values": append_values},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"append {len(append_values)} missing supervisor row(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    app_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "added_count": len(append_values),
+        "added_rows": clean_items,
     }
 
 

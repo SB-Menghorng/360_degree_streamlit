@@ -2373,6 +2373,30 @@ def _render_quick_action_error(
         )
 
 
+def _build_employee_name_map(snapshot: dict | None, team_name: str = "") -> dict[str, str]:
+    """Return {employee_id: employee_english_name} from snapshot member_progress."""
+    if not isinstance(snapshot, dict):
+        return {}
+    df_mp = (snapshot.get("reports") or {}).get("member_progress")
+    if not isinstance(df_mp, pd.DataFrame) or df_mp.empty:
+        return {}
+    if "Employee ID" not in df_mp.columns or "Employee Name" not in df_mp.columns:
+        return {}
+    scoped = df_mp
+    if team_name and "Team" in df_mp.columns:
+        t_clean = str(team_name).strip()
+        sub = df_mp[df_mp["Team"].astype(str).str.strip() == t_clean]
+        if not sub.empty:
+            scoped = sub
+    names: dict[str, str] = {}
+    for _, row in scoped.iterrows():
+        eid = str(row.get("Employee ID", "")).strip()
+        ename = str(row.get("Employee Name", "")).strip()
+        if eid and ename and eid not in names:
+            names[eid] = ename
+    return names
+
+
 def _render_duplicate_resolution_panel(
     role: str,
     snapshot: dict,
@@ -3569,7 +3593,13 @@ def _render_extra_supervisor_resolution_panel(
         if not team_emps:
             st.info(f"No Employee IDs listed for `{target_team}`.")
             return
-        target_emp = c2.selectbox("Employee ID", options=team_emps, key="extra_sup_emp_sel")
+        emp_names = _build_employee_name_map(snapshot, target_team)
+        target_emp = c2.selectbox(
+            "Employee",
+            options=team_emps,
+            format_func=lambda eid: f"{eid} — {emp_names[eid]}" if emp_names.get(eid) else eid,
+            key="extra_sup_emp_sel",
+        )
 
         if st.button("Load Live Preview from Google Sheet", key="extra_sup_preview_btn"):
             try:
@@ -3614,12 +3644,20 @@ def _render_extra_supervisor_resolution_panel(
             return
 
         roster_sup = preview.get("roster_supervisor_id", "")
+        roster_sup_name = preview.get("roster_supervisor_name", "")
+        emp_name = preview.get("employee_name", "") or emp_names.get(target_emp, "")
+        emp_display = f"{target_emp} ({emp_name})" if emp_name else target_emp
         if roster_sup:
-            st.info(f"`team_member.user_supervisor_id` for `{target_emp}` is **`{roster_sup}`**.")
+            sup_display = f"{roster_sup} ({roster_sup_name})" if roster_sup_name else roster_sup
+            st.info(f"Employee: **`{emp_display}`** — `team_member.user_supervisor_id` is **`{sup_display}`**.")
+        elif emp_name:
+            st.info(f"Employee: **`{emp_display}`**")
 
         preview_table = pd.DataFrame([
             {
                 "Sheet Row": r["sheet_row_number"],
+                "Employee ID": r.get("employee_user_id", target_emp),
+                "Employee Name": r.get("employee_name", "") or emp_name,
                 "Evaluator ID": r.get("evaluator_user_id", ""),
                 "Evaluator Name": r.get("evaluator_name", ""),
                 "Matches team_member": "Yes" if r.get("matches_team_member_supervisor") else "No",
@@ -3882,10 +3920,12 @@ def _render_missing_supervisor_resolution_panel(
             ]["Employee ID"].tolist()
             if str(e).strip()
         })
+        emp_names = _build_employee_name_map(snapshot, target_team)
         sel_emps = c2.multiselect(
-            "Employee IDs (leave empty for all listed in team)",
+            "Employees (leave empty for all listed in team)",
             options=team_emps,
             default=team_emps,
+            format_func=lambda eid: f"{eid} — {emp_names[eid]}" if emp_names.get(eid) else eid,
             key="missing_sup_emp_ms",
         )
         target_emps = sel_emps or team_emps
