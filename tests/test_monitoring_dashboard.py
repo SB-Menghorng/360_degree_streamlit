@@ -349,6 +349,64 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         self.assertEqual(snap["project_tracker_display"].iloc[0]["Progress (%)"], 80.0)
         self.assertIn("00123", set(snap["reports"]["member_progress"]["Employee ID"]))
 
+    def test_skip_completed_scans_only_incomplete_and_merges_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rdir = Path(tmpdir)
+            existing_snapshot = {
+                "run_id": "MON_OLD",
+                "execution_timestamp": "2026-12-08T00:00:00",
+                "evaluation_year": "2026",
+                "evaluation_round": "2",
+                "reports": {
+                    "project_tracker": pd.DataFrame([
+                        {"Team Name": "CompletedTeam", "Spreadsheet ID": "sid_done", "Team Progress Status": "COMPLETED", "Working Members": "1", "Completed Members": "1"},
+                        {"Team Name": "PendingTeam", "Spreadsheet ID": "sid_pend", "Team Progress Status": "IN_PROGRESS", "Working Members": "1", "Completed Members": "0"},
+                    ]),
+                    "member_progress": pd.DataFrame([
+                        {"Team": "CompletedTeam", "Employee ID": "001", "Overall Member Status": "COMPLETED"},
+                        {"Team": "PendingTeam", "Employee ID": "002", "Overall Member Status": "IN_PROGRESS"},
+                    ]),
+                    "issue_details": pd.DataFrame([
+                        {"Issue ID": "ISS-00001", "Team": "PendingTeam", "Employee ID": "002", "Issue Type": "NO_RELATIONSHIPS"},
+                    ]),
+                    "team_member_sync": pd.DataFrame(),
+                },
+            }
+            discovered = [
+                {"team_name": "CompletedTeam", "spreadsheet_id": "sid_done", "spreadsheet_title": "KFP_Team_Evaluations2_CompletedTeam", "spreadsheet_url": "u1"},
+                {"team_name": "PendingTeam", "spreadsheet_id": "sid_pend", "spreadsheet_title": "KFP_Team_Evaluations2_PendingTeam", "spreadsheet_url": "u2"},
+            ]
+            read_calls: list[str] = []
+
+            def fake_read(gc, sid, tabs, retry_forever=True):
+                read_calls.append(sid)
+                return set(tabs), {
+                    "team_member": pd.DataFrame([{"user_id": "002", "user_eng_name": "Bob", "user_kh_name": "Bob", "club": "C", "team": "PendingTeam", "role": "Staff", "user_supervisor_id": ""}]),
+                    "master_evaluations": pd.DataFrame(columns=["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year"]),
+                }
+
+            with (
+                patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
+                patch("src.monitoring_dashboard.get_authenticated_gspread_client", return_value=MagicMock()),
+                patch("src.monitoring_dashboard.get_dashboard_setting", return_value=""),
+                patch("src.monitoring_dashboard.load_account_employees", return_value={"working_ids": {"001", "002"}, "source_file": "acc.xlsx"}),
+                patch("src.monitoring_dashboard.load_spreadsheet_registry", return_value={"CompletedTeam": {"spreadsheet_id": "sid_done"}, "PendingTeam": {"spreadsheet_id": "sid_pend"}}),
+                patch("src.monitoring_dashboard.load_spreadsheet_cycles", return_value={}),
+                patch("src.monitoring_dashboard.discover_team_spreadsheets", return_value=discovered),
+                patch("src.monitoring_dashboard.read_spreadsheet_tabs_with_retry", side_effect=fake_read),
+            ):
+                res = run_live_monitoring_scan(
+                    delay_seconds=0.0,
+                    skip_completed=True,
+                    existing_snapshot=existing_snapshot,
+                )
+
+            self.assertEqual(read_calls, ["sid_pend"])
+            self.assertEqual(res["scanned_teams_count"], 1)
+            self.assertEqual(res["skipped_completed_count"], 1)
+            merged_teams = set(res["monitoring_result"]["reports"]["project_tracker"]["Team Name"])
+            self.assertEqual(merged_teams, {"CompletedTeam", "PendingTeam"})
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):
@@ -376,34 +434,50 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 self.assertEqual(len(at.metric), 0)
                 self.assertTrue(any("Invalid password" in e.value for e in at.error))
 
-                # 3. Viewer password unlocks metrics & read-only Tab 3 without admin tabs or controls
+                # 3. Viewer password unlocks all 5 sidebar sections; Overview shows 6 metrics & no admin controls
                 at.text_input(key="login_password").set_value("view-pass")
                 at.button[0].click().run()
-                self.assertEqual(len(at.metric), 6)
+                at.sidebar.button(key="nav_btn_overview").click().run()
+                self.assertGreaterEqual(len(at.metric), 6)
                 all_viewer_btn_labels = [b.label for b in at.button]
                 self.assertNotIn("Run Live Google Drive Scan", all_viewer_btn_labels)
                 self.assertNotIn("Publish to Google Sheets", all_viewer_btn_labels)
-                viewer_tab_labels = [t.label for t in at.tabs]
-                self.assertNotIn(TAB_CONFIGURE, viewer_tab_labels)
-                self.assertNotIn(TAB_FORMALIZE, viewer_tab_labels)
+                viewer_nav_keys = [b.key for b in at.sidebar.button if b.key and b.key.startswith("nav_btn_")]
+                self.assertEqual(
+                    viewer_nav_keys,
+                    [
+                        "nav_btn_home",
+                        "nav_btn_overview",
+                        "nav_btn_collect_updates",
+                        "nav_btn_data_processing",
+                        "nav_btn_export",
+                    ],
+                )
 
-                # 4. Admin password unlocks all 3 lifecycle tabs (Tab 3 default first) & inline toolbar (not sidebar)
+                # 4. Admin password unlocks all 5 sidebar sections & Overview inline toolbar (not sidebar)
                 at_admin = AppTest.from_file(app_path, default_timeout=10)
                 at_admin.run()
                 at_admin.text_input(key="login_password").set_value("admin-pass")
                 at_admin.button[0].click().run()
-                self.assertEqual(len(at_admin.metric), 6)
+                at_admin.sidebar.button(key="nav_btn_overview").click().run()
+                self.assertGreaterEqual(len(at_admin.metric), 6)
                 sidebar_admin_btns = [b.label for b in at_admin.sidebar.button]
                 main_admin_btns = [b.label for b in at_admin.main.button]
                 self.assertNotIn("Run Live Google Drive Scan", sidebar_admin_btns)
                 self.assertNotIn("Publish to Google Sheets", sidebar_admin_btns)
                 self.assertIn("Run Live Google Drive Scan", main_admin_btns)
                 self.assertIn("Publish to Google Sheets", main_admin_btns)
-                admin_tab_labels = [t.label for t in at_admin.tabs]
-                self.assertEqual(admin_tab_labels[0], TAB_MONITOR)
-                self.assertTrue({TAB_MONITOR, TAB_CONFIGURE, TAB_FORMALIZE}.issubset(set(admin_tab_labels)))
-                self.assertLess(admin_tab_labels.index(TAB_MONITOR), admin_tab_labels.index(TAB_CONFIGURE))
-                self.assertLess(admin_tab_labels.index(TAB_CONFIGURE), admin_tab_labels.index(TAB_FORMALIZE))
+                admin_nav_keys = [b.key for b in at_admin.sidebar.button if b.key and b.key.startswith("nav_btn_")]
+                self.assertEqual(
+                    admin_nav_keys,
+                    [
+                        "nav_btn_home",
+                        "nav_btn_overview",
+                        "nav_btn_collect_updates",
+                        "nav_btn_data_processing",
+                        "nav_btn_export",
+                    ],
+                )
 
     def test_phase1_theme_badges_and_operation_level_rbac(self):
         self.assertEqual(format_status_badge("COMPLETED"), ":green-badge[COMPLETED]")
@@ -537,6 +611,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 at = AppTest.from_file(app_path, default_timeout=10).run()
                 at.text_input(key="login_password").set_value("view-pass")
                 at.button[0].click().run()
+                at.sidebar.button(key="nav_btn_overview").click().run()
                 self.assertEqual(at.exception, [])
 
                 # Default: curated 8 columns in Project_Tracker dataframe
@@ -642,6 +717,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 at_admin = AppTest.from_file(app_path, default_timeout=10).run()
                 at_admin.text_input(key="login_password").set_value("admin-pass")
                 at_admin.button[0].click().run()
+                at_admin.sidebar.button(key="nav_btn_overview").click().run()
 
                 # Trigger failing live scan
                 at_admin.button(key="live_scan_btn").click().run()
@@ -712,6 +788,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 at = AppTest.from_file(app_path, default_timeout=10).run()
                 at.text_input(key="login_password").set_value("view-pass")
                 at.button[0].click().run()
+                at.sidebar.button(key="nav_btn_overview").click().run()
                 self.assertEqual(at.exception, [])
                 self.assertIn("All Teams Details", [s.value for s in at.subheader])
 

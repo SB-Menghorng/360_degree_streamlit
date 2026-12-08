@@ -1871,3 +1871,10 @@ def render_formalize_tab(role: str | None) -> None:
         _render_step_3_review(role=role)
     else:
         _render_step_4_sync(role)
+
+
+open_master_sync_dialog = _open_master_sync_dialog
+render_step4_sync_result = _render_step4_sync_result
+current_step4_readiness = _current_step4_readiness
+render_step_2_validate_reconcile = _render_step_2_validate_reconcile
+render_step_3_review = _render_step_3_review

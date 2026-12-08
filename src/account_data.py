@@ -330,6 +330,34 @@ def select_latest_account_excel(account_dir: Path = ACCOUNT_DATA_DIR) -> Path:
     )
 
 
+def _detect_supporting_columns(headers: list[str]) -> dict[str, int]:
+    """Detect optional supporting Accounting columns (name, team, resign_date) without failing if absent."""
+    detected: dict[str, int] = {}
+    for idx, raw_hdr in enumerate(headers):
+        norm = str(raw_hdr or "").strip().lower().replace("_", " ")
+        if not norm:
+            continue
+        if "name" not in detected and norm in {
+            "name",
+            "name eng",
+            "english name",
+            "full name",
+            "employee name",
+            "name (eng)",
+        }:
+            detected["name"] = idx
+        elif "team" not in detected and norm in {"team", "department", "dept"}:
+            detected["team"] = idx
+        elif "resign_date" not in detected and norm in {
+            "resign date",
+            "resigned date",
+            "resignation date",
+            "stop date",
+        }:
+            detected["resign_date"] = idx
+    return detected
+
+
 def load_account_employees(
     account_path: Path | None = None,
     account_dir: Path = ACCOUNT_DATA_DIR,
@@ -350,7 +378,11 @@ def load_account_employees(
             zf, target_worksheet=target_worksheet
         )
 
+    supporting_cols = _detect_supporting_columns(
+        [c.value for c in rows[header_row_idx]] if header_row_idx < len(rows) else []
+    )
     working_ids: set[str] = set()
+    records_by_id: dict[str, dict[str, str]] = {}
     issues: list[dict[str, str | int]] = []
     counts = {
         "total_data_rows": 0,
@@ -398,9 +430,19 @@ def load_account_employees(
 
         working_ids.add(normalized_id)
         counts["valid_id_count"] += 1
+        records_by_id[normalized_id] = {
+            field: (
+                row[col_i].value.strip()
+                if col_i < len(row) and row[col_i].value is not None
+                else ""
+            )
+            for field, col_i in supporting_cols.items()
+        }
 
     return {
         "working_ids": working_ids,
+        "records_by_id": records_by_id,
+        "detected_columns": list(supporting_cols.keys()),
         "source_file": source_path.name,
         "worksheet_name": sheet_name,
         "header_row_index": header_row_idx,
@@ -465,7 +507,10 @@ def load_account_employees_from_sheet(
         )
 
     code_col = next(c for c in selected_df.columns if str(c).strip().lower() == "code")
+    supporting_cols = _detect_supporting_columns([str(c) for c in selected_df.columns])
+    col_names_list = list(selected_df.columns)
     working_ids: set[str] = set()
+    records_by_id: dict[str, dict[str, str]] = {}
     issues: list[dict[str, str | int]] = []
     counts = {
         "total_data_rows": 0,
@@ -477,7 +522,8 @@ def load_account_employees_from_sheet(
         "blank_row_count": 0,
     }
 
-    for row_idx, raw_val in enumerate(selected_df[code_col].tolist(), start=2):
+    for row_idx, (_, df_row) in enumerate(selected_df.iterrows(), start=2):
+        raw_val = df_row[code_col]
         counts["total_data_rows"] += 1
         normalized_id, issue_code = validate_employee_id(str(raw_val))
 
@@ -505,9 +551,15 @@ def load_account_employees_from_sheet(
 
         working_ids.add(normalized_id)
         counts["valid_id_count"] += 1
+        records_by_id[normalized_id] = {
+            field: str(df_row[col_names_list[col_i]] or "").strip()
+            for field, col_i in supporting_cols.items()
+        }
 
     return {
         "working_ids": working_ids,
+        "records_by_id": records_by_id,
+        "detected_columns": list(supporting_cols.keys()),
         "source_file": f"Google Sheet: {sheet_title} ({spreadsheet_id})",
         "worksheet_name": selected_tab,
         "header_row_index": 0,

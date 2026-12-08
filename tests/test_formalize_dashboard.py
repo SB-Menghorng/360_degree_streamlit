@@ -1274,6 +1274,38 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         vr_after = run_formalize_validation_and_reconciliation(df_resolved, df_base, df_u)
         self.assertEqual(vr_after["reconciliation"]["summary"]["conflict_rows"], 0)
 
+    def test_auto_backfill_subordinate_rows_derives_missing_without_duplicates(self):
+        df_u = _sample_users_df()
+        df_base = _sample_baseline_df()
+        # Only a Supervisor row exists for 00123 -> 00999; Subordinate row for 00999 -> 00123 is missing
+        df_coll = pd.DataFrame([
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00999", "evaluator_name": "Sup One", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            }
+        ])
+        vr = run_formalize_validation_and_reconciliation(
+            df_coll, df_base, df_u, auto_backfill_subordinates=True
+        )
+        rec = vr["reconciliation"]
+        df_out = rec["df_updated_master"]
+        sub_rows = df_out[
+            (df_out["employee_user_id"] == "00999")
+            & (df_out["relationship_type"] == "Subordinate")
+        ]
+        self.assertGreaterEqual(len(sub_rows), 1)
+        self.assertIn("00123", set(sub_rows["evaluator_user_id"]))
+        self.assertGreaterEqual(rec["summary"]["auto_subordinate_records"], 1)
+
+        # Running backfill a second time must not duplicate existing Subordinate rows
+        from src.master_reconciliation import auto_backfill_subordinate_rows
+
+        df_again, audit_again = auto_backfill_subordinate_rows(df_out, df_u)
+        self.assertEqual(len(df_again), len(df_out))
+        self.assertEqual(audit_again, [])
+
 
 if __name__ == "__main__":
     unittest.main()

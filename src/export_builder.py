@@ -214,3 +214,95 @@ def upload_master_export_a_to_n(
             value_input_option="USER_ENTERED",
         )
         time.sleep(1.2)
+
+
+def assert_not_master_spreadsheet(
+    spreadsheet_id: str,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+) -> None:
+    """Strictly block export writes targeting the protected Master Spreadsheet."""
+    target = str(spreadsheet_id or "").strip()
+    master = str(master_spreadsheet_id or "").strip()
+    if not target:
+        raise ValueError("Target export spreadsheet ID is required.")
+    if master and target == master:
+        raise PermissionError(
+            "Blocked: Export destination cannot be the protected Master Spreadsheet (FINAL_MASTER_SPREADSHEET_ID)."
+        )
+
+
+def validate_export_column_config(
+    column_headers: list[str],
+    required_count: int = 14,
+) -> list[str]:
+    """Validate editable export column names while preserving 14-column A:N structure."""
+    if not isinstance(column_headers, (list, tuple)) or len(column_headers) != required_count:
+        raise ValueError(
+            f"Export column configuration must contain exactly {required_count} columns (A:N)."
+        )
+    cleaned = [str(c or "").strip() for c in column_headers]
+    if any(not c for c in cleaned):
+        raise ValueError("All 14 export column names must be non-empty.")
+    return cleaned
+
+
+def write_configurable_export_sheet(
+    gc: gspread.Client,
+    df_export: pd.DataFrame,
+    spreadsheet_id: str,
+    worksheet_name: str,
+    grid_rows: int = 1000,
+    grid_cols: int = 26,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    batch_size: int = UPLOAD_BATCH_SIZE,
+) -> dict:
+    """Write validated 14-column export data to a non-Master destination worksheet."""
+    assert_not_master_spreadsheet(spreadsheet_id, master_spreadsheet_id=master_spreadsheet_id)
+    if df_export.shape[1] != 14:
+        raise ValueError(f"df_export must have exactly 14 columns (A:N); got {df_export.shape[1]}.")
+    ws_name = str(worksheet_name or "").strip()
+    if not ws_name:
+        raise ValueError("Target worksheet name is required.")
+
+    sh = gc.open_by_key(spreadsheet_id)
+    req_rows = max(int(grid_rows), len(df_export) + 1, 2)
+    req_cols = max(int(grid_cols), 14)
+
+    try:
+        ws = sh.worksheet(ws_name)
+        if ws.row_count < req_rows or ws.col_count < req_cols:
+            ws.resize(rows=max(ws.row_count, req_rows), cols=max(ws.col_count, req_cols))
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=ws_name, rows=req_rows, cols=req_cols)
+
+    call_with_429_retry(ws.batch_clear, [f"A1:N{max(ws.row_count, 2)}"])
+    time.sleep(0.5)
+    call_with_429_retry(
+        ws.update,
+        values=[list(df_export.columns)],
+        range_name="A1:N1",
+        value_input_option="USER_ENTERED",
+    )
+    time.sleep(0.5)
+
+    data_rows = df_export.fillna("").astype(str).values.tolist()
+    total_rows = len(data_rows)
+    for start_idx in range(0, total_rows, batch_size):
+        end_idx = min(start_idx + batch_size, total_rows)
+        chunk = data_rows[start_idx:end_idx]
+        start_row = start_idx + 2
+        end_row = start_row + len(chunk) - 1
+        call_with_429_retry(
+            ws.update,
+            values=chunk,
+            range_name=f"A{start_row}:N{end_row}",
+            value_input_option="USER_ENTERED",
+        )
+        time.sleep(1.0)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "spreadsheet_title": sh.title,
+        "worksheet_name": ws.title,
+        "rows_written": total_rows,
+    }

@@ -613,6 +613,7 @@ class TestCollectionMonitoring(unittest.TestCase):
             working_ids=working_ids,
             evaluation_year="2026",
             evaluation_round=2,
+            auto_derive_subordinates=False,
             now=datetime(2026, 12, 7, 15, 30, 0),
         )
         df_members = res["reports"]["member_progress"].set_index("Employee ID")
@@ -891,14 +892,16 @@ class TestCollectionMonitoring(unittest.TestCase):
                 "df_master_evaluations": pd.DataFrame(me_rows),
             }
         ]
-        res = run_collection_monitoring(
+        # 1. Manual-subordinate mode (auto_derive_subordinates=False): strict Subordinate row check
+        res_manual = run_collection_monitoring(
             teams_data=teams_data,
             working_ids=working_ids,
             evaluation_year="2026",
             evaluation_round=2,
+            auto_derive_subordinates=False,
             now=datetime(2026, 12, 7, 19, 35, 0),
         )
-        m = res["reports"]["member_progress"].set_index("Employee ID")
+        m = res_manual["reports"]["member_progress"].set_index("Employee ID")
         self.assertEqual(m.loc["T1_OK", "Overall Member Status"], "COMPLETED")
         self.assertEqual(m.loc["T1_LOW_PEER", "Peer Requirement Status"], "FAIL")
         self.assertEqual(m.loc["T1_LOW_PEER", "Overall Member Status"], "IN_PROGRESS")
@@ -917,6 +920,63 @@ class TestCollectionMonitoring(unittest.TestCase):
         self.assertEqual(m.loc["T3_OK", "Overall Member Status"], "COMPLETED")
         self.assertEqual(m.loc["T3_LOW_PEER", "Peer Requirement Status"], "FAIL")
         self.assertEqual(m.loc["T3_LOW_PEER", "Overall Member Status"], "IN_PROGRESS")
+
+        # 2. Default auto-derive mode (auto_derive_subordinates=True): T1_LOW_SUB & T2_NO_SUB pass
+        # Subordinate requirements automatically from team_member hierarchy without INSUFFICIENT_SUBORDINATES
+        res_auto = run_collection_monitoring(
+            teams_data=teams_data,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            now=datetime(2026, 12, 7, 19, 35, 0),
+        )
+        m_auto = res_auto["reports"]["member_progress"].set_index("Employee ID")
+        self.assertEqual(m_auto.loc["T1_LOW_SUB", "Subordinate Requirement Status"], "PASS")
+        self.assertEqual(m_auto.loc["T1_LOW_SUB", "Subordinate Count"], "2")
+        self.assertEqual(m_auto.loc["T1_LOW_SUB", "Overall Member Status"], "COMPLETED")
+        self.assertEqual(m_auto.loc["T2_NO_SUB", "Subordinate Requirement Status"], "PASS")
+        self.assertEqual(m_auto.loc["T2_NO_SUB", "Subordinate Count"], "1")
+        self.assertEqual(m_auto.loc["T2_NO_SUB", "Overall Member Status"], "COMPLETED")
+        # Peer thresholds by org-chart tier still apply
+        self.assertEqual(m_auto.loc["T1_LOW_PEER", "Peer Requirement Status"], "FAIL")
+        self.assertEqual(m_auto.loc["T2_LOW_PEER", "Peer Requirement Status"], "FAIL")
+        self.assertEqual(m_auto.loc["T3_LOW_PEER", "Peer Requirement Status"], "FAIL")
+
+    def test_no_supervisor_exempt_team_completes_without_missing_supervisor(self):
+        working_ids = {"KFP1-001", "P1", "P2", "P3", "P4", "P5"}
+        tm_rows = [_make_tm_row("KFP1-001", "", "CEO")]
+        me_rows = [
+            _make_eval_row("KFP1-001", p, "Peer", emp_team="CEO")
+            for p in ("P1", "P2", "P3", "P4", "P5")
+        ]
+        teams_data = [
+            {
+                "team_name": "CEO",
+                "spreadsheet_id": "s_ceo",
+                "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_ceo",
+                "discovery_status": "REGISTERED",
+                "access_status": "OK",
+                "worksheet_status": "OK",
+                "team_member_status": "OK",
+                "master_evaluations_status": "OK",
+                "df_team_member": pd.DataFrame(tm_rows),
+                "df_master_evaluations": pd.DataFrame(me_rows),
+            }
+        ]
+        res = run_collection_monitoring(
+            teams_data=teams_data,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            no_supervisor_teams=["CEO"],
+            now=datetime(2026, 12, 8, 15, 0, 0),
+        )
+        m = res["reports"]["member_progress"].set_index("Employee ID")
+        t = res["reports"]["project_tracker"].set_index("Team Name")
+        self.assertEqual(m.loc["KFP1-001", "Supervisor Requirement Status"], "N/A (PASS)")
+        self.assertEqual(m.loc["KFP1-001", "Overall Member Status"], "COMPLETED")
+        self.assertEqual(t.loc["CEO", "Team Progress Status"], "COMPLETED")
+        self.assertNotIn("MISSING_SUPERVISOR", set(res["reports"]["issue_details"]["Issue Type"]))
 
     def test_team_registry_includes_three_newly_added_teams(self):
         registry = load_spreadsheet_registry()

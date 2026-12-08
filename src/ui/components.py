@@ -7,6 +7,19 @@ from src.monitoring_dashboard import verify_access_password
 from src.ui.theme import format_status_badge
 
 
+def is_admin_role(role: str | None) -> bool:
+    """Return True only when the active session role is 'admin'."""
+    return role == "admin"
+
+
+def render_readonly_notice(section_name: str) -> None:
+    """Display a consistent read-only banner for Viewer sessions."""
+    st.info(
+        f"Read-Only Mode (Viewer): You can inspect **{section_name}**, "
+        "but administrative actions (collecting, editing, updating, syncing, or exporting) are disabled."
+    )
+
+
 def require_admin(role: str | None, operation: str = "this operation") -> None:
     """Enforce operation-level Admin authorization before sensitive UI or API actions."""
     if role != "admin":

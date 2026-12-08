@@ -23,11 +23,24 @@ from src.monitoring_dashboard import (
     read_dashboard_passwords,
     verify_access_password,
 )
-from src.ui.components import render_auth_gate
-from src.ui.tab_configure import render_configure_tab
-from src.ui.tab_formalize import render_formalize_tab
-from src.ui.tab_monitor import render_monitor_tab
-from src.ui.theme import TAB_CONFIGURE, TAB_FORMALIZE, TAB_MONITOR
+from src.ui.components import (
+    is_admin_role,
+    render_auth_gate,
+    render_kpi_strip,
+    render_readonly_notice,
+    render_section_header,
+)
+from src.ui.page_collect import render_collect_page
+from src.ui.page_export import render_export_page
+from src.ui.page_home import render_home_page
+from src.ui.page_overview import render_overview_page
+from src.ui.page_processing import render_processing_page
+from src.workflow_state import (
+    NAV_SECTIONS,
+    compute_workflow_stage_statuses,
+    init_workflow_state,
+    navigate_to_section,
+)
 
 st.set_page_config(
     page_title="KFP 360° Collection Monitoring",
@@ -52,9 +65,35 @@ def _clear_snapshot_caches() -> None:
     _cached_load_sheets_snapshot.clear()
 
 
+def _render_viewer_readonly_section(section: str, snapshot: dict | None) -> None:
+    """Render a read-only summary for Viewer users on Admin-actionable workflow sections."""
+    summary = compute_workflow_stage_statuses(snapshot)
+    stage_info = summary["stages"][section]
+    render_section_header(
+        section,
+        subtitle=stage_info["detail"],
+        badge_status=stage_info["status"],
+    )
+    render_readonly_notice(section)
+
+    df_users = st.session_state.get("tab2_df_users")
+    df_collected = st.session_state.get("tab2_df_collected")
+    val_rec = st.session_state.get("tab2_val_rec")
+    render_kpi_strip([
+        {"label": "Stage Status", "value": stage_info["status"]},
+        {"label": "Standardized Users", "value": len(df_users) if df_users is not None else 0},
+        {"label": "Staged Collection Rows", "value": len(df_collected) if df_collected is not None else 0},
+        {
+            "label": "Validation State",
+            "value": "Ready" if val_rec is not None else "Not Run",
+        },
+    ])
+
+
 def _main() -> None:
     viewer_pw, admin_pw = read_dashboard_passwords()
     role = render_auth_gate(viewer_pw, admin_pw)
+    init_workflow_state()
 
     st.title("KFP 360° Evaluation Management")
 
@@ -115,25 +154,40 @@ def _main() -> None:
             else (_cached_load_sheets_snapshot(report_id) if report_id else None)
         )
 
-    if role == "admin":
-        tab_monitor, tab_configure, tab_formalize = st.tabs([
-            TAB_MONITOR,
-            TAB_CONFIGURE,
-            TAB_FORMALIZE,
-        ])
-        with tab_monitor:
-            render_monitor_tab(
-                snapshot,
-                role=role,
-                report_id=report_id,
-                on_cache_clear=_clear_snapshot_caches,
-            )
-        with tab_configure:
-            render_configure_tab(role)
-        with tab_formalize:
-            render_formalize_tab(role)
+        st.divider()
+        st.subheader("Navigation")
+        nav_summary = compute_workflow_stage_statuses(snapshot)
+        active_section = str(st.session_state.get("nav_active_section", "Home"))
+        for idx, section_name in enumerate(NAV_SECTIONS, start=1):
+            sec_status = nav_summary["stages"][section_name]["status"]
+            btn_key = f"nav_btn_{section_name.lower().replace(' ', '_')}"
+            if st.button(
+                f"{idx}. {section_name} ({sec_status})",
+                key=btn_key,
+                type="primary" if active_section == section_name else "secondary",
+                width="stretch",
+            ):
+                navigate_to_section(section_name)
+                st.rerun()
+
+    active_section = str(st.session_state.get("nav_active_section", "Home"))
+    if active_section == "Home":
+        render_home_page(snapshot, role)
+    elif active_section == "Overview":
+        render_overview_page(
+            snapshot,
+            role=role,
+            report_id=report_id,
+            on_cache_clear=_clear_snapshot_caches,
+        )
+    elif active_section == "Collect Updates":
+        render_collect_page(snapshot, role)
+    elif active_section == "Data Processing":
+        render_processing_page(snapshot, role)
+    elif active_section == "Export":
+        render_export_page(snapshot, role)
     else:
-        render_monitor_tab(snapshot, role=role)
+        render_home_page(snapshot, role)
 
 
 _main()

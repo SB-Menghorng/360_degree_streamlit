@@ -9,8 +9,13 @@ from src.collection_monitoring import publish_monitoring_reports_to_sheets
 from src.config import (
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
+    EXACT_SUPERVISOR_COUNT,
     MIN_PEER_COUNT,
+    MIN_PEER_COUNT_MULTI_SUBORDINATE,
+    MIN_PEER_COUNT_ONE_SUBORDINATE,
+    MIN_SUBORDINATE_COUNT_IF_MANAGER,
     MONITORING_WORKSHEET_NAMES,
+    NO_SUPERVISOR_TEAMS,
 )
 from src.monitoring_dashboard import (
     SnapshotPersistenceError,
@@ -579,52 +584,187 @@ def _open_publish_dialog(
                     st.error(st.session_state["last_publish_error"])
 
 
+def _finalize_live_scan_job(job: dict, on_cache_clear: Callable[[], None]) -> None:
+    """Transfer finished background scan state to session feedback/error and clear job."""
+    st.session_state["last_scan_logs"] = list(job.get("logs") or [])
+    if job.get("cancelled"):
+        st.session_state["last_scan_error"] = "Live scan stopped by user."
+        st.session_state.pop("last_scan_feedback", None)
+    elif job.get("error"):
+        st.session_state["last_scan_error"] = job["error"]
+        st.session_state.pop("last_scan_feedback", None)
+    elif isinstance(job.get("result"), dict):
+        res = job["result"]["monitoring_result"]
+        summary = res.get("summary", {})
+        total_teams = summary.get("Total Discovered Teams", "0")
+        ok_teams = summary.get("Successfully Inspected Teams", "0")
+        failed_teams = summary.get("Failed Teams", "0")
+        st.session_state["last_scan_feedback"] = (
+            f"Live scan `{res['run_id']}` saved: {ok_teams}/{total_teams} teams inspected, "
+            f"{failed_teams} failed, {summary.get('Total Issues', 0)} issues."
+        )
+        st.session_state.pop("last_scan_error", None)
+        st.session_state.pop("snapshot_selector", None)
+        on_cache_clear()
+    st.session_state.pop("live_scan_job", None)
+
+
+@st.fragment(run_every=1)
+def _render_live_scan_progress_fragment(on_cache_clear: Callable[[], None]) -> None:
+    job = st.session_state.get("live_scan_job")
+    if not isinstance(job, dict):
+        return
+    with job["lock"]:
+        done = bool(job["done"])
+        step_idx = int(job["step"])
+        current = int(job["current"])
+        total = int(job["total"])
+        team_name = str(job["team"])
+        logs_snapshot = list(job["logs"])
+        cancelling = bool(job["cancel_event"].is_set())
+
+    if done:
+        _finalize_live_scan_job(job, on_cache_clear)
+        st.rerun(scope="app")
+        return
+
+    s1 = "[x]" if step_idx > 1 else "[>]"
+    s2 = "[x]" if step_idx > 2 else ("[>]" if step_idx == 2 else "[ ]")
+    s3 = "[x]" if step_idx > 3 else ("[>]" if step_idx == 3 else "[ ]")
+    suffix = f" ({current}/{total})" if step_idx >= 2 and total else ""
+    label = "Stopping live Google Drive scan after current team..." if cancelling else "Running live Google Drive scan..."
+
+    with st.status(label, expanded=True):
+        st.markdown(
+            f"**Processing Steps:**  \n"
+            f"- `{s1}` Step 1: Authenticate & discover team spreadsheets  \n"
+            f"- `{s2}` Step 2: Scan team worksheets{suffix}  \n"
+            f"- `{s3}` Step 3: Validate, build reports & save snapshot"
+        )
+        frac = current / max(total, 1) if total else 0.0
+        prog_text = (
+            f"Completed {current}/{total} team(s) • Current: {team_name}"
+            if total
+            else "Authenticating and discovering team spreadsheets..."
+        )
+        st.progress(frac, text=prog_text)
+        if logs_snapshot:
+            st.code("\n".join(logs_snapshot[-12:]), language="text")
+
+
 def _run_inline_live_scan(
     role: str,
     min_peer: int,
     on_cache_clear: Callable[[], None],
+    evaluation_year: str = DEFAULT_EVALUATION_YEAR,
+    evaluation_round: int = DEFAULT_EVALUATION_ROUND,
+    min_peer_one_sub: int = MIN_PEER_COUNT_ONE_SUBORDINATE,
+    min_peer_multi_sub: int = MIN_PEER_COUNT_MULTI_SUBORDINATE,
+    exact_supervisor: int = EXACT_SUPERVISOR_COUNT,
+    min_sub_if_manager: int = MIN_SUBORDINATE_COUNT_IF_MANAGER,
+    auto_derive_subordinates: bool = True,
+    no_supervisor_teams: list[str] | None = None,
+    delay_seconds: float = 1.5,
+    skip_completed: bool = False,
+    target_teams: list[str] | None = None,
+    existing_snapshot: dict | None = None,
 ) -> None:
+    from datetime import datetime, timezone
+    import threading
+
     require_admin(role, "Run Live Google Drive Scan")
-    with st.status("Running live Google Drive scan...", expanded=True) as status_box:
-        progress_bar = st.progress(0.0, text="Authenticating and discovering team spreadsheets...")
-        current_label = st.empty()
 
-        def _on_progress(current: int, total: int, team_name: str) -> None:
-            frac = current / max(total, 1)
-            msg = f"Completed {current}/{total} team(s) • Current: {team_name}"
-            progress_bar.progress(frac, text=msg)
-            current_label.caption(msg)
+    class _ScanCancelled(Exception):
+        pass
 
+    cancel_event = threading.Event()
+    lock = threading.Lock()
+    job: dict = {
+        "cancel_event": cancel_event,
+        "lock": lock,
+        "done": False,
+        "cancelled": False,
+        "step": 1,
+        "current": 0,
+        "total": 0,
+        "team": "",
+        "logs": [],
+        "result": None,
+        "error": None,
+    }
+    st.session_state["live_scan_job"] = job
+
+    def _append_log(text: str) -> None:
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        with lock:
+            job["logs"].append(f"[{ts}] {text}")
+
+    def _on_progress(current: int, total: int, team_name: str) -> None:
+        if cancel_event.is_set():
+            raise _ScanCancelled("Scan stopped by user.")
+        with lock:
+            job["step"] = 2
+            job["current"] = current
+            job["total"] = total
+            job["team"] = team_name
+        _append_log(f"[{current}/{total}] Inspected team: {team_name}")
+        if cancel_event.is_set():
+            raise _ScanCancelled("Scan stopped by user.")
+
+    def _worker() -> None:
+        _append_log("Authenticating Google Drive / Sheets client and loading registry...")
         try:
             scan_out = run_live_monitoring_scan(
                 progress_callback=_on_progress,
-                evaluation_year=DEFAULT_EVALUATION_YEAR,
-                evaluation_round=DEFAULT_EVALUATION_ROUND,
+                delay_seconds=float(delay_seconds),
+                evaluation_year=str(evaluation_year).strip() or DEFAULT_EVALUATION_YEAR,
+                evaluation_round=int(evaluation_round),
                 min_peer_count=int(min_peer),
+                min_peer_count_one_subordinate=int(min_peer_one_sub),
+                min_peer_count_multi_subordinate=int(min_peer_multi_sub),
+                exact_supervisor_count=int(exact_supervisor),
+                min_subordinate_count_if_manager=int(min_sub_if_manager),
+                auto_derive_subordinates=bool(auto_derive_subordinates),
+                no_supervisor_teams=no_supervisor_teams,
+                skip_completed=bool(skip_completed),
+                target_teams=target_teams,
+                existing_snapshot=existing_snapshot,
             )
+            with lock:
+                job["step"] = 3
+            _append_log("Building monitoring reports and saving local snapshot...")
             res = scan_out["monitoring_result"]
             summary = res.get("summary", {})
-            total_teams = summary.get("Total Discovered Teams", "0")
-            ok_teams = summary.get("Successfully Inspected Teams", "0")
-            failed_teams = summary.get("Failed Teams", "0")
-            progress_bar.progress(1.0, text=f"Finished {ok_teams}/{total_teams} teams ({failed_teams} failed)")
-            st.session_state["last_scan_feedback"] = (
-                f"Live scan `{res['run_id']}` saved: {ok_teams}/{total_teams} teams inspected, "
-                f"{failed_teams} failed, {summary.get('Total Issues', 0)} issues."
+            _append_log(
+                f"Done: run_id={res['run_id']} | inspected={summary.get('Successfully Inspected Teams', 0)}/"
+                f"{summary.get('Total Discovered Teams', 0)} | failed={summary.get('Failed Teams', 0)}"
             )
-            st.session_state.pop("last_scan_error", None)
-            on_cache_clear()
-            status_box.update(
-                label=f"Live scan complete ({ok_teams}/{total_teams} teams, {failed_teams} failed)",
-                state="complete",
-                expanded=False,
-            )
-            st.rerun()
+            with lock:
+                job["step"] = 4
+                job["result"] = scan_out
+                job["done"] = True
+        except _ScanCancelled:
+            _append_log("STOPPED: Live scan cancelled by user.")
+            with lock:
+                job["cancelled"] = True
+                job["done"] = True
         except Exception as error:
             err_msg = f"Live scan failed ({type(error).__name__}): {error}"
-            st.session_state["last_scan_error"] = err_msg
-            status_box.update(label="Live Google Drive scan failed", state="error", expanded=True)
-            st.error(err_msg)
+            _append_log(f"ERROR: {err_msg}")
+            with lock:
+                job["error"] = err_msg
+                job["done"] = True
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=0.1)
+
+    if job["done"]:
+        _finalize_live_scan_job(job, on_cache_clear)
+        if not job.get("error") and not job.get("cancelled"):
+            st.rerun()
+    else:
+        st.rerun()
 
 
 @st.fragment
@@ -857,39 +997,249 @@ def render_monitor_tab(
         with col_hdr:
             render_section_header("Team Progress Overview", subtitle=subtitle)
         with col_cfg:
-            with st.popover("Scan Settings"):
-                min_peer = st.number_input(
-                    "Min Peers (0 Direct Reports)",
-                    min_value=1,
-                    max_value=15,
-                    value=int(MIN_PEER_COUNT),
-                    step=1,
-                    key="admin_min_peer_input",
+            with st.popover("Scan Settings", width="stretch"):
+                snapshot_teams: list[str] = []
+                completed_count = 0
+                if isinstance(snapshot, dict):
+                    pt = (snapshot.get("reports") or {}).get("project_tracker")
+                    if isinstance(pt, pd.DataFrame) and not pt.empty and "Team Name" in pt.columns:
+                        snapshot_teams = sorted(
+                            {str(t).strip() for t in pt["Team Name"].tolist() if str(t).strip()}
+                        )
+                        if "Team Progress Status" in pt.columns:
+                            completed_count = int(
+                                (pt["Team Progress Status"].astype(str).str.strip().str.upper() == "COMPLETED").sum()
+                            )
+
+                st.markdown("**Scan Scope**")
+                scope_options = [
+                    "Incomplete teams only (skip COMPLETED)",
+                    "All teams",
+                    "Selected teams",
+                ]
+                scan_scope = st.selectbox(
+                    "Teams to Scan",
+                    options=scope_options,
+                    index=0 if snapshot is not None else 1,
+                    key="admin_scan_scope_mode",
+                    help="Skip teams already marked COMPLETED in the current snapshot and merge updated results cleanly.",
                 )
+                skip_completed_flag = scan_scope == "Incomplete teams only (skip COMPLETED)"
+                selected_scan_teams: list[str] | None = None
+                if scan_scope == "Selected teams":
+                    selected_scan_teams = st.multiselect(
+                        "Select Teams",
+                        options=snapshot_teams,
+                        default=[],
+                        key="admin_scan_selected_teams",
+                    )
+                elif skip_completed_flag and snapshot_teams:
+                    st.caption(
+                        f"Will skip `{completed_count}` COMPLETED team(s) and scan `{max(len(snapshot_teams) - completed_count, 0)}` remaining team(s)."
+                    )
+
+                st.divider()
+                st.markdown("**Evaluation Cycle**")
+                cyc_c1, cyc_c2 = st.columns(2)
+                scan_year = str(
+                    cyc_c1.text_input(
+                        "Year",
+                        value=str(DEFAULT_EVALUATION_YEAR),
+                        key="admin_scan_year_input",
+                        help="Only rows matching this evaluation year are counted.",
+                    )
+                    or DEFAULT_EVALUATION_YEAR
+                ).strip()
+                scan_round = int(
+                    cyc_c2.selectbox(
+                        "Round",
+                        options=[1, 2],
+                        index=0 if int(DEFAULT_EVALUATION_ROUND) == 1 else 1,
+                        key="admin_scan_round_input",
+                        help="Evaluation round (1 or 2) verified against spreadsheet_cycles.json.",
+                    )
+                )
+
+                st.divider()
+                st.markdown("**Completion Rules (by Subordinates)**")
+                auto_derive_subs = st.toggle(
+                    "Auto-fetch Subordinates from Org Chart",
+                    value=True,
+                    key="admin_auto_derive_subs_toggle",
+                    help="Subordinates are automatically derived from team_member.user_supervisor_id without requiring manual Subordinate rows.",
+                )
+                p_c1, p_c2 = st.columns(2)
+                min_peer = int(
+                    p_c1.number_input(
+                        "0 Subordinates: Min Peers",
+                        min_value=0,
+                        max_value=15,
+                        value=int(MIN_PEER_COUNT),
+                        step=1,
+                        key="admin_min_peer_input",
+                        help="Minimum Peer evaluators for staff with 0 subordinates.",
+                    )
+                )
+                min_peer_one_sub = int(
+                    p_c2.number_input(
+                        "1 Subordinate: Min Peers",
+                        min_value=0,
+                        max_value=15,
+                        value=int(MIN_PEER_COUNT_ONE_SUBORDINATE),
+                        step=1,
+                        key="admin_min_peer_one_sub_input",
+                        help="Minimum Peer evaluators for members with 1 subordinate.",
+                    )
+                )
+                m_c1, m_c2 = st.columns(2)
+                min_peer_multi_sub = int(
+                    m_c1.number_input(
+                        "2+ Subordinates: Min Peers",
+                        min_value=0,
+                        max_value=15,
+                        value=int(MIN_PEER_COUNT_MULTI_SUBORDINATE),
+                        step=1,
+                        key="admin_min_peer_multi_sub_input",
+                        help="Minimum Peer evaluators for managers with 2+ subordinates.",
+                    )
+                )
+                min_sub_manager = int(
+                    m_c2.number_input(
+                        "2+ Subordinates: Min Subordinate Rows",
+                        min_value=0,
+                        max_value=15,
+                        value=int(MIN_SUBORDINATE_COUNT_IF_MANAGER),
+                        step=1,
+                        disabled=auto_derive_subs,
+                        key="admin_min_sub_manager_input",
+                        help="Only enforced when Auto-fetch Subordinates is turned off.",
+                    )
+                )
+
+                s_c1, s_c2 = st.columns(2)
+                exact_sup = int(
+                    s_c1.number_input(
+                        "Exact Supervisors",
+                        min_value=0,
+                        max_value=5,
+                        value=int(EXACT_SUPERVISOR_COUNT),
+                        step=1,
+                        key="admin_exact_sup_input",
+                        help="Required number of Supervisor evaluators per working member.",
+                    )
+                )
+                scan_delay = float(
+                    s_c2.number_input(
+                        "API Delay (sec)",
+                        min_value=0.0,
+                        max_value=10.0,
+                        value=1.5,
+                        step=0.5,
+                        key="admin_scan_delay_input",
+                        help="Pause between team sheet reads to avoid Google Sheets 429 rate limits.",
+                    )
+                )
+
+                st.divider()
+                no_sup_options = sorted(set(snapshot_teams) | set(NO_SUPERVISOR_TEAMS))
+                no_supervisor_teams = st.multiselect(
+                    "Teams Exempt from Supervisor Requirement",
+                    options=no_sup_options,
+                    default=[t for t in NO_SUPERVISOR_TEAMS if t in no_sup_options],
+                    key="admin_no_supervisor_teams",
+                    help="Top-level teams (e.g., CEO) that have no Supervisor and should not fail MISSING_SUPERVISOR.",
+                )
+
+                sub_rule_caption = "Auto-fetched" if auto_derive_subs else f"Mgr Sub `≥{min_sub_manager}`"
+                st.caption(
+                    f"Active Rule: `{scan_year} R{scan_round}` • "
+                    f"Peers `{min_peer} / {min_peer_one_sub} / {min_peer_multi_sub}` • "
+                    f"Supervisor `{exact_sup}` • `{sub_rule_caption}`"
+                )
+                if st.button(
+                    "Reset to Defaults",
+                    key="admin_reset_scan_settings_btn",
+                    width="stretch",
+                ):
+                    for k in (
+                        "admin_scan_scope_mode",
+                        "admin_scan_selected_teams",
+                        "admin_scan_year_input",
+                        "admin_scan_round_input",
+                        "admin_auto_derive_subs_toggle",
+                        "admin_min_peer_input",
+                        "admin_min_peer_one_sub_input",
+                        "admin_min_peer_multi_sub_input",
+                        "admin_min_sub_manager_input",
+                        "admin_exact_sup_input",
+                        "admin_no_supervisor_teams",
+                        "admin_scan_delay_input",
+                    ):
+                        st.session_state.pop(k, None)
+                    st.rerun()
+        live_job = st.session_state.get("live_scan_job")
+        is_scan_running = isinstance(live_job, dict) and not live_job.get("done", False)
+        cancelling = bool(live_job["cancel_event"].is_set()) if is_scan_running else False
+
         with col_scan:
-            scan_clicked = st.button(
-                "Run Live Google Drive Scan",
-                type="primary",
-                width="stretch",
-                key="live_scan_btn",
-            )
+            if is_scan_running:
+                stop_clicked = st.button(
+                    "Stopping..." if cancelling else "Stop Live Scan",
+                    type="secondary",
+                    disabled=cancelling,
+                    width="stretch",
+                    key="live_scan_btn",
+                )
+                scan_clicked = False
+            else:
+                scan_clicked = st.button(
+                    "Run Live Google Drive Scan",
+                    type="primary",
+                    width="stretch",
+                    key="live_scan_btn",
+                )
+                stop_clicked = False
         with col_pub:
             publish_clicked = st.button(
                 "Publish to Google Sheets",
-                disabled=(snapshot is None or not report_id),
+                disabled=(snapshot is None or not report_id or is_scan_running),
                 width="stretch",
                 key="publish_sheets_btn",
             )
 
+        if stop_clicked and is_scan_running:
+            live_job["cancel_event"].set()
+            st.rerun()
         if scan_clicked:
-            _run_inline_live_scan(role, int(min_peer), cache_clear_cb)
+            _run_inline_live_scan(
+                role,
+                int(min_peer),
+                cache_clear_cb,
+                evaluation_year=scan_year,
+                evaluation_round=scan_round,
+                min_peer_one_sub=min_peer_one_sub,
+                min_peer_multi_sub=min_peer_multi_sub,
+                exact_supervisor=exact_sup,
+                min_sub_if_manager=min_sub_manager,
+                auto_derive_subordinates=auto_derive_subs,
+                no_supervisor_teams=no_supervisor_teams,
+                delay_seconds=scan_delay,
+                skip_completed=skip_completed_flag,
+                target_teams=selected_scan_teams,
+                existing_snapshot=snapshot,
+            )
         if publish_clicked and snapshot is not None:
             _open_publish_dialog(role, snapshot, report_id, cache_clear_cb)
+        if is_scan_running:
+            _render_live_scan_progress_fragment(cache_clear_cb)
     else:
         render_section_header("Team Progress Overview", subtitle=subtitle)
 
     if st.session_state.get("last_scan_feedback"):
         st.success(st.session_state["last_scan_feedback"])
+    if st.session_state.get("last_scan_logs"):
+        with st.expander(f"Last Live Scan Log ({len(st.session_state['last_scan_logs'])} entries)", expanded=False):
+            st.code("\n".join(st.session_state["last_scan_logs"]), language="text")
     if st.session_state.get("last_scan_error"):
         st.error(st.session_state["last_scan_error"])
     if st.session_state.get("last_publish_error"):

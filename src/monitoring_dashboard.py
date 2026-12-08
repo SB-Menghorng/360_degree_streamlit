@@ -32,7 +32,11 @@ from src.config import (
     BASE_DIR,
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
+    EXACT_SUPERVISOR_COUNT,
     MIN_PEER_COUNT,
+    MIN_PEER_COUNT_MULTI_SUBORDINATE,
+    MIN_PEER_COUNT_ONE_SUBORDINATE,
+    MIN_SUBORDINATE_COUNT_IF_MANAGER,
     MONITORING_REPORTS_DIR,
     MONITORING_WORKSHEET_NAMES,
     REPORT_SPREADSHEET_ID,
@@ -456,6 +460,15 @@ def run_live_monitoring_scan(
     evaluation_year: str = DEFAULT_EVALUATION_YEAR,
     evaluation_round: int = DEFAULT_EVALUATION_ROUND,
     min_peer_count: int = MIN_PEER_COUNT,
+    min_peer_count_one_subordinate: int = MIN_PEER_COUNT_ONE_SUBORDINATE,
+    min_peer_count_multi_subordinate: int = MIN_PEER_COUNT_MULTI_SUBORDINATE,
+    exact_supervisor_count: int = EXACT_SUPERVISOR_COUNT,
+    min_subordinate_count_if_manager: int = MIN_SUBORDINATE_COUNT_IF_MANAGER,
+    auto_derive_subordinates: bool = True,
+    no_supervisor_teams: list[str] | set[str] | tuple[str, ...] | None = None,
+    skip_completed: bool = False,
+    target_teams: list[str] | None = None,
+    existing_snapshot: dict | None = None,
 ) -> dict:
     """Run an end-to-end live Google Drive monitoring scan and save local reports."""
     gc = get_authenticated_gspread_client()
@@ -482,9 +495,39 @@ def run_live_monitoring_scan(
     recon = reconcile_discovered_with_registry(discovered, registry)
     reg_by_id = recon["reg_by_id"]
 
+    skip_completed_names: set[str] = set()
+    if skip_completed and isinstance(existing_snapshot, dict):
+        prev_tracker = (existing_snapshot.get("reports") or {}).get("project_tracker")
+        if isinstance(prev_tracker, pd.DataFrame) and not prev_tracker.empty:
+            if {"Team Name", "Team Progress Status"}.issubset(prev_tracker.columns):
+                comp_mask = (
+                    prev_tracker["Team Progress Status"].astype(str).str.strip().str.upper()
+                    == "COMPLETED"
+                )
+                skip_completed_names = {
+                    str(v).strip()
+                    for v in prev_tracker.loc[comp_mask, "Team Name"].tolist()
+                    if str(v).strip()
+                }
+
+    target_team_set = (
+        {str(t).strip() for t in target_teams if str(t).strip()}
+        if target_teams
+        else None
+    )
+
+    items_to_scan: list[dict] = []
+    for item in discovered:
+        tname = str(item.get("team_name", "")).strip()
+        if target_team_set is not None and tname not in target_team_set:
+            continue
+        if skip_completed and tname in skip_completed_names:
+            continue
+        items_to_scan.append(item)
+
     teams_data: list[dict] = []
-    total_discovered = len(discovered)
-    for idx, item in enumerate(discovered):
+    total_to_scan = len(items_to_scan)
+    for idx, item in enumerate(items_to_scan):
         sid = item["spreadsheet_id"]
         discovery_status = "REGISTERED" if sid in reg_by_id else "UNREGISTERED"
         record = {
@@ -531,11 +574,16 @@ def run_live_monitoring_scan(
 
         teams_data.append(record)
         if progress_callback is not None:
-            progress_callback(idx + 1, total_discovered, item["team_name"])
-        if delay_seconds > 0 and idx < total_discovered - 1:
+            progress_callback(idx + 1, total_to_scan, item["team_name"])
+        if delay_seconds > 0 and idx < total_to_scan - 1:
             time.sleep(delay_seconds)
 
     for missing in recon["missing_from_drive"]:
+        m_name = str(missing.get("team_name", "")).strip()
+        if target_team_set is not None and m_name not in target_team_set:
+            continue
+        if skip_completed and m_name in skip_completed_names:
+            continue
         sid = missing["spreadsheet_id"]
         teams_data.append({
             "team_name": missing["team_name"],
@@ -558,7 +606,74 @@ def run_live_monitoring_scan(
         evaluation_year=evaluation_year,
         evaluation_round=evaluation_round,
         min_peer_count=min_peer_count,
+        min_peer_count_one_subordinate=min_peer_count_one_subordinate,
+        min_peer_count_multi_subordinate=min_peer_count_multi_subordinate,
+        exact_supervisor_count=exact_supervisor_count,
+        min_subordinate_count_if_manager=min_subordinate_count_if_manager,
+        auto_derive_subordinates=auto_derive_subordinates,
+        no_supervisor_teams=no_supervisor_teams,
     )
+
+    is_partial_scan = (
+        (skip_completed or target_team_set is not None)
+        and isinstance(existing_snapshot, dict)
+        and "reports" in existing_snapshot
+    )
+    if is_partial_scan:
+        orig_reports = existing_snapshot["reports"]
+        kept_tracker = orig_reports.get("project_tracker", pd.DataFrame(columns=PROJECT_TRACKER_COLUMNS)).copy()
+        kept_members = orig_reports.get("member_progress", pd.DataFrame(columns=MEMBER_PROGRESS_COLUMNS)).copy()
+        kept_issues = orig_reports.get("issue_details", pd.DataFrame(columns=ISSUE_DETAILS_COLUMNS)).copy()
+        kept_sync = orig_reports.get("team_member_sync", pd.DataFrame(columns=SYNC_REPORT_COLUMNS)).copy()
+
+        for rec in teams_data:
+            t_name = str(rec.get("team_name", "")).strip()
+            t_sid = str(rec.get("spreadsheet_id", "")).strip()
+            kept_tracker = _filter_out_target_team_rows(kept_tracker, t_sid, t_name, team_col="Team Name")
+            kept_members = _filter_out_target_team_rows(kept_members, t_sid, t_name, team_col="Team")
+            kept_issues = _filter_out_target_team_rows(kept_issues, t_sid, t_name, team_col="Team")
+            kept_sync = _filter_out_target_team_rows(kept_sync, t_sid, t_name, team_col="Team")
+
+        new_reports = monitoring_result["reports"]
+        merged_tracker = _concat_preserving_schema(
+            [kept_tracker, new_reports.get("project_tracker", pd.DataFrame())],
+            PROJECT_TRACKER_COLUMNS,
+        )
+        merged_members = _concat_preserving_schema(
+            [kept_members, new_reports.get("member_progress", pd.DataFrame())],
+            MEMBER_PROGRESS_COLUMNS,
+        )
+        new_issues = _assign_collision_free_issue_ids(
+            kept_issues,
+            new_reports.get("issue_details", pd.DataFrame()),
+        )
+        merged_issues = _concat_preserving_schema(
+            [kept_issues, new_issues],
+            ISSUE_DETAILS_COLUMNS,
+        )
+        merged_sync = _concat_preserving_schema(
+            [kept_sync, new_reports.get("team_member_sync", pd.DataFrame())],
+            SYNC_REPORT_COLUMNS,
+        )
+        merged_summary = _recompute_monitoring_summary(
+            run_id=monitoring_result["run_id"],
+            execution_timestamp=monitoring_result["execution_timestamp"],
+            evaluation_year=str(evaluation_year),
+            evaluation_round=int(evaluation_round),
+            df_tracker=merged_tracker,
+            df_sync=merged_sync,
+            df_issues=merged_issues,
+        )
+        merged_history = pd.DataFrame([merged_summary], columns=MONITORING_RUN_HISTORY_COLUMNS)
+        monitoring_result["reports"] = {
+            "project_tracker": merged_tracker,
+            "member_progress": merged_members,
+            "issue_details": merged_issues,
+            "team_member_sync": merged_sync,
+            "run_history": merged_history,
+        }
+        monitoring_result["summary"] = merged_summary
+
     local_paths = save_monitoring_reports_locally(
         monitoring_result=monitoring_result,
         reports_dir=MONITORING_REPORTS_DIR,
@@ -568,6 +683,8 @@ def run_live_monitoring_scan(
         "monitoring_result": monitoring_result,
         "local_paths": local_paths,
         "account_source_file": account_info["source_file"],
+        "scanned_teams_count": total_to_scan,
+        "skipped_completed_count": len(skip_completed_names) if skip_completed else 0,
     }
 
 

@@ -24,6 +24,7 @@ from src.config import (
     MIN_PEER_COUNT_MULTI_SUBORDINATE,
     MIN_PEER_COUNT_ONE_SUBORDINATE,
     MIN_SUBORDINATE_COUNT_IF_MANAGER,
+    NO_SUPERVISOR_TEAMS,
     MONITORING_REPORTS_DIR,
     MONITORING_WORKSHEET_NAMES,
     REPORT_SPREADSHEET_ID,
@@ -439,6 +440,8 @@ def run_collection_monitoring(
     min_peer_count_multi_subordinate: int = MIN_PEER_COUNT_MULTI_SUBORDINATE,
     exact_supervisor_count: int = EXACT_SUPERVISOR_COUNT,
     min_subordinate_count_if_manager: int = MIN_SUBORDINATE_COUNT_IF_MANAGER,
+    auto_derive_subordinates: bool = True,
+    no_supervisor_teams: set[str] | list[str] | tuple[str, ...] | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Run complete Round/Year collection monitoring and return all 5 report DataFrames."""
@@ -450,6 +453,11 @@ def run_collection_monitoring(
     exec_ts = current.strftime("%Y-%m-%dT%H:%M:%S")
     ts_slug = current.strftime("%Y%m%d_%H%M%S")
     cycles = spreadsheet_cycles or {}
+    no_sup_set = {
+        str(t).strip().lower()
+        for t in (NO_SUPERVISOR_TEAMS if no_supervisor_teams is None else no_supervisor_teams)
+        if str(t).strip()
+    }
 
     issue_counter = [0]
     issue_rows: list[dict] = []
@@ -845,7 +853,8 @@ def run_collection_monitoring(
             peer_count = sum(1 for r in valid_list if r["relationship_type"] == "Peer")
             sup_eval_ids = [r["evaluator_user_id"] for r in valid_list if r["relationship_type"] == "Supervisor"]
             sup_count = len(sup_eval_ids)
-            sub_count = sum(1 for r in valid_list if r["relationship_type"] == "Subordinate")
+            sub_eval_ids = [r["evaluator_user_id"] for r in valid_list if r["relationship_type"] == "Subordinate"]
+            sub_count = len(sub_eval_ids)
 
             member_issues: list[str] = []
 
@@ -898,23 +907,38 @@ def run_collection_monitoring(
                     min_sub_if_multi=min_subordinate_count_if_manager,
                 )
 
+                effective_sub_count = (
+                    len(set(sub_eval_ids) | direct_reports)
+                    if auto_derive_subordinates
+                    else sub_count
+                )
+
                 if raw_count == 0:
                     team_not_started += 1
                     total_not_started_members += 1
                     team_members_with_issues += 1
                     peer_req = "FAIL"
-                    sup_req = "FAIL"
-                    if required_subs > 0:
+                    exempt_sup = team_name.strip().lower() in no_sup_set
+                    sup_req = "N/A (PASS)" if exempt_sup else "FAIL"
+                    if auto_derive_subordinates:
+                        if direct_reports_count > 0:
+                            sub_req = "PASS"
+                        elif global_roster_complete:
+                            sub_req = "N/A (PASS)"
+                        else:
+                            sub_req = "UNRESOLVED"
+                    elif required_subs > 0:
                         sub_req = "FAIL"
                     elif global_roster_complete:
                         sub_req = "N/A (PASS)"
                     else:
                         sub_req = "UNRESOLVED"
+                    sub_count = effective_sub_count
                     collection_status = "NOT_STARTED"
                     overall_status = "NOT_STARTED"
                     member_issues.append("NO_RELATIONSHIPS")
                     expected_summary = f">={required_peers} Peer(s), 1 Supervisor"
-                    if required_subs > 0:
+                    if required_subs > 0 and not auto_derive_subordinates:
                         expected_summary += f", >={required_subs} Subordinate(s)"
                     issue_rows.append(
                         _build_issue(
@@ -940,19 +964,23 @@ def run_collection_monitoring(
                             )
                         )
 
-                    # Supervisor check (distinguish missing evaluation vs conflict)
+                    # Supervisor check (exempt configured top-level teams like CEO)
+                    exempt_sup = team_name.strip().lower() in no_sup_set
                     has_sup_conflict = False
                     if sup_count == 0:
-                        sup_req = "FAIL"
-                        member_issues.append("MISSING_SUPERVISOR")
-                        issue_rows.append(
-                            _build_issue(
-                                evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
-                                "MISSING_SUPERVISOR", "Supervisor", "1", "0",
-                                "Missing valid Supervisor evaluation relationship.",
-                                "Add the employee's Supervisor evaluation row.",
+                        if exempt_sup:
+                            sup_req = "N/A (PASS)"
+                        else:
+                            sup_req = "FAIL"
+                            member_issues.append("MISSING_SUPERVISOR")
+                            issue_rows.append(
+                                _build_issue(
+                                    evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
+                                    "MISSING_SUPERVISOR", "Supervisor", "1", "0",
+                                    "Missing valid Supervisor evaluation relationship.",
+                                    "Add the employee's Supervisor evaluation row.",
+                                )
                             )
-                        )
                     elif sup_count > exact_supervisor_count:
                         sup_req = "FAIL"
                         member_issues.append("INVALID_SUPERVISOR_COUNT")
@@ -981,8 +1009,26 @@ def run_collection_monitoring(
                         else:
                             sup_req = "PASS"
 
-                    # Subordinate check (global working team_member.user_supervisor_id)
-                    if required_subs > 0:
+                    # Subordinate check (auto-derived from global org chart or manual requirement)
+                    sub_count = effective_sub_count
+                    if auto_derive_subordinates:
+                        if direct_reports_count > 0 or sub_count > 0:
+                            sub_req = "PASS"
+                        elif global_roster_complete and not team["_tm_missing_headers"] and not has_sup_conflict:
+                            sub_req = "N/A (PASS)"
+                        else:
+                            sub_req = "UNRESOLVED"
+                            member_issues.append("UNRESOLVED_SUBORDINATE_APPLICABILITY")
+                            issue_rows.append(
+                                _build_issue(
+                                    evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
+                                    "UNRESOLVED_SUBORDINATE_APPLICABILITY", "Subordinate",
+                                    "Complete global team_member supervisor data", "Incomplete",
+                                    "Cannot confirm zero subordinates because some team_member sheets failed inspection or have missing headers.",
+                                    "Fix inaccessible/invalid team_member headers to verify subordinates.",
+                                )
+                            )
+                    elif required_subs > 0:
                         if sub_count >= required_subs:
                             sub_req = "PASS"
                         else:
@@ -1015,7 +1061,7 @@ def run_collection_monitoring(
                     has_data_quality_errors = emp_id in invalid_issue_emps
                     all_reqs_passed = (
                         peer_req == "PASS"
-                        and sup_req == "PASS"
+                        and sup_req in ("PASS", "N/A (PASS)")
                         and sub_req in ("PASS", "N/A (PASS)")
                     )
                     if all_reqs_passed and not has_data_quality_errors:

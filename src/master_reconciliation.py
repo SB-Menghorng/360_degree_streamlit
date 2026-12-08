@@ -69,12 +69,94 @@ def _normalize_eval_df(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def auto_backfill_subordinate_rows(
+    df_updated_master: pd.DataFrame,
+    df_standardized_users: pd.DataFrame,
+    year: str = DEFAULT_EVALUATION_YEAR,
+) -> tuple[pd.DataFrame, list[dict[str, str]]]:
+    """Automatically backfill missing Subordinate evaluation rows from roster & Supervisor links."""
+    df_master = _normalize_eval_df(df_updated_master)
+    df_std = df_standardized_users.copy()
+    df_std["user_id"] = df_std["user_id"].map(_clean_cell)
+    user_lookup = df_std.drop_duplicates(subset=["user_id"]).set_index("user_id").to_dict("index")
+    valid_user_ids = set(user_lookup.keys())
+
+    # Existing employee->evaluator pairs so we never duplicate an existing Subordinate row
+    existing_sub_pairs: set[tuple[str, str]] = set()
+    sub_candidates: set[tuple[str, str]] = set()
+
+    for _, row in df_master.iterrows():
+        emp_id = row["employee_user_id"]
+        eval_id = row["evaluator_user_id"]
+        rel_type = row["relationship_type"]
+        if rel_type == "Subordinate" and emp_id and eval_id:
+            existing_sub_pairs.add((emp_id, eval_id))
+        elif rel_type == "Supervisor" and emp_id and eval_id and emp_id != eval_id:
+            sub_candidates.add((eval_id, emp_id))
+
+    if "user_supervisor_id" in df_std.columns:
+        for _, urow in df_std.iterrows():
+            sub_id = _clean_cell(urow.get("user_id"))
+            mgr_id = _clean_cell(urow.get("user_supervisor_id"))
+            u_status = _clean_cell(urow.get("status")).lower()
+            if u_status == "resigned":
+                continue
+            if sub_id and mgr_id and sub_id != mgr_id and sub_id in valid_user_ids and mgr_id in valid_user_ids:
+                sub_candidates.add((mgr_id, sub_id))
+
+    appended_rows: list[dict[str, str]] = []
+    audit_entries: list[dict[str, str]] = []
+    for mgr_id, sub_id in sorted(sub_candidates):
+        if (mgr_id, sub_id) in existing_sub_pairs:
+            continue
+        mgr_info = user_lookup.get(mgr_id, {})
+        sub_info = user_lookup.get(sub_id, {})
+        mgr_name = _clean_cell(mgr_info.get("user_eng_name") or mgr_info.get("user_kh_name"))
+        sub_name = _clean_cell(sub_info.get("user_eng_name") or sub_info.get("user_kh_name"))
+        row_dict = {col: "" for col in EVALUATION_COLUMNS}
+        row_dict.update({
+            "employee_user_id": mgr_id,
+            "employee_name": mgr_name,
+            "employee_club": _clean_cell(mgr_info.get("club")),
+            "employee_team": _clean_cell(mgr_info.get("team")),
+            "evaluator_user_id": sub_id,
+            "evaluator_name": sub_name,
+            "evaluator_club": _clean_cell(sub_info.get("club")),
+            "evaluator_team": _clean_cell(sub_info.get("team")),
+            "relationship_type": "Subordinate",
+            "strength": DEFAULT_RELATIONSHIP_STRENGTH,
+            "status": DEFAULT_RELATIONSHIP_STATUS,
+            "year": str(year or DEFAULT_EVALUATION_YEAR),
+            "Comment": "Auto-derived from organization hierarchy",
+        })
+        appended_rows.append(row_dict)
+        audit_entries.append({
+            "employee_user_id": mgr_id,
+            "evaluator_user_id": sub_id,
+            "relationship_type": "Subordinate",
+            "_reconcile_status": "auto_subordinate",
+            "_changed_fields": "hierarchy_backfill",
+            "_source_team": _clean_cell(mgr_info.get("team")),
+        })
+
+    if not appended_rows:
+        return df_master, []
+
+    df_out = (
+        pd.concat([df_master, pd.DataFrame(appended_rows, columns=EVALUATION_COLUMNS)], ignore_index=True)
+        .drop_duplicates(subset=["employee_user_id", "evaluator_user_id", "relationship_type"])
+        .reset_index(drop=True)
+    )
+    return df_out, audit_entries
+
+
 def reconcile_master_evaluations(
     df_master_baseline: pd.DataFrame,
     df_collected: pd.DataFrame,
     df_standardized_users: pd.DataFrame,
     include_unreturned: bool = False,
     include_conflicted_baseline: bool = False,
+    auto_backfill_subordinates: bool = False,
 ) -> dict:
     """Reconcile collected team evaluations against the standardized master baseline.
 
@@ -318,6 +400,15 @@ def reconcile_master_evaluations(
         .drop_duplicates(subset=["employee_user_id", "evaluator_user_id", "relationship_type"])
         .reset_index(drop=True)
     )
+    auto_sub_audit: list[dict[str, str]] = []
+    if auto_backfill_subordinates:
+        df_updated_master, auto_sub_audit = auto_backfill_subordinate_rows(
+            df_updated_master,
+            df_standardized_users,
+            year=DEFAULT_EVALUATION_YEAR,
+        )
+        audit_rows.extend(auto_sub_audit)
+
     df_audit_log = pd.DataFrame(audit_rows)
     df_conflicts = pd.DataFrame(conflict_rows)
     df_rejected = pd.DataFrame(rejected_rows)
@@ -333,6 +424,7 @@ def reconcile_master_evaluations(
         "updated_records": updated_count,
         "unchanged_records": unchanged_count,
         "added_records": added_count,
+        "auto_subordinate_records": len(auto_sub_audit),
         "excluded_unreturned_records": 0 if include_unreturned else len(missing_from_teams_rows),
         "conflict_rows": len(conflict_rows),
         "rejected_rows": len(rejected_rows),

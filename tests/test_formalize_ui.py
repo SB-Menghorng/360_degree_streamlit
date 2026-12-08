@@ -286,20 +286,19 @@ class TestFormalizeUiAppFlow(unittest.TestCase):
                     {"team_name": "TeamB", "spreadsheet_id": "sid_b", "error": "403 Forbidden"}
                 ]
 
+            def _run_formalize():
+                from src.ui.tab_formalize import render_formalize_tab
+                render_formalize_tab("admin")
+
             with (
                 patch("src.config.MONITORING_REPORTS_DIR", rdir),
                 patch("src.monitoring_dashboard.MONITORING_REPORTS_DIR", rdir),
-                patch("src.monitoring_dashboard.read_dashboard_passwords", return_value=("view-pass", "admin-pass")),
-                patch("src.monitoring_dashboard.get_dashboard_setting", return_value=""),
                 patch("src.ui.tab_formalize.CHECKPOINTS_DIR", cp_dir),
                 patch("src.ui.tab_formalize.load_spreadsheet_registry", return_value={"TeamA": {"spreadsheet_id": "sid_a"}, "TeamB": {"spreadsheet_id": "sid_b"}}),
                 patch("src.ui.tab_formalize.get_authenticated_gspread_client", return_value=MagicMock()),
                 patch("src.ui.tab_formalize.collect_teams_with_progress", side_effect=fake_collect),
             ):
-                app_path = str(Path(__file__).resolve().parent.parent / "app.py")
-                at = AppTest.from_file(app_path, default_timeout=10).run()
-                at.text_input(key="login_password").set_value("admin-pass")
-                at.button[0].click().run()
+                at = AppTest.from_function(_run_formalize, default_timeout=10).run()
                 self.assertEqual(at.exception, [])
                 self.assertEqual(at.session_state["tab2_step"], 1)
 

@@ -354,12 +354,207 @@ def collect_teams_with_progress(
     return df_all[ordered_cols], errors
 
 
+def plan_team_collection(
+    registry: dict,
+    df_existing_collected: pd.DataFrame | None = None,
+    source_mode: str = "reuse",
+    scope_mode: str = "all",
+    selected_teams: list[str] | None = None,
+    incomplete_teams: set[str] | None = None,
+) -> dict:
+    """Plan which teams will be reused vs fetched from Google Sheets without API calls."""
+    all_teams = list(registry.keys())
+    cached_teams: set[str] = set()
+    if (
+        df_existing_collected is not None
+        and not df_existing_collected.empty
+        and "_source_team" in df_existing_collected.columns
+    ):
+        cached_teams = {
+            str(t).strip()
+            for t in df_existing_collected["_source_team"].dropna().tolist()
+            if str(t).strip()
+        }
+
+    if selected_teams is not None:
+        scoped = [t for t in all_teams if t in set(selected_teams)]
+    else:
+        scoped = list(all_teams)
+
+    if scope_mode == "incomplete_only":
+        if incomplete_teams is not None:
+            inc_lower = {str(t).strip().lower() for t in incomplete_teams if str(t).strip()}
+            scoped = [t for t in scoped if t.strip().lower() in inc_lower]
+        else:
+            scoped = [t for t in scoped if t not in cached_teams]
+
+    if source_mode == "reuse":
+        teams_to_reuse = [t for t in all_teams if t in cached_teams]
+        teams_to_fetch = [t for t in scoped if t not in cached_teams]
+    else:
+        teams_to_fetch = list(scoped)
+        fetch_set = set(teams_to_fetch)
+        teams_to_reuse = [t for t in all_teams if t in cached_teams and t not in fetch_set]
+
+    return {
+        "total_available": len(all_teams),
+        "selected_count": len(scoped),
+        "scoped_teams": scoped,
+        "teams_to_fetch": teams_to_fetch,
+        "teams_to_reuse": teams_to_reuse,
+        "cached_teams": sorted(cached_teams),
+    }
+
+
+def collect_selected_teams_and_merge(
+    gc: gspread.Client,
+    registry: dict,
+    df_existing_collected: pd.DataFrame | None,
+    teams_to_fetch: list[str],
+    replace_all: bool = False,
+    worksheet_name: str = "master_evaluations",
+    delay_seconds: float = 1.2,
+    max_retries: int = 5,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[pd.DataFrame, list[dict[str, str]]]:
+    """Collect only selected teams and merge into existing cached data unless replace_all=True."""
+    base_cols = EVALUATION_COLUMNS + _COLLECTION_METADATA_COLUMNS
+    existing_df = (
+        df_existing_collected.copy()
+        if isinstance(df_existing_collected, pd.DataFrame) and not df_existing_collected.empty
+        else pd.DataFrame(columns=base_cols)
+    )
+
+    if not teams_to_fetch and not replace_all:
+        return existing_df, []
+
+    sub_registry = {t: registry[t] for t in teams_to_fetch if t in registry}
+    df_new, errors = collect_teams_with_progress(
+        gc=gc,
+        registry=sub_registry,
+        worksheet_name=worksheet_name,
+        delay_seconds=delay_seconds,
+        max_retries=max_retries,
+        progress_callback=progress_callback,
+    )
+
+    if replace_all:
+        return df_new, errors
+
+    failed_teams = {str(e.get("team_name", "")).strip() for e in errors}
+    succeeded_teams = {t for t in sub_registry.keys() if t not in failed_teams}
+
+    if not existing_df.empty and "_source_team" in existing_df.columns:
+        keep_existing = existing_df[
+            ~existing_df["_source_team"].astype(str).str.strip().isin(succeeded_teams)
+        ].copy()
+    else:
+        keep_existing = existing_df
+
+    frames = [df for df in (keep_existing, df_new) if isinstance(df, pd.DataFrame) and not df.empty]
+    if not frames:
+        return pd.DataFrame(columns=base_cols), errors
+
+    df_merged_out = pd.concat(frames, ignore_index=True).fillna("")
+    return df_merged_out, errors
+
+
+def inspect_master_template(
+    gc: gspread.Client,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    master_worksheet_gid: int = FINAL_MASTER_WORKSHEET_GID,
+) -> dict:
+    """Read-only inspection of the Master Spreadsheet used as structural/formatting template."""
+    from src.export_builder import inspect_target_worksheet_schema
+
+    return inspect_target_worksheet_schema(
+        gc=gc,
+        spreadsheet_id=master_spreadsheet_id,
+        worksheet_gid=master_worksheet_gid,
+    )
+
+
+def prepare_configurable_export_preview(
+    reconciliation_result: dict,
+    df_standardized_users: pd.DataFrame,
+    target_spreadsheet_id: str,
+    worksheet_name: str,
+    grid_rows: int,
+    grid_cols: int,
+    column_headers: list[str],
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+) -> dict:
+    """Validate destination & column config (blocking Master) and build export preview DataFrame."""
+    from src.export_builder import assert_not_master_spreadsheet, validate_export_column_config
+
+    assert_not_master_spreadsheet(target_spreadsheet_id, master_spreadsheet_id=master_spreadsheet_id)
+    cleaned_headers = validate_export_column_config(column_headers, required_count=14)
+    ws_name = str(worksheet_name or "").strip()
+    if not ws_name:
+        raise ValueError("Destination worksheet name is required.")
+    if int(grid_rows) < 2 or int(grid_cols) < 14:
+        raise ValueError("Grid configuration requires at least 2 rows and 14 columns (A:N).")
+
+    df_export = build_master_export_dataframe(
+        reconciliation_result["df_updated_master"],
+        df_standardized_users,
+        target_headers=cleaned_headers,
+    )
+    return {
+        "df_export": df_export,
+        "target_spreadsheet_id": str(target_spreadsheet_id).strip(),
+        "worksheet_name": ws_name,
+        "grid_rows": int(grid_rows),
+        "grid_cols": int(grid_cols),
+        "column_headers": cleaned_headers,
+    }
+
+
+def execute_safe_target_export(
+    role: str | None,
+    confirmed: bool,
+    gc: gspread.Client,
+    df_export: pd.DataFrame,
+    target_spreadsheet_id: str,
+    worksheet_name: str,
+    grid_rows: int,
+    grid_cols: int,
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    export_dir: Path = EXPORTS_DIR,
+) -> dict:
+    """Execute Admin-guarded export to a non-Master target spreadsheet with local CSV backup."""
+    from src.export_builder import assert_not_master_spreadsheet, write_configurable_export_sheet
+
+    assert_admin_role(role, "Export to Target Google Sheet")
+    if not confirmed:
+        raise PermissionError("Explicit administrator confirmation is required before exporting.")
+    assert_not_master_spreadsheet(target_spreadsheet_id, master_spreadsheet_id=master_spreadsheet_id)
+
+    backup_path = save_local_export_backup(
+        df_export, export_dir=export_dir, filename="configurable_export_a_to_n.csv"
+    )
+    write_res = write_configurable_export_sheet(
+        gc=gc,
+        df_export=df_export,
+        spreadsheet_id=target_spreadsheet_id,
+        worksheet_name=worksheet_name,
+        grid_rows=grid_rows,
+        grid_cols=grid_cols,
+        master_spreadsheet_id=master_spreadsheet_id,
+    )
+    return {
+        **write_res,
+        "backup_path": str(backup_path),
+    }
+
+
 def run_formalize_validation_and_reconciliation(
     df_collected: pd.DataFrame,
     df_master_baseline: pd.DataFrame,
     df_standardized_users: pd.DataFrame,
     include_unreturned: bool = False,
     include_conflicted_baseline: bool = False,
+    auto_backfill_subordinates: bool = False,
 ) -> dict:
     """Orchestrate existing validation and reconciliation logic without duplication."""
     validation_report = validate_collected_team_data(df_collected, df_standardized_users)
@@ -369,6 +564,7 @@ def run_formalize_validation_and_reconciliation(
         df_standardized_users=df_standardized_users,
         include_unreturned=include_unreturned,
         include_conflicted_baseline=include_conflicted_baseline,
+        auto_backfill_subordinates=auto_backfill_subordinates,
     )
     return {
         "validation": validation_report,
