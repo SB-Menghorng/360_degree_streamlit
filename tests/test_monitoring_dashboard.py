@@ -776,6 +776,81 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_invalid_evaluator_resolution("viewer", snap, "General Accounting", [2, 3], prev["fingerprint"])
 
+    def test_extra_supervisor_preview_delete_stale_and_rbac(self):
+        from src.sheets_client import find_extra_supervisor_rows, delete_extra_supervisor_rows
+        from src.ui.tab_monitor import load_extra_supervisor_preview, execute_extra_supervisor_resolution
+
+        tm_values = [
+            ["user_id", "user_supervisor_id"],
+            ["G4B-494", "G4A-100"],
+        ]
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "evaluator_name", "relationship_type", "status", "year", "round"],
+            ["G4B-494", "G4A-100", "Real Sup", "Supervisor", "ACTIVE", "2026", "2"],   # row 2 -> matches team_member
+            ["G4B-494", "G4A-200", "Extra Sup", "Supervisor", "ACTIVE", "2026", "2"],  # row 3 -> extra
+            ["G4B-494", "G4A-300", "Peer One", "Peer", "ACTIVE", "2026", "2"],         # row 4 -> Peer
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "team_member" in url:
+                    resp.json.return_value = {"values": tm_values}
+                elif "master_evaluations" in url:
+                    resp.json.return_value = {"values": me_values}
+                else:
+                    resp.json.return_value = {
+                        "sheets": [{"properties": {"title": "master_evaluations", "sheetId": 404}}]
+                    }
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_extra_supervisor_rows(mock_gc, "sid_it", "G4B-494")
+        self.assertEqual(prev["match_count"], 2)
+        self.assertEqual(prev["roster_supervisor_id"], "G4A-100")
+        self.assertTrue(prev["rows"][0]["matches_team_member_supervisor"])
+        self.assertFalse(prev["rows"][1]["matches_team_member_supervisor"])
+
+        # Stale fingerprint must block deletion
+        with self.assertRaises(ValueError):
+            delete_extra_supervisor_rows(
+                mock_gc,
+                "sid_it",
+                "G4B-494",
+                keep_row_number=2,
+                delete_row_numbers=[3],
+                expected_fingerprint="stale_fp",
+            )
+
+        # Keep row 2, delete row 3
+        res = delete_extra_supervisor_rows(
+            mock_gc,
+            "sid_it",
+            "G4B-494",
+            keep_row_number=2,
+            delete_row_numbers=[3],
+            expected_fingerprint=prev["fingerprint"],
+        )
+        self.assertEqual(res["kept_row_number"], 2)
+        self.assertEqual(res["deleted_row_numbers"], [3])
+        reqs = post_calls[-1]["requests"]
+        self.assertEqual([r["deleteDimension"]["range"]["startIndex"] for r in reqs], [2])
+        self.assertEqual(reqs[0]["deleteDimension"]["range"]["sheetId"], 404)
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "IT", "Spreadsheet ID": "sid_it"}])}}
+        with self.assertRaises(PermissionError):
+            load_extra_supervisor_preview("viewer", snap, "IT", "G4B-494")
+        with self.assertRaises(PermissionError):
+            execute_extra_supervisor_resolution("viewer", snap, "IT", "G4B-494", 2, [3], prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):

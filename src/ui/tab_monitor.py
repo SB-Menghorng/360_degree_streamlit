@@ -28,12 +28,14 @@ from src.monitoring_dashboard import (
 )
 from src.sheets_client import (
     delete_duplicate_team_member_rows,
+    delete_extra_supervisor_rows,
     delete_invalid_evaluator_rows,
     delete_not_working_rows,
     fill_missing_evaluation_year_cells,
     fill_missing_relationship_status_cells,
     fill_unknown_relationship_type_cells,
     find_duplicate_team_member_rows,
+    find_extra_supervisor_rows,
     find_invalid_evaluator_rows,
     find_missing_evaluation_year_rows,
     find_missing_relationship_status_rows,
@@ -917,6 +919,83 @@ def execute_invalid_evaluator_resolution(
     }
 
 
+def load_extra_supervisor_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of active Supervisor rows for INVALID_SUPERVISOR_COUNT."""
+    require_admin(role, "Preview Delete Extra Supervisor Row")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_extra_supervisor_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+    )
+
+
+def execute_extra_supervisor_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    keep_row_number: int,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized deletion of extra Supervisor row(s) and refresh team snapshot."""
+    require_admin(role, "Delete Extra Supervisor Row")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    delete_result = delete_extra_supervisor_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        keep_row_number=keep_row_number,
+        delete_row_numbers=delete_row_numbers,
+        expected_fingerprint=expected_fingerprint,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "deleted_but_persistence_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "deleted_but_refresh_failed",
+            "delete": delete_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "deleted",
+        "delete": delete_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
 @st.dialog("Publish Monitoring Snapshot to Google Sheets", width="large")
 def _open_publish_dialog(
     role: str,
@@ -1504,6 +1583,18 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    invalid_sup_count_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "INVALID_SUPERVISOR_COUNT"
+                    ]
+                    if not invalid_sup_count_issues.empty:
+                        _render_extra_supervisor_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            invalid_sup_count_issues=invalid_sup_count_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -1893,6 +1984,12 @@ def render_monitor_tab(
         st.warning(st.session_state["last_invalid_eval_warning"])
     if st.session_state.get("last_invalid_eval_error"):
         st.error(st.session_state["last_invalid_eval_error"])
+    if st.session_state.get("last_extra_sup_feedback"):
+        st.success(st.session_state["last_extra_sup_feedback"])
+    if st.session_state.get("last_extra_sup_warning"):
+        st.warning(st.session_state["last_extra_sup_warning"])
+    if st.session_state.get("last_extra_sup_error"):
+        st.error(st.session_state["last_extra_sup_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -3124,6 +3221,165 @@ def _render_invalid_evaluator_resolution_panel(
                 st.rerun()
             else:
                 st.session_state["last_invalid_eval_warning"] = (
+                    f"Deleted {dres['deleted_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_extra_supervisor_resolution_panel(
+    role: str,
+    snapshot: dict,
+    invalid_sup_count_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to resolve INVALID_SUPERVISOR_COUNT by keeping 1 Supervisor row and deleting the rest."""
+    require_admin(role, "Delete Extra Supervisor Row")
+    teams = sorted({str(t).strip() for t in invalid_sup_count_issues["Team"].tolist() if str(t).strip()})
+    if not teams:
+        return
+
+    with st.expander(
+        f"Quick Action: Resolve INVALID_SUPERVISOR_COUNT ({len(invalid_sup_count_issues)})",
+        expanded=(len(teams) == 1),
+    ):
+        st.caption(
+            "Select an employee with multiple active `Supervisor` rows in `master_evaluations`, "
+            "choose which ONE Supervisor row to keep, and delete the extra Supervisor row(s)."
+        )
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox("Team", options=teams, key="extra_sup_team_sel")
+        team_emps = sorted({
+            str(e).strip()
+            for e in invalid_sup_count_issues[
+                invalid_sup_count_issues["Team"].astype(str).str.strip() == target_team
+            ]["Employee ID"].tolist()
+            if str(e).strip()
+        })
+        if not team_emps:
+            st.info(f"No Employee IDs listed for `{target_team}`.")
+            return
+        target_emp = c2.selectbox("Employee ID", options=team_emps, key="extra_sup_emp_sel")
+
+        if st.button("Load Live Preview from Google Sheet", key="extra_sup_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                with st.spinner(f"Loading active Supervisor rows for `{target_emp}` in `{target_team}`..."):
+                    prev = load_extra_supervisor_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp,
+                        spreadsheet_id=sid_override,
+                    )
+                st.session_state["extra_sup_preview_state"] = {
+                    "team_name": target_team,
+                    "employee_id": target_emp,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_extra_sup_error", None)
+            except Exception as error:
+                st.session_state["last_extra_sup_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_extra_sup_error"])
+
+        prev_state = st.session_state.get("extra_sup_preview_state")
+        if (
+            not isinstance(prev_state, dict)
+            or prev_state.get("team_name") != target_team
+            or prev_state.get("employee_id") != target_emp
+        ):
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if len(rows) < 2:
+            st.success(f"`{target_emp}` in `{target_team}` currently has {len(rows)} active Supervisor row(s).")
+            return
+
+        roster_sup = preview.get("roster_supervisor_id", "")
+        if roster_sup:
+            st.info(f"`team_member.user_supervisor_id` for `{target_emp}` is **`{roster_sup}`**.")
+
+        preview_table = pd.DataFrame([
+            {
+                "Sheet Row": r["sheet_row_number"],
+                "Evaluator ID": r.get("evaluator_user_id", ""),
+                "Evaluator Name": r.get("evaluator_name", ""),
+                "Matches team_member": "Yes" if r.get("matches_team_member_supervisor") else "No",
+                "Year": r.get("year", ""),
+                "Round": r.get("round", ""),
+            }
+            for r in rows
+        ])
+        st.dataframe(preview_table, width="stretch", hide_index=True)
+
+        row_choices = [int(r["sheet_row_number"]) for r in rows]
+        default_idx = next(
+            (i for i, r in enumerate(rows) if r.get("matches_team_member_supervisor")),
+            0,
+        )
+        row_label_map = {
+            int(r["sheet_row_number"]): (
+                f"Row {r['sheet_row_number']}: {r.get('evaluator_user_id', '')}"
+                + (f" ({r.get('evaluator_name', '')})" if r.get("evaluator_name") else "")
+                + (" [matches team_member]" if r.get("matches_team_member_supervisor") else "")
+            )
+            for r in rows
+        }
+        keep_row = st.radio(
+            "Select the ONE Supervisor Row to Keep (all other listed Supervisor rows will be deleted)",
+            options=row_choices,
+            index=default_idx,
+            format_func=lambda rn: row_label_map[rn],
+            key=f"extra_sup_keep_radio_{preview['fingerprint'][:8]}",
+        )
+        delete_rows = [rn for rn in row_choices if rn != keep_row]
+        confirm_delete = st.checkbox(
+            f"I confirm keeping row {keep_row} and permanently deleting Supervisor row(s) {delete_rows} for `{target_emp}` in `{target_team}`.",
+            key=f"extra_sup_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        if st.button(
+            "Delete Extra Supervisor Row(s) & Refresh Team",
+            type="primary",
+            disabled=not confirm_delete,
+            key="extra_sup_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Deleting extra Supervisor row(s) {delete_rows} in `{target_team}` and refreshing team snapshot..."):
+                    outcome = execute_extra_supervisor_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp,
+                        keep_row_number=int(keep_row),
+                        delete_row_numbers=delete_rows,
+                        expected_fingerprint=preview["fingerprint"],
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["last_extra_sup_error"] = (
+                    f"Delete failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_extra_sup_error"])
+                return
+
+            st.session_state.pop("extra_sup_preview_state", None)
+            st.session_state.pop("last_extra_sup_error", None)
+            dres = outcome["delete"]
+            if outcome["status"] == "deleted":
+                st.session_state["last_extra_sup_feedback"] = (
+                    f"Kept Supervisor row {dres['kept_row_number']} and deleted row(s) "
+                    f"{dres['deleted_row_numbers']} for `{target_emp}` in `{target_team}`, "
+                    "and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_extra_sup_warning"] = (
                     f"Deleted {dres['deleted_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )

@@ -2454,6 +2454,230 @@ def delete_invalid_evaluator_rows(
     }
 
 
+def find_extra_supervisor_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str,
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect master_evaluations for active Supervisor rows for an employee (INVALID_SUPERVISOR_COUNT)."""
+    from src.collection_monitoring import normalize_relationship_type
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    target_emp = _normalize_roster_user_id(employee_id)
+    if not target_emp:
+        raise ValueError("employee_id must be non-empty.")
+
+    def _read_tab(tab: str) -> list[list]:
+        rng = f"'{tab}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab}' for extra supervisor preview ({spreadsheet_id})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    roster_sup_id = ""
+    try:
+        tm_values = _read_tab(team_member_tab)
+        tm_hdr_idx, tm_headers = _detect_worksheet_header(
+            tm_values,
+            required_headers=("user_id", "user_supervisor_id"),
+            max_header_scan_rows=max_header_scan_rows,
+            tab_label=team_member_tab,
+        )
+        uid_idx = tm_headers.index("user_id")
+        sup_idx = tm_headers.index("user_supervisor_id")
+        for raw_row in tm_values[tm_hdr_idx + 1 :]:
+            uid = _normalize_roster_user_id(raw_row[uid_idx]) if uid_idx < len(raw_row) else ""
+            if uid == target_emp:
+                roster_sup_id = _normalize_roster_user_id(raw_row[sup_idx]) if sup_idx < len(raw_row) else ""
+                break
+    except Exception:
+        roster_sup_id = ""
+
+    me_values = _read_tab(tab_name)
+    header_idx, headers = _detect_worksheet_header(
+        me_values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    max_len = len(headers)
+    has_status = "status" in headers
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(me_values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        if norm_emp != target_emp:
+            continue
+
+        canon_rel, _, _ = normalize_relationship_type(row_map.get("relationship_type", ""))
+        if canon_rel != "Supervisor":
+            continue
+
+        if has_status and str(row_map.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+
+        norm_eval = _normalize_roster_user_id(row_map.get("evaluator_user_id", ""))
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+        }
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp
+        record["evaluator_user_id"] = norm_eval
+        record["evaluator_name"] = row_map.get("evaluator_name", "")
+        record["matches_team_member_supervisor"] = bool(roster_sup_id and norm_eval == roster_sup_id)
+        record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "roster_supervisor_id": roster_sup_id,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def delete_extra_supervisor_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str,
+    keep_row_number: int,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete extra active Supervisor rows in master_evaluations, keeping exactly one."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    keep_row = int(keep_row_number)
+    delete_rows = [int(r) for r in delete_row_numbers]
+    if not delete_rows:
+        raise ValueError("delete_row_numbers must be non-empty.")
+    if len(set(delete_rows)) != len(delete_rows):
+        raise ValueError("delete_row_numbers must not contain duplicate row numbers.")
+    if keep_row in delete_rows:
+        raise ValueError("keep_row_number must not be included in delete_row_numbers.")
+
+    current_preview = find_extra_supervisor_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        team_member_tab=team_member_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations Supervisor rows changed since preview. "
+            "Reload Supervisor rows before deleting."
+        )
+    if current_preview["match_count"] < 2:
+        raise ValueError(
+            f"Expected at least 2 active Supervisor rows for '{current_preview['employee_id']}', "
+            f"found {current_preview['match_count']}."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if keep_row not in current_row_numbers:
+        raise ValueError(
+            f"keep_row_number {keep_row} does not match any active Supervisor row for '{current_preview['employee_id']}'."
+        )
+    expected_delete_set = current_row_numbers - {keep_row}
+    if set(delete_rows) != expected_delete_set:
+        raise ValueError(
+            f"delete_row_numbers {sorted(delete_rows)} must equal {sorted(expected_delete_set)}."
+        )
+
+    sheet_id = _get_worksheet_sheet_id(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        tab_name=tab_name,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    sorted_delete_rows = sorted(delete_rows, reverse=True)
+    batch_requests = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": row_num - 1,
+                    "endIndex": row_num,
+                }
+            }
+        }
+        for row_num in sorted_delete_rows
+    ]
+    del_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+        json={"requests": batch_requests},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"delete {len(sorted_delete_rows)} extra supervisor row(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    del_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": current_preview["employee_id"],
+        "kept_row_number": keep_row,
+        "deleted_row_numbers": sorted_delete_rows,
+        "deleted_count": len(sorted_delete_rows),
+    }
+
+
 _VALID_RELATIONSHIP_TYPES = ("Peer", "Supervisor", "Subordinate")
 
 
