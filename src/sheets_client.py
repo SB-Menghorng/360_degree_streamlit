@@ -2690,6 +2690,214 @@ def delete_extra_supervisor_rows(
     }
 
 
+def find_duplicate_relationship_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect master_evaluations for duplicate active 5-tuple (year, round, emp, eval, rel) rows."""
+    from src.collection_monitoring import normalize_relationship_type
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for duplicate relationship preview ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_worksheet_header(
+        values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    max_len = len(headers)
+    has_status = "status" in headers
+
+    seen_5tuple: dict[tuple[str, str, str, str, str], int] = {}
+    matching_rows: list[dict] = []
+    dup_groups: set[tuple[str, str, str, str, str]] = set()
+
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+        if has_status and str(row_map.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        norm_eval = _normalize_roster_user_id(row_map.get("evaluator_user_id", ""))
+        canon_rel, _, _ = normalize_relationship_type(row_map.get("relationship_type", ""))
+        if not norm_emp or not norm_eval or canon_rel is None:
+            continue
+        if target_emp and norm_emp != target_emp:
+            continue
+
+        row_year = str(row_map.get("year") or row_map.get("evaluation_year") or default_year).strip()
+        row_round = str(row_map.get("round") or row_map.get("evaluation_round") or default_round).strip()
+        dup_key = (row_year, row_round, norm_emp, norm_eval, canon_rel)
+        sheet_row_num = header_idx + 2 + offset
+
+        if dup_key not in seen_5tuple:
+            seen_5tuple[dup_key] = sheet_row_num
+            continue
+
+        dup_groups.add(dup_key)
+        record: dict[str, object] = {
+            "sheet_row_number": sheet_row_num,
+            "kept_row_number": seen_5tuple[dup_key],
+        }
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp
+        record["evaluator_user_id"] = norm_eval
+        record["relationship_type"] = canon_rel
+        record["year"] = row_year
+        record["round"] = row_round
+        record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "duplicate_group_count": len(dup_groups),
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def delete_duplicate_relationship_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete duplicate 5-tuple relationship rows in master_evaluations (keeping the earliest row)."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = [int(r) for r in row_numbers]
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+    if len(set(target_rows)) != len(target_rows):
+        raise ValueError("row_numbers must not contain duplicate row numbers.")
+
+    current_preview = find_duplicate_relationship_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        default_year=default_year,
+        default_round=default_round,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload duplicate relationship rows before deleting."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not current_row_numbers:
+        raise ValueError("No duplicate relationship rows remain to delete.")
+    if set(target_rows) != current_row_numbers:
+        raise ValueError(
+            f"row_numbers {sorted(target_rows)} must match previewed duplicate rows "
+            f"{sorted(current_row_numbers)}."
+        )
+
+    sheet_id = _get_worksheet_sheet_id(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        tab_name=tab_name,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    sorted_delete_rows = sorted(target_rows, reverse=True)
+    batch_requests = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": row_num - 1,
+                    "endIndex": row_num,
+                }
+            }
+        }
+        for row_num in sorted_delete_rows
+    ]
+    del_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}:batchUpdate",
+        json={"requests": batch_requests},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"delete {len(sorted_delete_rows)} duplicate relationship row(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    del_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": current_preview["employee_id"],
+        "deleted_row_numbers": sorted_delete_rows,
+        "deleted_count": len(sorted_delete_rows),
+    }
+
+
 _VALID_RELATIONSHIP_TYPES = ("Peer", "Supervisor", "Subordinate")
 
 

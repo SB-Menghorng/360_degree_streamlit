@@ -866,6 +866,73 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_extra_supervisor_resolution("viewer", snap, "IT", "G4B-494", 2, [3], prev["fingerprint"])
 
+    def test_duplicate_relationship_preview_delete_stale_and_rbac(self):
+        from src.sheets_client import find_duplicate_relationship_rows, delete_duplicate_relationship_rows
+        from src.ui.tab_monitor import load_duplicate_relationship_preview, execute_duplicate_relationship_resolution
+
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year", "round"],
+            ["KFP1-011", "G4A-130", "Subordinate", "ACTIVE", "2026", "2"],  # row 2 -> kept
+            ["KFP1-011", "G4A-130", "Subordinate", "ACTIVE", "2026", "2"],  # row 3 -> duplicate
+            ["KFP1-011", "G4A-099", "Subordinate", "ACTIVE", "2026", "2"],  # row 4 -> kept
+            ["KFP1-011", "G4A-099", "Subordinate", "ACTIVE", "2026", "2"],  # row 5 -> duplicate
+            ["KFP1-011", "G4A-130", "Peer", "ACTIVE", "2026", "2"],         # row 6 -> different rel, unique
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                if "master_evaluations" in url:
+                    resp.json.return_value = {"values": me_values}
+                else:
+                    resp.json.return_value = {
+                        "sheets": [{"properties": {"title": "master_evaluations", "sheetId": 505}}]
+                    }
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_duplicate_relationship_rows(mock_gc, "sid_bc")
+        self.assertEqual(prev["match_count"], 2)
+        self.assertEqual(prev["duplicate_group_count"], 2)
+        self.assertEqual([r["sheet_row_number"] for r in prev["rows"]], [3, 5])
+        self.assertEqual([r["kept_row_number"] for r in prev["rows"]], [2, 4])
+
+        # Stale fingerprint must block deletion
+        with self.assertRaises(ValueError):
+            delete_duplicate_relationship_rows(
+                mock_gc,
+                "sid_bc",
+                row_numbers=[3, 5],
+                expected_fingerprint="stale_fp",
+            )
+
+        # Valid deletion deletes descending rows 5, 3
+        res = delete_duplicate_relationship_rows(
+            mock_gc,
+            "sid_bc",
+            row_numbers=[3, 5],
+            expected_fingerprint=prev["fingerprint"],
+        )
+        self.assertEqual(res["deleted_row_numbers"], [5, 3])
+        self.assertEqual(res["deleted_count"], 2)
+        reqs = post_calls[-1]["requests"]
+        self.assertEqual([r["deleteDimension"]["range"]["startIndex"] for r in reqs], [4, 2])
+        self.assertEqual(reqs[0]["deleteDimension"]["range"]["sheetId"], 505)
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "Building BC", "Spreadsheet ID": "sid_bc"}])}}
+        with self.assertRaises(PermissionError):
+            load_duplicate_relationship_preview("viewer", snap, "Building BC")
+        with self.assertRaises(PermissionError):
+            execute_duplicate_relationship_resolution("viewer", snap, "Building BC", [3, 5], prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):
