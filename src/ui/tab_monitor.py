@@ -2153,6 +2153,29 @@ def render_monitor_tab(
     )
 
 
+def _render_quick_action_error(
+    error_msg: str,
+    snapshot: dict | None = None,
+    team_name: str = "",
+    spreadsheet_id: str = "",
+) -> None:
+    """Display a Quick Action error alongside a direct 'Open Google Sheet' link button."""
+    st.error(error_msg)
+    sid = str(spreadsheet_id or "").strip()
+    if not sid and snapshot is not None and str(team_name or "").strip():
+        try:
+            sid = _resolve_team_spreadsheet_id(snapshot, team_name, "")
+        except Exception:
+            sid = ""
+    if sid:
+        label = f"Open '{team_name}' Google Sheet" if str(team_name or "").strip() else "Open Google Sheet"
+        st.link_button(
+            label,
+            f"https://docs.google.com/spreadsheets/d/{sid}/edit",
+            type="secondary",
+        )
+
+
 def _render_duplicate_resolution_panel(
     role: str,
     snapshot: dict,
@@ -2286,7 +2309,12 @@ def _render_duplicate_resolution_panel(
                 )
                 st.session_state.pop("last_dup_resolution_feedback", None)
                 st.session_state.pop("last_dup_resolution_warning", None)
-                st.error(st.session_state["last_dup_resolution_error"])
+                _render_quick_action_error(
+                    st.session_state["last_dup_resolution_error"],
+                    snapshot,
+                    target_team,
+                    prev_state["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("dup_roster_preview_state", None)
@@ -2453,7 +2481,12 @@ def _render_missing_year_resolution_panel(
                 )
                 st.session_state.pop("last_year_resolution_feedback", None)
                 st.session_state.pop("last_year_resolution_warning", None)
-                st.error(st.session_state["last_year_resolution_error"])
+                _render_quick_action_error(
+                    st.session_state["last_year_resolution_error"],
+                    snapshot,
+                    target_team,
+                    prev_state["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("missing_year_preview_state", None)
@@ -2544,7 +2577,12 @@ def _render_supervisor_conflict_resolution_panel(
                 st.session_state["last_sup_conflict_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_sup_conflict_error"])
+                _render_quick_action_error(
+                    st.session_state["last_sup_conflict_error"],
+                    snapshot,
+                    sel_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get("sup_conflict_preview_state")
         if not isinstance(prev_state, dict) or prev_state.get("team_name") != sel_team:
@@ -2593,7 +2631,12 @@ def _render_supervisor_conflict_resolution_panel(
                 st.session_state["last_sup_conflict_error"] = (
                     f"Update failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_sup_conflict_error"])
+                _render_quick_action_error(
+                    st.session_state["last_sup_conflict_error"],
+                    snapshot,
+                    sel_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("sup_conflict_preview_state", None)
@@ -2693,7 +2736,12 @@ def _render_not_working_resolution_panel(
                 st.session_state["last_not_working_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_not_working_error"])
+                _render_quick_action_error(
+                    st.session_state["last_not_working_error"],
+                    snapshot,
+                    sel_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get("not_working_preview_state")
         if not isinstance(prev_state, dict) or prev_state.get("team_name") != sel_team:
@@ -2772,7 +2820,12 @@ def _render_not_working_resolution_panel(
                 st.session_state["last_not_working_error"] = (
                     f"Delete failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_not_working_error"])
+                _render_quick_action_error(
+                    st.session_state["last_not_working_error"],
+                    snapshot,
+                    sel_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("not_working_preview_state", None)
@@ -2858,7 +2911,12 @@ def _render_missing_status_resolution_panel(
                 st.session_state["last_status_resolution_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_status_resolution_error"])
+                _render_quick_action_error(
+                    st.session_state["last_status_resolution_error"],
+                    snapshot,
+                    target_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get("missing_status_preview_state")
         if (
@@ -2914,7 +2972,12 @@ def _render_missing_status_resolution_panel(
                 st.session_state["last_status_resolution_error"] = (
                     f"Update failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_status_resolution_error"])
+                _render_quick_action_error(
+                    st.session_state["last_status_resolution_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("missing_status_preview_state", None)
@@ -3008,7 +3071,12 @@ def _render_unknown_rel_resolution_panel(
                 st.session_state["last_unknown_rel_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_unknown_rel_error"])
+                _render_quick_action_error(
+                    st.session_state["last_unknown_rel_error"],
+                    snapshot,
+                    target_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get(f"{key_prefix}_preview_state")
         if (
@@ -3088,7 +3156,12 @@ def _render_unknown_rel_resolution_panel(
                 st.session_state["last_unknown_rel_error"] = (
                     f"Update failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_unknown_rel_error"])
+                _render_quick_action_error(
+                    st.session_state["last_unknown_rel_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop(f"{key_prefix}_preview_state", None)
@@ -3174,7 +3247,12 @@ def _render_invalid_evaluator_resolution_panel(
                 st.session_state["last_invalid_eval_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_invalid_eval_error"])
+                _render_quick_action_error(
+                    st.session_state["last_invalid_eval_error"],
+                    snapshot,
+                    target_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get(f"{key_prefix}_preview_state")
         if (
@@ -3234,7 +3312,12 @@ def _render_invalid_evaluator_resolution_panel(
                 st.session_state["last_invalid_eval_error"] = (
                     f"Delete failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_invalid_eval_error"])
+                _render_quick_action_error(
+                    st.session_state["last_invalid_eval_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop(f"{key_prefix}_preview_state", None)
@@ -3312,7 +3395,12 @@ def _render_extra_supervisor_resolution_panel(
                 st.session_state["last_extra_sup_error"] = (
                     f"Preview failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_extra_sup_error"])
+                _render_quick_action_error(
+                    st.session_state["last_extra_sup_error"],
+                    snapshot,
+                    target_team,
+                    sid_override,
+                )
 
         prev_state = st.session_state.get("extra_sup_preview_state")
         if (
@@ -3392,7 +3480,12 @@ def _render_extra_supervisor_resolution_panel(
                 st.session_state["last_extra_sup_error"] = (
                     f"Delete failed ({type(error).__name__}): {error}"
                 )
-                st.error(st.session_state["last_extra_sup_error"])
+                _render_quick_action_error(
+                    st.session_state["last_extra_sup_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
                 return
 
             st.session_state.pop("extra_sup_preview_state", None)
