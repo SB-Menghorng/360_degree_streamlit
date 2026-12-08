@@ -558,6 +558,67 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_not_working_resolution("viewer", snap, "Finish Goods", ["G4B-1942"], prev["fingerprint"])
 
+    def test_missing_relationship_status_preview_fill_stale_and_rbac(self):
+        from src.sheets_client import find_missing_relationship_status_rows, fill_missing_relationship_status_cells
+        from src.ui.tab_monitor import load_missing_status_preview, execute_missing_status_resolution
+
+        me_values = [
+            ["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year", "round"],
+            ["G4A-291", "G4A-286", "Peer", "", "2026", "2"],
+            ["G4A-291", "G4A-287", "Peer", "ACTIVE", "2026", "2"],
+            ["G4A-286", "G4A-291", "Peer", "", "2026", "2"],
+        ]
+        post_calls = []
+        mock_gc = MagicMock()
+
+        def fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get":
+                resp.json.return_value = {"values": me_values}
+            elif method == "post":
+                post_calls.append(kwargs["json"])
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = fake_request
+
+        prev = find_missing_relationship_status_rows(mock_gc, "sid_elec")
+        self.assertEqual(prev["match_count"], 2)
+        self.assertEqual([r["sheet_row_number"] for r in prev["rows"]], [2, 4])
+        self.assertEqual(prev["status_col_letter"], "D")
+
+        # Stale fingerprint must block update
+        with self.assertRaises(ValueError):
+            fill_missing_relationship_status_cells(
+                mock_gc,
+                "sid_elec",
+                target_status="ACTIVE",
+                row_numbers=[2, 4],
+                expected_fingerprint="stale_fp",
+            )
+
+        # Valid update writes ACTIVE to column D rows 2 and 4
+        res = fill_missing_relationship_status_cells(
+            mock_gc,
+            "sid_elec",
+            target_status="ACTIVE",
+            row_numbers=[2, 4],
+            expected_fingerprint=prev["fingerprint"],
+        )
+        self.assertEqual(res["updated_count"], 2)
+        self.assertEqual(res["target_status"], "ACTIVE")
+        self.assertEqual(post_calls[-1]["data"][0]["range"], "'master_evaluations'!D2")
+        self.assertEqual(post_calls[-1]["data"][1]["range"], "'master_evaluations'!D4")
+        self.assertEqual(post_calls[-1]["data"][0]["values"], [["ACTIVE"]])
+
+        # Viewer RBAC blocked
+        snap = {"reports": {"project_tracker": pd.DataFrame([{"Team Name": "Electrical", "Spreadsheet ID": "sid_elec"}])}}
+        with self.assertRaises(PermissionError):
+            load_missing_status_preview("viewer", snap, "Electrical")
+        with self.assertRaises(PermissionError):
+            execute_missing_status_resolution("viewer", snap, "Electrical", "ACTIVE", [2, 4], prev["fingerprint"])
+
 
 class TestMonitoringDashboardApp(unittest.TestCase):
     def test_auth_gate_and_role_views(self):

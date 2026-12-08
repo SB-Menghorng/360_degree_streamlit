@@ -1838,3 +1838,179 @@ def delete_not_working_rows(
         "team_member_resolution_method": tm_resolution_method,
         "total_deleted_count": len(me_delete_rows) + len(tm_delete_rows),
     }
+
+
+def find_missing_relationship_status_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Retrieve non-template master_evaluations rows with blank/non-ACTIVE 'status' cell and fingerprint."""
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for missing relationship status preview ({spreadsheet_id})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_worksheet_header(
+        values,
+        required_headers=("employee_user_id", "status"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    status_col_idx = headers.index("status")
+    status_col_letter = _col_index_to_letter(status_col_idx)
+    max_len = len(headers)
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+
+        if str(row_map.get("status", "")).strip().upper() == "ACTIVE":
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        if target_emp and norm_emp != target_emp:
+            continue
+
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+        }
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp or record.get("employee_user_id", "")
+        record["status"] = row_map.get("status", "")
+        record["raw_values"] = [
+            "" if cell is None else str(cell).strip() for cell in padded
+        ]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "status_col_index": status_col_idx,
+        "status_col_letter": status_col_letter,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def fill_missing_relationship_status_cells(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    target_status: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely populate blank/non-ACTIVE 'status' cells in master_evaluations using values:batchUpdate."""
+    if not str(spreadsheet_id).strip():
+        raise ValueError("spreadsheet_id must be non-empty.")
+    clean_status = str(target_status).strip().upper()
+    if not clean_status:
+        raise ValueError("target_status must be non-empty.")
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = [int(r) for r in row_numbers]
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+    if len(set(target_rows)) != len(target_rows):
+        raise ValueError("row_numbers must not contain duplicate row numbers.")
+
+    current_preview = find_missing_relationship_status_rows(
+        gc=gc,
+        spreadsheet_id=spreadsheet_id,
+        employee_id=employee_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload missing-status rows before updating."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not current_row_numbers:
+        raise ValueError("No missing-status rows remain to update.")
+    if set(target_rows) != current_row_numbers:
+        raise ValueError(
+            f"row_numbers {sorted(target_rows)} must match previewed missing-status rows "
+            f"{sorted(current_row_numbers)}."
+        )
+
+    sorted_rows = sorted(target_rows)
+    status_col_letter = current_preview["status_col_letter"]
+    batch_data = [
+        {
+            "range": f"'{tab_name}'!{status_col_letter}{rn}",
+            "values": [[clean_status]],
+        }
+        for rn in sorted_rows
+    ]
+    upd_resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchUpdate",
+        json={"valueInputOption": "USER_ENTERED", "data": batch_data},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"fill {len(sorted_rows)} missing relationship status cell(s) in '{tab_name}' ({spreadsheet_id})",
+    )
+    upd_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": spreadsheet_id,
+        "tab_name": tab_name,
+        "employee_id": current_preview["employee_id"],
+        "target_status": clean_status,
+        "updated_row_numbers": sorted_rows,
+        "updated_count": len(sorted_rows),
+    }

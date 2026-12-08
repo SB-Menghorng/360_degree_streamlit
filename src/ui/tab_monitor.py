@@ -30,8 +30,10 @@ from src.sheets_client import (
     delete_duplicate_team_member_rows,
     delete_not_working_rows,
     fill_missing_evaluation_year_cells,
+    fill_missing_relationship_status_cells,
     find_duplicate_team_member_rows,
     find_missing_evaluation_year_rows,
+    find_missing_relationship_status_rows,
     find_not_working_rows,
     find_supervisor_conflict_rows,
     get_authenticated_gspread_client,
@@ -605,6 +607,83 @@ def execute_not_working_resolution(
     }
 
 
+def load_missing_status_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of master_evaluations rows with missing/non-ACTIVE status."""
+    require_admin(role, "Preview Missing Relationship Status Fill")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_missing_relationship_status_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+    )
+
+
+def execute_missing_status_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_status: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized missing relationship status fill on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fill Missing Relationship Status")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_missing_relationship_status_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_status=target_status,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
 def load_supervisor_conflict_preview(
     role: str | None,
     snapshot: dict,
@@ -752,6 +831,83 @@ def execute_not_working_resolution(
     return {
         "status": "deleted",
         "delete": delete_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_missing_status_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated read-only preview of master_evaluations rows with missing/non-ACTIVE status."""
+    require_admin(role, "Preview Missing Relationship Status Fill")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_missing_relationship_status_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+    )
+
+
+def execute_missing_status_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_status: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized missing relationship status fill on Google Sheets and refresh team snapshot."""
+    require_admin(role, "Fill Missing Relationship Status")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    update_result = fill_missing_relationship_status_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_status=target_status,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "updated_but_persistence_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "updated_but_refresh_failed",
+            "update": update_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "updated",
+        "update": update_result,
         "rescan": rescan_result,
         "snapshot": rescan_result["snapshot"],
     }
@@ -1295,6 +1451,18 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    missing_status_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "MISSING_RELATIONSHIP_STATUS"
+                    ]
+                    if not missing_status_issues.empty:
+                        _render_missing_status_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            missing_status_issues=missing_status_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -1666,6 +1834,12 @@ def render_monitor_tab(
         st.warning(st.session_state["last_not_working_warning"])
     if st.session_state.get("last_not_working_error"):
         st.error(st.session_state["last_not_working_error"])
+    if st.session_state.get("last_status_resolution_feedback"):
+        st.success(st.session_state["last_status_resolution_feedback"])
+    if st.session_state.get("last_status_resolution_warning"):
+        st.warning(st.session_state["last_status_resolution_warning"])
+    if st.session_state.get("last_status_resolution_error"):
+        st.error(st.session_state["last_status_resolution_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -2445,5 +2619,144 @@ def _render_not_working_resolution_panel(
                 st.session_state["last_not_working_warning"] = (
                     f"Deleted {dres['total_deleted_count']} row(s) in Google Sheets, "
                     f"but refreshing `{sel_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_missing_status_resolution_panel(
+    role: str,
+    snapshot: dict,
+    missing_status_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to fill blank/non-ACTIVE relationship status cells in master_evaluations."""
+    require_admin(role, "Fill Missing Relationship Status")
+    teams = sorted({str(t).strip() for t in missing_status_issues["Team"].tolist() if str(t).strip()})
+    if not teams:
+        return
+
+    with st.expander(
+        f"Quick Action: Fill Missing Relationship Status ({len(missing_status_issues)})",
+        expanded=(len(teams) == 1),
+    ):
+        st.caption(
+            "Populate blank or non-ACTIVE `status` cells in `master_evaluations` "
+            "(typically `ACTIVE`) for the selected team."
+        )
+        c1, c2, c3 = st.columns([1.4, 1.4, 0.8])
+        target_team = c1.selectbox("Team", options=teams, key="missing_status_team_sel")
+        team_emps = sorted({
+            str(e).strip()
+            for e in missing_status_issues[
+                missing_status_issues["Team"].astype(str).str.strip() == target_team
+            ]["Employee ID"].tolist()
+            if str(e).strip()
+        })
+        emp_scope = c2.selectbox(
+            "Employee Scope",
+            options=["All listed employees in team", *team_emps],
+            key="missing_status_emp_sel",
+        )
+        target_emp = "" if emp_scope == "All listed employees in team" else emp_scope
+        target_status = c3.text_input(
+            "Status Value",
+            value="ACTIVE",
+            key="missing_status_value_input",
+        ).strip().upper() or "ACTIVE"
+
+        if st.button("Load Live Preview from Google Sheet", key="missing_status_preview_btn"):
+            try:
+                sid_override = selected_sid if len(teams) == 1 else ""
+                prev = load_missing_status_preview(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=target_team,
+                    employee_id=target_emp or None,
+                    spreadsheet_id=sid_override,
+                )
+                st.session_state["missing_status_preview_state"] = {
+                    "team_name": target_team,
+                    "employee_id": target_emp,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_status_resolution_error", None)
+            except Exception as error:
+                st.session_state["last_status_resolution_error"] = (
+                    f"Preview failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_status_resolution_error"])
+
+        prev_state = st.session_state.get("missing_status_preview_state")
+        if (
+            not isinstance(prev_state, dict)
+            or prev_state.get("team_name") != target_team
+            or prev_state.get("employee_id", "") != target_emp
+        ):
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows") or []
+        if not rows:
+            st.success(f"No live MISSING_RELATIONSHIP_STATUS rows remaining in `{target_team}`.")
+            return
+
+        preview_table = pd.DataFrame([
+            {
+                "Sheet Row": r["sheet_row_number"],
+                "Employee ID": r.get("employee_user_id", ""),
+                "Evaluator ID": r.get("evaluator_user_id", ""),
+                "Relationship": r.get("relationship_type", ""),
+                "Current Status": r.get("status", "") or "(blank)",
+                "New Status": target_status,
+            }
+            for r in rows
+        ])
+        st.dataframe(preview_table, width="stretch", hide_index=True)
+
+        row_numbers = [int(r["sheet_row_number"]) for r in rows]
+        confirm_fill = st.checkbox(
+            f"I confirm setting `status` = `{target_status}` on {len(rows)} row(s) in `{target_team}`.",
+            key=f"missing_status_confirm_chk_{preview['fingerprint'][:8]}",
+        )
+        if st.button(
+            "Fill Relationship Status & Refresh Team",
+            type="primary",
+            disabled=not confirm_fill,
+            key="missing_status_apply_btn",
+        ):
+            try:
+                outcome = execute_missing_status_resolution(
+                    role=role,
+                    snapshot=snapshot,
+                    team_name=target_team,
+                    target_status=target_status,
+                    row_numbers=row_numbers,
+                    expected_fingerprint=preview["fingerprint"],
+                    employee_id=target_emp or None,
+                    spreadsheet_id=preview["spreadsheet_id"],
+                )
+            except Exception as error:
+                st.session_state["last_status_resolution_error"] = (
+                    f"Update failed ({type(error).__name__}): {error}"
+                )
+                st.error(st.session_state["last_status_resolution_error"])
+                return
+
+            st.session_state.pop("missing_status_preview_state", None)
+            st.session_state.pop("last_status_resolution_error", None)
+            upd = outcome["update"]
+            if outcome["status"] == "updated":
+                st.session_state["last_status_resolution_feedback"] = (
+                    f"Set `status` = `{upd['target_status']}` on {upd['updated_count']} row(s) "
+                    f"in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state.pop("snapshot_selector", None)
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_status_resolution_warning"] = (
+                    f"Updated {upd['updated_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
                 st.rerun()

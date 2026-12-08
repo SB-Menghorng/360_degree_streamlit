@@ -899,8 +899,9 @@ def run_collection_monitoring(
 
                 direct_reports = global_direct_reports.get(emp_id, set())
                 direct_reports_count = len(direct_reports)
+                effective_direct_reports_count = len(direct_reports | set(sub_eval_ids))
                 required_peers, required_subs = resolve_member_requirements(
-                    direct_reports_count,
+                    effective_direct_reports_count,
                     min_peer_no_sub=min_peer_count,
                     min_peer_one_sub=min_peer_count_one_subordinate,
                     min_peer_multi_sub=min_peer_count_multi_subordinate,
@@ -959,7 +960,7 @@ def run_collection_monitoring(
                             _build_issue(
                                 evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
                                 "INSUFFICIENT_PEERS", "Peer", f">={required_peers}", str(peer_count),
-                                f"Only {peer_count} valid Peer relationships (minimum {required_peers} for {direct_reports_count} direct report(s)).",
+                                f"Only {peer_count} valid Peer relationships (minimum {required_peers} for {effective_direct_reports_count} direct report(s)).",
                                 f"Add {required_peers - peer_count} valid Peer evaluation(s).",
                             )
                         )

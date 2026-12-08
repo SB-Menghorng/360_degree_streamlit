@@ -978,6 +978,45 @@ class TestCollectionMonitoring(unittest.TestCase):
         self.assertEqual(t.loc["CEO", "Team Progress Status"], "COMPLETED")
         self.assertNotIn("MISSING_SUPERVISOR", set(res["reports"]["issue_details"]["Issue Type"]))
 
+    def test_subordinates_in_master_evaluations_lower_peer_threshold(self):
+        working_ids = {"G4A-258", "KFP1-001", "P1", "P2", "SUB1", "SUB2", "SUB3"}
+        tm_rows = [_make_tm_row("G4A-258", "KFP1-001", "CEO")]
+        me_rows = [
+            _make_eval_row("G4A-258", "KFP1-001", "Supervisor", emp_team="CEO"),
+            _make_eval_row("G4A-258", "P1", "Peer", emp_team="CEO"),
+            _make_eval_row("G4A-258", "P2", "Peer", emp_team="CEO"),
+            _make_eval_row("G4A-258", "SUB1", "Subordinate", emp_team="CEO"),
+            _make_eval_row("G4A-258", "SUB2", "Subordinate", emp_team="CEO"),
+            _make_eval_row("G4A-258", "SUB3", "Subordinate", emp_team="CEO"),
+        ]
+        teams_data = [
+            {
+                "team_name": "CEO",
+                "spreadsheet_id": "s_ceo",
+                "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_ceo",
+                "discovery_status": "REGISTERED",
+                "access_status": "OK",
+                "worksheet_status": "OK",
+                "team_member_status": "OK",
+                "master_evaluations_status": "OK",
+                "df_team_member": pd.DataFrame(tm_rows),
+                "df_master_evaluations": pd.DataFrame(me_rows),
+            }
+        ]
+        res = run_collection_monitoring(
+            teams_data=teams_data,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            no_supervisor_teams=["CEO"],
+            now=datetime(2026, 12, 8, 15, 0, 0),
+        )
+        m = res["reports"]["member_progress"].set_index("Employee ID")
+        self.assertEqual(m.loc["G4A-258", "Peer Requirement Status"], "PASS")
+        self.assertEqual(m.loc["G4A-258", "Subordinate Requirement Status"], "PASS")
+        self.assertEqual(m.loc["G4A-258", "Overall Member Status"], "COMPLETED")
+        self.assertTrue(res["reports"]["issue_details"].empty)
+
     def test_team_registry_includes_three_newly_added_teams(self):
         registry = load_spreadsheet_registry()
         self.assertEqual(len(registry), 67)
