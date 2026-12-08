@@ -1053,15 +1053,39 @@ def render_monitor_tab(
                     key="admin_scan_scope_mode",
                     help="Skip teams already marked COMPLETED in the current snapshot and merge updated results cleanly.",
                 )
+                # Resolve live table selection immediately on the same rerun (tracker_table renders lower down)
+                table_selected_team = ""
+                tracker_widget_state = st.session_state.get("tracker_table")
+                tracker_row_keys = st.session_state.get("_tracker_row_keys") or []
+                if isinstance(tracker_widget_state, dict):
+                    sel_rows = (tracker_widget_state.get("selection") or {}).get("rows") or []
+                    if sel_rows and isinstance(sel_rows[0], int) and 0 <= sel_rows[0] < len(tracker_row_keys):
+                        table_selected_team = str(tracker_row_keys[sel_rows[0]][1] or "").strip()
+                if not table_selected_team:
+                    table_selected_team = str(st.session_state.get("selected_team_name") or "").strip()
+
+                last_synced_team = str(st.session_state.get("_last_synced_table_team_to_scan") or "").strip()
+                if table_selected_team and table_selected_team in snapshot_teams:
+                    if table_selected_team != last_synced_team:
+                        current_sel = list(st.session_state.get("admin_scan_selected_teams") or [])
+                        if not current_sel or current_sel == [last_synced_team]:
+                            st.session_state["admin_scan_selected_teams"] = [table_selected_team]
+                        elif table_selected_team not in current_sel:
+                            st.session_state["admin_scan_selected_teams"] = current_sel + [table_selected_team]
+                        st.session_state["_last_synced_table_team_to_scan"] = table_selected_team
+
                 skip_completed_flag = scan_scope == "Incomplete teams only (skip COMPLETED)"
                 selected_scan_teams: list[str] | None = None
                 if scan_scope == "Selected teams":
+                    if "admin_scan_selected_teams" not in st.session_state and table_selected_team and table_selected_team in snapshot_teams:
+                        st.session_state["admin_scan_selected_teams"] = [table_selected_team]
                     selected_scan_teams = st.multiselect(
                         "Select Teams",
                         options=snapshot_teams,
-                        default=[],
                         key="admin_scan_selected_teams",
                     )
+                    if table_selected_team:
+                        st.caption(f"Synced from Team Progress selection: `{table_selected_team}`")
                 elif skip_completed_flag and snapshot_teams:
                     st.caption(
                         f"Will skip `{completed_count}` COMPLETED team(s) and scan `{max(len(snapshot_teams) - completed_count, 0)}` remaining team(s)."
