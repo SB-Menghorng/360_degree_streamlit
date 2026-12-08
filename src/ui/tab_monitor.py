@@ -911,6 +911,33 @@ def _render_detail_panel_fragment(
                     issue_types=sel_i_types,
                     search_query=issue_search,
                 )
+
+                checked_ids: set[str] = set(st.session_state.get("checked_issue_ids") or set())
+                has_issue_id_col = "Issue ID" in filtered_issues.columns
+                chk_c1, chk_c2, chk_c3 = st.columns([1.4, 2.0, 0.8], vertical_alignment="center")
+                hide_checked = chk_c1.toggle(
+                    "Hide Checked Issues",
+                    value=False,
+                    key="issue_hide_checked",
+                    help="Temporarily hide issues you already checked off before re-scanning Google Drive.",
+                )
+                checked_visible_count = (
+                    int(filtered_issues["Issue ID"].astype(str).str.strip().isin(checked_ids).sum())
+                    if has_issue_id_col and not filtered_issues.empty and checked_ids
+                    else 0
+                )
+                chk_c2.caption(
+                    f"Checked off: `{len(checked_ids)}` total (`{checked_visible_count}` in current filter)"
+                )
+                if chk_c3.button(
+                    "Clear Checked",
+                    key="issue_clear_checked_btn",
+                    disabled=not checked_ids,
+                    width="stretch",
+                ):
+                    st.session_state["checked_issue_ids"] = set()
+                    st.rerun()
+
                 team_url_map: dict[str, str] = {}
                 if isinstance(snapshot, dict):
                     pt_df = (snapshot.get("reports") or {}).get("project_tracker")
@@ -921,21 +948,65 @@ def _render_detail_panel_fragment(
                             tsid = str(prow.get("Spreadsheet ID", "")).strip()
                             if tname and (turl or tsid):
                                 team_url_map[tname] = turl or f"https://docs.google.com/spreadsheets/d/{tsid}"
+
                 issues_display = filtered_issues.copy()
+                if hide_checked and checked_ids and has_issue_id_col and not issues_display.empty:
+                    issues_display = issues_display[
+                        ~issues_display["Issue ID"].astype(str).str.strip().isin(checked_ids)
+                    ].reset_index(drop=True)
                 if "Team" in issues_display.columns and team_url_map:
                     issues_display["Spreadsheet URL"] = (
                         issues_display["Team"].astype(str).str.strip().map(lambda t: team_url_map.get(t, ""))
                     )
-                st.dataframe(
-                    issues_display,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "Spreadsheet URL": st.column_config.LinkColumn(
-                            "Open Sheet", display_text="Open Sheet"
-                        )
-                    },
-                )
+
+                if role == "admin" and has_issue_id_col and not issues_display.empty:
+                    issues_display.insert(
+                        0,
+                        "Checked",
+                        issues_display["Issue ID"].astype(str).str.strip().isin(checked_ids),
+                    )
+                    edited_issues = st.data_editor(
+                        issues_display,
+                        width="stretch",
+                        hide_index=True,
+                        disabled=[c for c in issues_display.columns if c != "Checked"],
+                        key="issue_details_editor",
+                        column_config={
+                            "Checked": st.column_config.CheckboxColumn(
+                                "Checked",
+                                default=False,
+                                help="Mark as resolved locally until the next Drive scan.",
+                            ),
+                            "Spreadsheet URL": st.column_config.LinkColumn(
+                                "Open Sheet", display_text="Open Sheet"
+                            ),
+                        },
+                    )
+                    if isinstance(edited_issues, pd.DataFrame) and "Checked" in edited_issues.columns:
+                        new_checked = set(checked_ids)
+                        for _, erow in edited_issues.iterrows():
+                            iid = str(erow.get("Issue ID", "")).strip()
+                            if not iid:
+                                continue
+                            if bool(erow.get("Checked")):
+                                new_checked.add(iid)
+                            else:
+                                new_checked.discard(iid)
+                        if new_checked != checked_ids:
+                            st.session_state["checked_issue_ids"] = new_checked
+                            if hide_checked:
+                                st.rerun()
+                else:
+                    st.dataframe(
+                        issues_display,
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "Spreadsheet URL": st.column_config.LinkColumn(
+                                "Open Sheet", display_text="Open Sheet"
+                            )
+                        },
+                    )
                 render_csv_download(
                     "Download Filtered Issue_Details CSV",
                     filtered_issues,
