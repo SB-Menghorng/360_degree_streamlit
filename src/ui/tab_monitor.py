@@ -2022,24 +2022,23 @@ def _render_duplicate_resolution_panel(
         prev_state = st.session_state.get("dup_roster_preview_state")
         if prev_state and prev_state.get("target_key") != target_key:
             st.session_state.pop("dup_roster_preview_state", None)
-            st.session_state["dup_roster_confirm_delete"] = False
             prev_state = None
 
         if st.button("Load Duplicate Rows", key="dup_roster_load_btn"):
             try:
-                loaded = load_duplicate_roster_preview(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    employee_id=target_emp,
-                    spreadsheet_id=selected_sid,
-                )
+                with st.spinner(f"Loading duplicate rows for '{target_emp}' from '{target_team}' Google Sheet..."):
+                    loaded = load_duplicate_roster_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp,
+                        spreadsheet_id=selected_sid,
+                    )
                 st.session_state["dup_roster_preview_state"] = {
                     "target_key": target_key,
                     "spreadsheet_id": loaded["spreadsheet_id"],
                     "preview": loaded["preview"],
                 }
-                st.session_state["dup_roster_confirm_delete"] = False
                 st.session_state.pop("last_dup_resolution_error", None)
                 prev_state = st.session_state["dup_roster_preview_state"]
             except Exception as error:
@@ -2093,7 +2092,7 @@ def _render_duplicate_resolution_panel(
         delete_rows = [rn for rn in row_choices if rn != keep_row]
         confirmed = st.checkbox(
             f"I confirm permanently deleting row(s) {delete_rows} for '{target_emp}' in '{target_team}' (`team_member`).",
-            key="dup_roster_confirm_delete",
+            key=f"dup_roster_confirm_delete_{preview['fingerprint'][:8]}",
         )
 
         if st.button(
@@ -2103,16 +2102,17 @@ def _render_duplicate_resolution_panel(
             key="dup_roster_delete_btn",
         ):
             try:
-                outcome = execute_duplicate_roster_resolution(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    employee_id=target_emp,
-                    keep_row_number=int(keep_row),
-                    delete_row_numbers=delete_rows,
-                    expected_fingerprint=preview["fingerprint"],
-                    spreadsheet_id=prev_state["spreadsheet_id"],
-                )
+                with st.spinner(f"Deleting duplicate row(s) in '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_duplicate_roster_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp,
+                        keep_row_number=int(keep_row),
+                        delete_row_numbers=delete_rows,
+                        expected_fingerprint=preview["fingerprint"],
+                        spreadsheet_id=prev_state["spreadsheet_id"],
+                    )
             except Exception as error:
                 st.session_state["last_dup_resolution_error"] = (
                     f"Duplicate deletion failed ({type(error).__name__}): {error}"
@@ -2123,7 +2123,6 @@ def _render_duplicate_resolution_panel(
                 return
 
             st.session_state.pop("dup_roster_preview_state", None)
-            st.session_state["dup_roster_confirm_delete"] = False
             st.session_state.pop("last_dup_resolution_error", None)
             del_info = outcome["deletion"]
             if outcome["status"] == "resolved":
@@ -2205,24 +2204,23 @@ def _render_missing_year_resolution_panel(
         prev_state = st.session_state.get("missing_year_preview_state")
         if prev_state and prev_state.get("target_key") != target_key:
             st.session_state.pop("missing_year_preview_state", None)
-            st.session_state["missing_year_confirm_update"] = False
             prev_state = None
 
         if st.button("Load Missing Year Rows", key="missing_year_load_btn"):
             try:
-                loaded = load_missing_year_preview(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    employee_id=filter_emp,
-                    spreadsheet_id=selected_sid,
-                )
+                with st.spinner(f"Loading missing-year rows from '{target_team}' Google Sheet..."):
+                    loaded = load_missing_year_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=filter_emp,
+                        spreadsheet_id=selected_sid,
+                    )
                 st.session_state["missing_year_preview_state"] = {
                     "target_key": target_key,
                     "spreadsheet_id": loaded["spreadsheet_id"],
                     "preview": loaded["preview"],
                 }
-                st.session_state["missing_year_confirm_update"] = False
                 st.session_state.pop("last_year_resolution_error", None)
                 prev_state = st.session_state["missing_year_preview_state"]
             except Exception as error:
@@ -2256,6 +2254,8 @@ def _render_missing_year_resolution_panel(
         st.dataframe(preview_df, width="stretch", hide_index=True)
 
         row_numbers = [int(r["sheet_row_number"]) for r in rows]
+        if st.session_state.pop("missing_year_reset_confirm", False):
+            st.session_state["missing_year_confirm_update"] = False
         confirmed = st.checkbox(
             f"I confirm setting year='{target_year}' on {len(row_numbers)} row(s) in '{target_team}' (`master_evaluations`).",
             disabled=not bool(target_year),
@@ -2269,16 +2269,17 @@ def _render_missing_year_resolution_panel(
             key="missing_year_apply_btn",
         ):
             try:
-                outcome = execute_missing_year_resolution(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    target_year=target_year,
-                    row_numbers=row_numbers,
-                    expected_fingerprint=preview["fingerprint"],
-                    employee_id=filter_emp,
-                    spreadsheet_id=prev_state["spreadsheet_id"],
-                )
+                with st.spinner(f"Updating {len(row_numbers)} row(s) in '{target_team}' to year '{target_year}' and refreshing team snapshot..."):
+                    outcome = execute_missing_year_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        target_year=target_year,
+                        row_numbers=row_numbers,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=filter_emp,
+                        spreadsheet_id=prev_state["spreadsheet_id"],
+                    )
             except Exception as error:
                 st.session_state["last_year_resolution_error"] = (
                     f"Missing year update failed ({type(error).__name__}): {error}"
@@ -2289,7 +2290,7 @@ def _render_missing_year_resolution_panel(
                 return
 
             st.session_state.pop("missing_year_preview_state", None)
-            st.session_state["missing_year_confirm_update"] = False
+            st.session_state["missing_year_reset_confirm"] = True
             st.session_state.pop("last_year_resolution_error", None)
             upd_info = outcome["update"]
             if outcome["status"] == "updated":
@@ -2358,13 +2359,14 @@ def _render_supervisor_conflict_resolution_panel(
         if st.button("Load Live Preview from Google Sheet", key="sup_conflict_preview_btn"):
             try:
                 sid_override = selected_sid if len(teams) == 1 else ""
-                prev = load_supervisor_conflict_preview(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=sel_team,
-                    employee_ids=target_emps,
-                    spreadsheet_id=sid_override,
-                )
+                with st.spinner(f"Loading SUPERVISOR_CONFLICT preview from '{sel_team}' Google Sheet..."):
+                    prev = load_supervisor_conflict_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=sel_team,
+                        employee_ids=target_emps,
+                        spreadsheet_id=sid_override,
+                    )
                 st.session_state["sup_conflict_preview_state"] = {
                     "team_name": sel_team,
                     "source_choice": source_choice,
@@ -2410,15 +2412,16 @@ def _render_supervisor_conflict_resolution_panel(
             key="sup_conflict_apply_btn",
         ):
             try:
-                outcome = execute_supervisor_conflict_resolution(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=sel_team,
-                    source_choice=source_choice,
-                    employee_ids=[r["employee_user_id"] for r in rows],
-                    expected_fingerprint=preview["fingerprint"],
-                    spreadsheet_id=preview["spreadsheet_id"],
-                )
+                with st.spinner(f"Updating {len(rows)} supervisor row(s) in '{sel_team}' and refreshing team snapshot..."):
+                    outcome = execute_supervisor_conflict_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=sel_team,
+                        source_choice=source_choice,
+                        employee_ids=[r["employee_user_id"] for r in rows],
+                        expected_fingerprint=preview["fingerprint"],
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
             except Exception as error:
                 st.session_state["last_sup_conflict_error"] = (
                     f"Update failed ({type(error).__name__}): {error}"
@@ -2504,14 +2507,15 @@ def _render_not_working_resolution_panel(
         if st.button("Load Live Preview from Google Sheet", key="not_working_preview_btn"):
             try:
                 sid_override = selected_sid if len(teams) == 1 else ""
-                prev = load_not_working_preview(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=sel_team,
-                    target_user_ids=target_ids,
-                    include_team_member=include_tm,
-                    spreadsheet_id=sid_override,
-                )
+                with st.spinner(f"Loading NOT_WORKING rows from '{sel_team}' Google Sheet..."):
+                    prev = load_not_working_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=sel_team,
+                        target_user_ids=target_ids,
+                        include_team_member=include_tm,
+                        spreadsheet_id=sid_override,
+                    )
                 st.session_state["not_working_preview_state"] = {
                     "team_name": sel_team,
                     "include_team_member": include_tm,
@@ -2587,15 +2591,16 @@ def _render_not_working_resolution_panel(
             key="not_working_apply_btn",
         ):
             try:
-                outcome = execute_not_working_resolution(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=sel_team,
-                    target_user_ids=preview["target_user_ids"],
-                    expected_fingerprint=preview["fingerprint"],
-                    include_team_member=bool(prev_state.get("include_team_member", True)),
-                    spreadsheet_id=preview["spreadsheet_id"],
-                )
+                with st.spinner(f"Deleting {total_count} NOT_WORKING row(s) in '{sel_team}' and refreshing team snapshot..."):
+                    outcome = execute_not_working_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=sel_team,
+                        target_user_ids=preview["target_user_ids"],
+                        expected_fingerprint=preview["fingerprint"],
+                        include_team_member=bool(prev_state.get("include_team_member", True)),
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
             except Exception as error:
                 st.session_state["last_not_working_error"] = (
                     f"Delete failed ({type(error).__name__}): {error}"
@@ -2668,13 +2673,14 @@ def _render_missing_status_resolution_panel(
         if st.button("Load Live Preview from Google Sheet", key="missing_status_preview_btn"):
             try:
                 sid_override = selected_sid if len(teams) == 1 else ""
-                prev = load_missing_status_preview(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    employee_id=target_emp or None,
-                    spreadsheet_id=sid_override,
-                )
+                with st.spinner(f"Loading missing-status rows from '{target_team}' Google Sheet..."):
+                    prev = load_missing_status_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=target_emp or None,
+                        spreadsheet_id=sid_override,
+                    )
                 st.session_state["missing_status_preview_state"] = {
                     "team_name": target_team,
                     "employee_id": target_emp,
@@ -2726,16 +2732,17 @@ def _render_missing_status_resolution_panel(
             key="missing_status_apply_btn",
         ):
             try:
-                outcome = execute_missing_status_resolution(
-                    role=role,
-                    snapshot=snapshot,
-                    team_name=target_team,
-                    target_status=target_status,
-                    row_numbers=row_numbers,
-                    expected_fingerprint=preview["fingerprint"],
-                    employee_id=target_emp or None,
-                    spreadsheet_id=preview["spreadsheet_id"],
-                )
+                with st.spinner(f"Setting status='{target_status}' on {len(rows)} row(s) in '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_missing_status_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        target_status=target_status,
+                        row_numbers=row_numbers,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=target_emp or None,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
             except Exception as error:
                 st.session_state["last_status_resolution_error"] = (
                     f"Update failed ({type(error).__name__}): {error}"
