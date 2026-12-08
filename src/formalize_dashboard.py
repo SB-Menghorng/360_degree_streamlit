@@ -23,6 +23,7 @@ from src.config import (
     CHECKPOINT_USERS_TAB,
     CHECKPOINTS_DIR,
     COLLECTED_CACHE_SPREADSHEET_ID,
+    now_phnom_penh,
     COLLECTED_CACHE_WORKSHEET_NAME,
     DEFAULT_EVALUATION_YEAR,
     DEFAULT_RELATIONSHIP_STRENGTH,
@@ -1597,7 +1598,7 @@ def commit_staging_changes_and_revalidate(
     blocking_after = _count_blocking_validation_errors(val_rec.get("validation", {}))
     v_sum = val_rec.get("validation", {}).get("summary", {})
     audit_entry = {
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": now_phnom_penh().strftime("%Y-%m-%d %H:%M:%S"),
         "action": str(action_label).strip(),
         "details": str(action_details).strip(),
         "before_rows": len(df_original_collected),

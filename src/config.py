@@ -1,9 +1,16 @@
 """Centralized configuration constants and schemas for the 360-degree evaluation pipeline."""
 
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+PHNOM_PENH_TZ = timezone(timedelta(hours=7))
+
+
+def now_phnom_penh() -> datetime:
+    """Return the current wall-clock time in Cambodia (Asia/Phnom_Penh, UTC+7)."""
+    return datetime.now(PHNOM_PENH_TZ)
 
 
 def _load_dotenv(env_path: Path) -> None:

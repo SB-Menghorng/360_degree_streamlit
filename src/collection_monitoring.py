@@ -28,6 +28,7 @@ from src.config import (
     MONITORING_REPORTS_DIR,
     MONITORING_WORKSHEET_NAMES,
     REPORT_SPREADSHEET_ID,
+    now_phnom_penh,
     REPORT_WORKSHEET_NAMES,
     SPREADSHEET_CYCLES_FILE,
     TEAM_SPREADSHEET_PREFIX,
@@ -448,7 +449,7 @@ def run_collection_monitoring(
     if evaluation_round not in (1, 2):
         raise ValueError(f"evaluation_round must be 1 or 2; got {evaluation_round}")
 
-    current = now or datetime.now()
+    current = now or now_phnom_penh()
     run_id = f"MON_{current.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6].upper()}"
     exec_ts = current.strftime("%Y-%m-%dT%H:%M:%S")
     ts_slug = current.strftime("%Y%m%d_%H%M%S")

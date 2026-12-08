@@ -132,6 +132,10 @@ def _main() -> None:
             run_options = [r["label"] for r in runs]
             if report_id:
                 run_options.append("Latest Published (Google Sheets)")
+            if st.session_state.pop("_select_latest_snapshot", False) or (
+                st.session_state.get("snapshot_selector") not in run_options
+            ):
+                st.session_state["snapshot_selector"] = run_options[0]
             selected_label = st.selectbox(
                 "Saved Monitoring Run",
                 options=run_options,
@@ -152,8 +156,8 @@ def _main() -> None:
 
         if st.button("Refresh Data", key="refresh_disk_btn", width="stretch"):
             _clear_snapshot_caches()
-            st.session_state.pop("snapshot_selector", None)
-            st.session_state["_refresh_feedback"] = "Snapshot data refreshed."
+            st.session_state["_select_latest_snapshot"] = True
+            st.session_state["_refresh_feedback"] = "Snapshot data refreshed (latest run selected)."
             st.rerun()
 
         refresh_msg = st.session_state.pop("_refresh_feedback", "")

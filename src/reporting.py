@@ -16,13 +16,14 @@ from src.config import (
     REPORT_WORKSHEET_NAMES,
     REPORTS_DIR,
     _load_dotenv,
+    now_phnom_penh,
 )
 from src.sheets_client import append_dataframe_to_worksheet
 
 
 def generate_run_context(now: datetime | None = None) -> dict[str, str]:
     """Generate a unique run_id and consistent timestamp formats for an execution run."""
-    current = now or datetime.now()
+    current = now or now_phnom_penh()
     return {
         "timestamp_slug": current.strftime("%Y-%m-%d_%H%M%S"),
         "execution_timestamp": current.strftime("%Y-%m-%dT%H:%M:%S"),

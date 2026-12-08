@@ -1080,7 +1080,7 @@ def _finalize_live_scan_job(job: dict, on_cache_clear: Callable[[], None]) -> No
             f"{failed_teams} failed, {summary.get('Total Issues', 0)} issues."
         )
         st.session_state.pop("last_scan_error", None)
-        st.session_state.pop("snapshot_selector", None)
+        st.session_state["_select_latest_snapshot"] = True
         on_cache_clear()
     st.session_state.pop("live_scan_job", None)
 
@@ -2647,7 +2647,7 @@ def _render_supervisor_conflict_resolution_panel(
                     f"Resolved {upd['updated_count']} SUPERVISOR_CONFLICT row(s) in `{sel_team}` "
                     f"using `{source_choice}` value and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
@@ -2837,7 +2837,7 @@ def _render_not_working_resolution_panel(
                     f"and {dres['deleted_team_member_count']} `team_member` row(s) in `{sel_team}`, "
                     "and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
@@ -2988,7 +2988,7 @@ def _render_missing_status_resolution_panel(
                     f"Set `status` = `{upd['target_status']}` on {upd['updated_count']} row(s) "
                     f"in `{target_team}` and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
@@ -3172,7 +3172,7 @@ def _render_unknown_rel_resolution_panel(
                     f"Updated `relationship_type` on {upd['updated_count']} row(s) "
                     f"in `{target_team}` and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
@@ -3328,7 +3328,7 @@ def _render_invalid_evaluator_resolution_panel(
                     f"Deleted {dres['deleted_count']} {issue_label} row(s) "
                     f"in `{target_team}` and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
@@ -3497,7 +3497,7 @@ def _render_extra_supervisor_resolution_panel(
                     f"{dres['deleted_row_numbers']} for `{target_emp}` in `{target_team}`, "
                     "and refreshed team snapshot."
                 )
-                st.session_state.pop("snapshot_selector", None)
+                st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
             else:
