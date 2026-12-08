@@ -803,6 +803,8 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
     col_back, col_next, _ = st.columns([0.25, 0.3, 0.45])
     if col_back.button("← Back to Collect", key="tab2_step2_back_btn"):
         st.session_state["tab2_step"] = 1
+        if "nav_active_section" in st.session_state:
+            st.session_state["nav_active_section"] = "Collect Updates"
         st.rerun()
     if col_next.button(
         "Next: Review Changes →",
@@ -810,6 +812,7 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
         disabled=val_rec is None,
     ):
         st.session_state["tab2_step"] = 3
+        st.session_state["_pending_processing_subview"] = "Review & Fix Issues"
         st.rerun()
 
 
@@ -1361,9 +1364,12 @@ def _render_step_3_review(role: str | None = None) -> None:
     col_back, col_next, _ = st.columns([0.3, 0.35, 0.35])
     if col_back.button("← Back to Validate & Reconcile", key="tab2_step3_back_btn"):
         st.session_state["tab2_step"] = 2
+        st.session_state["_pending_processing_subview"] = "Validate & Reconcile"
         st.rerun()
     if col_next.button("Next: Sync Master Sheet →", key="tab2_step3_next_btn"):
         st.session_state["tab2_step"] = 4
+        if "nav_active_section" in st.session_state:
+            st.session_state["nav_active_section"] = "Export"
         st.rerun()
 
 

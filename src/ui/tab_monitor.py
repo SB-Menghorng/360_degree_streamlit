@@ -911,7 +911,31 @@ def _render_detail_panel_fragment(
                     issue_types=sel_i_types,
                     search_query=issue_search,
                 )
-                st.dataframe(filtered_issues, width="stretch", hide_index=True)
+                team_url_map: dict[str, str] = {}
+                if isinstance(snapshot, dict):
+                    pt_df = (snapshot.get("reports") or {}).get("project_tracker")
+                    if isinstance(pt_df, pd.DataFrame) and not pt_df.empty and "Team Name" in pt_df.columns:
+                        for _, prow in pt_df.iterrows():
+                            tname = str(prow.get("Team Name", "")).strip()
+                            turl = str(prow.get("Spreadsheet URL", "")).strip()
+                            tsid = str(prow.get("Spreadsheet ID", "")).strip()
+                            if tname and (turl or tsid):
+                                team_url_map[tname] = turl or f"https://docs.google.com/spreadsheets/d/{tsid}"
+                issues_display = filtered_issues.copy()
+                if "Team" in issues_display.columns and team_url_map:
+                    issues_display["Spreadsheet URL"] = (
+                        issues_display["Team"].astype(str).str.strip().map(lambda t: team_url_map.get(t, ""))
+                    )
+                st.dataframe(
+                    issues_display,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "Spreadsheet URL": st.column_config.LinkColumn(
+                            "Open Sheet", display_text="Open Sheet"
+                        )
+                    },
+                )
                 render_csv_download(
                     "Download Filtered Issue_Details CSV",
                     filtered_issues,
@@ -993,6 +1017,11 @@ def render_monitor_tab(
         subtitle = "No monitoring snapshot loaded yet."
 
     if role == "admin":
+        live_job = st.session_state.get("live_scan_job")
+        is_scan_running = isinstance(live_job, dict) and not live_job.get("done", False)
+        cancelling = bool(live_job["cancel_event"].is_set()) if is_scan_running else False
+        apply_and_scan_clicked = False
+
         col_hdr, col_cfg, col_scan, col_pub = st.columns([2.8, 0.9, 1.3, 1.2])
         with col_hdr:
             render_section_header("Team Progress Overview", subtitle=subtitle)
@@ -1156,30 +1185,46 @@ def render_monitor_tab(
                     f"Peers `{min_peer} / {min_peer_one_sub} / {min_peer_multi_sub}` • "
                     f"Supervisor `{exact_sup}` • `{sub_rule_caption}`"
                 )
-                if st.button(
-                    "Reset to Defaults",
+                default_scan_scope = scope_options[0] if snapshot is not None else scope_options[1]
+                default_scan_round = 1 if int(DEFAULT_EVALUATION_ROUND) == 1 else 2
+                default_no_sup_teams = [t for t in NO_SUPERVISOR_TEAMS if t in no_sup_options]
+
+                def _reset_scan_settings() -> None:
+                    st.session_state["admin_scan_scope_mode"] = default_scan_scope
+                    st.session_state["admin_scan_selected_teams"] = []
+                    st.session_state["admin_scan_year_input"] = str(DEFAULT_EVALUATION_YEAR)
+                    st.session_state["admin_scan_round_input"] = default_scan_round
+                    st.session_state["admin_auto_derive_subs_toggle"] = True
+                    st.session_state["admin_min_peer_input"] = int(MIN_PEER_COUNT)
+                    st.session_state["admin_min_peer_one_sub_input"] = int(
+                        MIN_PEER_COUNT_ONE_SUBORDINATE
+                    )
+                    st.session_state["admin_min_peer_multi_sub_input"] = int(
+                        MIN_PEER_COUNT_MULTI_SUBORDINATE
+                    )
+                    st.session_state["admin_min_sub_manager_input"] = int(
+                        MIN_SUBORDINATE_COUNT_IF_MANAGER
+                    )
+                    st.session_state["admin_exact_sup_input"] = int(EXACT_SUPERVISOR_COUNT)
+                    st.session_state["admin_scan_delay_input"] = 1.5
+                    st.session_state["admin_no_supervisor_teams"] = list(default_no_sup_teams)
+
+                act_c1, act_c2 = st.columns(2)
+                apply_and_scan_clicked = act_c1.button(
+                    "Apply & Run Scan",
+                    type="primary",
+                    key="admin_apply_and_scan_btn",
+                    disabled=is_scan_running or (scan_scope == "Selected teams" and not selected_scan_teams),
+                    width="stretch",
+                )
+                act_c2.button(
+                    "Reset Defaults",
+                    type="secondary",
                     key="admin_reset_scan_settings_btn",
                     width="stretch",
-                ):
-                    for k in (
-                        "admin_scan_scope_mode",
-                        "admin_scan_selected_teams",
-                        "admin_scan_year_input",
-                        "admin_scan_round_input",
-                        "admin_auto_derive_subs_toggle",
-                        "admin_min_peer_input",
-                        "admin_min_peer_one_sub_input",
-                        "admin_min_peer_multi_sub_input",
-                        "admin_min_sub_manager_input",
-                        "admin_exact_sup_input",
-                        "admin_no_supervisor_teams",
-                        "admin_scan_delay_input",
-                    ):
-                        st.session_state.pop(k, None)
-                    st.rerun()
-        live_job = st.session_state.get("live_scan_job")
-        is_scan_running = isinstance(live_job, dict) and not live_job.get("done", False)
-        cancelling = bool(live_job["cancel_event"].is_set()) if is_scan_running else False
+                    on_click=_reset_scan_settings,
+                )
+                st.caption("Settings are saved in your session automatically.")
 
         with col_scan:
             if is_scan_running:
@@ -1210,7 +1255,7 @@ def render_monitor_tab(
         if stop_clicked and is_scan_running:
             live_job["cancel_event"].set()
             st.rerun()
-        if scan_clicked:
+        if scan_clicked or apply_and_scan_clicked:
             _run_inline_live_scan(
                 role,
                 int(min_peer),

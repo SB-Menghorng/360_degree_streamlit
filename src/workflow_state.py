@@ -88,8 +88,13 @@ def compute_workflow_stage_statuses(
     s = st.session_state if state is None else state
 
     df_users = s.get("tab2_df_users")
-    df_master = s.get("tab2_df_master")
+    df_master = (
+        s.get("tab2_df_master_baseline")
+        if s.get("tab2_df_master_baseline") is not None
+        else s.get("tab2_df_master")
+    )
     df_collected = s.get("tab2_df_collected")
+    registry = s.get("tab2_registry") or {}
     collection_errors = list(s.get("tab2_collection_errors") or [])
     val_rec = s.get("tab2_validation_reconcile") or s.get("tab2_val_rec")
     inc_unreturned = bool(s.get("tab2_include_unreturned", False))
@@ -101,7 +106,12 @@ def compute_workflow_stage_statuses(
     sync_result = s.get("tab2_sync_result")
 
     # 1. Overview
-    if isinstance(snapshot, dict) and snapshot.get("project_tracker") is not None:
+    has_snapshot_tracker = isinstance(snapshot, dict) and (
+        snapshot.get("project_tracker") is not None
+        or snapshot.get("project_tracker_display") is not None
+        or (isinstance(snapshot.get("reports"), dict) and snapshot["reports"].get("project_tracker") is not None)
+    )
+    if has_snapshot_tracker:
         overview_status = STAGE_STATUS_COMPLETED
         overview_detail = "Monitoring snapshot loaded."
     else:
@@ -111,6 +121,15 @@ def compute_workflow_stage_statuses(
     # 2. Collect Updates
     has_checkpoints = _has_rows(df_users) and df_master is not None
     has_collected = _has_rows(df_collected)
+    collected_teams: set[str] = set()
+    if has_collected and "_source_team" in df_collected.columns:
+        collected_teams = {
+            str(v).strip()
+            for v in df_collected["_source_team"].dropna().tolist()
+            if str(v).strip()
+        }
+    total_reg_teams = len(registry) if isinstance(registry, dict) else 0
+
     if collection_errors and not has_collected:
         collect_status = STAGE_STATUS_FAILED
         collect_detail = f"Collection failed ({len(collection_errors)} team error(s))."
@@ -118,6 +137,11 @@ def compute_workflow_stage_statuses(
         collect_status = STAGE_STATUS_IN_PROGRESS
         collect_detail = (
             f"{len(df_collected)} row(s) collected with {len(collection_errors)} team error(s)."
+        )
+    elif has_collected and (total_reg_teams > 0 and len(collected_teams) < total_reg_teams):
+        collect_status = STAGE_STATUS_IN_PROGRESS
+        collect_detail = (
+            f"{len(collected_teams)}/{total_reg_teams} team(s) collected ({len(df_collected)} row(s) staged)."
         )
     elif has_collected:
         collect_status = STAGE_STATUS_COMPLETED

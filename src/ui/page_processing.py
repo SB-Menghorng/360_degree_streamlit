@@ -62,6 +62,9 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
 
     with tab_val:
         if admin:
+            pending_subview = st.session_state.pop("_pending_processing_subview", None)
+            if pending_subview in ("Validate & Reconcile", "Review & Fix Issues"):
+                st.session_state["processing_subview_radio"] = pending_subview
             mode = st.radio(
                 "Processing View",
                 options=["Validate & Reconcile", "Review & Fix Issues"],

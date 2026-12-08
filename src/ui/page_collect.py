@@ -78,41 +78,90 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
     # 3.0 Baseline Checkpoints (needed by Data Processing)
     with st.container(border=True):
         st.markdown("**Baseline Checkpoints (Canonical Roster & Master Baseline)**")
-        cp_sheet_id = get_dashboard_setting("CHECKPOINT_SPREADSHEET_ID", CHECKPOINT_SPREADSHEET_ID)
+        default_cp_sheet_id = get_dashboard_setting("CHECKPOINT_SPREADSHEET_ID", CHECKPOINT_SPREADSHEET_ID)
+        st.session_state.setdefault("collect_cp_sheet_id", str(default_cp_sheet_id or ""))
+        st.session_state.setdefault("collect_cp_users_tab", str(CHECKPOINT_USERS_TAB or "user"))
+        st.session_state.setdefault("collect_cp_master_tab", str(CHECKPOINT_MASTER_TAB or "master_evaluations"))
+
         has_cp = (
             st.session_state.get("tab2_df_users") is not None
-            and st.session_state.get("tab2_df_master") is not None
+            and (
+                st.session_state.get("tab2_df_master_baseline") is not None
+                or st.session_state.get("tab2_df_master") is not None
+            )
         )
         if has_cp:
+            df_m_disp = (
+                st.session_state.get("tab2_df_master_baseline")
+                if st.session_state.get("tab2_df_master_baseline") is not None
+                else st.session_state.get("tab2_df_master")
+            )
             st.success(
                 f"Checkpoints loaded ({st.session_state.get('tab2_checkpoint_source') or 'Session'}): "
                 f"`{len(st.session_state['tab2_df_users'])}` user(s), "
-                f"`{len(st.session_state['tab2_df_master'])}` baseline row(s)."
+                f"`{len(df_m_disp)}` baseline row(s)."
             )
         else:
             st.info("Load baseline checkpoints (`standardized_users` and `master_evaluations`) before Data Processing.")
 
         if admin:
+            with st.expander("Configure Baseline Google Sheet", expanded=False):
+                b_c1, b_c2 = st.columns([3, 1], vertical_alignment="bottom")
+                cfg_cp_sheet_id = str(
+                    b_c1.text_input(
+                        "Baseline Spreadsheet ID",
+                        key="collect_cp_sheet_id",
+                        help="Google Spreadsheet ID containing the canonical user roster and master baseline tabs.",
+                    )
+                    or ""
+                ).strip()
+                b_c2.link_button(
+                    "Open Sheet",
+                    url=(
+                        f"https://docs.google.com/spreadsheets/d/{cfg_cp_sheet_id}"
+                        if cfg_cp_sheet_id
+                        else "https://docs.google.com/spreadsheets/"
+                    ),
+                    disabled=not cfg_cp_sheet_id,
+                    width="stretch",
+                )
+                t_c1, t_c2 = st.columns(2)
+                cfg_cp_users_tab = str(
+                    t_c1.text_input(
+                        "Users Tab Name",
+                        key="collect_cp_users_tab",
+                    )
+                    or CHECKPOINT_USERS_TAB
+                ).strip()
+                cfg_cp_master_tab = str(
+                    t_c2.text_input(
+                        "Master Baseline Tab Name",
+                        key="collect_cp_master_tab",
+                    )
+                    or CHECKPOINT_MASTER_TAB
+                ).strip()
+
             cp_c1, cp_c2 = st.columns(2)
             with cp_c1:
                 if st.button(
                     "Load Checkpoints from Google Sheet",
                     key="collect_load_sheet_cp_btn",
-                    disabled=not cp_sheet_id,
+                    disabled=not cfg_cp_sheet_id,
                     width="stretch",
                 ):
                     assert_admin_role(role, "load checkpoints from Google Sheet")
                     try:
                         gc = get_authenticated_gspread_client()
                         df_u, df_m = load_checkpoints_from_sheets(
-                            spreadsheet_id=cp_sheet_id,
-                            users_tab=CHECKPOINT_USERS_TAB,
-                            master_tab=CHECKPOINT_MASTER_TAB,
+                            spreadsheet_id=cfg_cp_sheet_id,
+                            users_tab=cfg_cp_users_tab,
+                            master_tab=cfg_cp_master_tab,
                             gc=gc,
                         )
                         st.session_state["tab2_df_users"] = df_u
                         st.session_state["tab2_df_master"] = df_m
-                        st.session_state["tab2_checkpoint_source"] = f"Google Sheet ({cp_sheet_id})"
+                        st.session_state["tab2_df_master_baseline"] = df_m
+                        st.session_state["tab2_checkpoint_source"] = f"Google Sheet ({cfg_cp_sheet_id})"
                         st.session_state["tab2_checkpoint_error"] = ""
                         invalidate_from_checkpoints()
                         record_stage_audit_event("checkpoints", role, f"Loaded {len(df_u)} users from Google Sheet")
@@ -125,6 +174,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                         df_u, df_m = load_checkpoints_from_local(CHECKPOINTS_DIR)
                         st.session_state["tab2_df_users"] = df_u
                         st.session_state["tab2_df_master"] = df_m
+                        st.session_state["tab2_df_master_baseline"] = df_m
                         st.session_state["tab2_checkpoint_source"] = f"Local ({CHECKPOINTS_DIR})"
                         st.session_state["tab2_checkpoint_error"] = ""
                         invalidate_from_checkpoints()
@@ -145,6 +195,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                         df_u, df_m = load_checkpoints_from_uploads(up_u, up_m)
                         st.session_state["tab2_df_users"] = df_u
                         st.session_state["tab2_df_master"] = df_m
+                        st.session_state["tab2_df_master_baseline"] = df_m
                         st.session_state["tab2_checkpoint_source"] = "Manual CSV Upload"
                         st.session_state["tab2_checkpoint_error"] = ""
                         invalidate_from_checkpoints()
@@ -161,14 +212,29 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
 
     with st.container(border=True):
         st.subheader("3.1 Collection Summary & 3.2 Configuration")
+        has_existing_data = bool(
+            df_existing is not None
+            and not df_existing.empty
+            and "_source_team" in df_existing.columns
+            and df_existing["_source_team"].astype(str).str.strip().ne("").any()
+        )
+        source_options = (
+            ["Reuse existing collected data", "Re-collect updates from source"]
+            if has_existing_data
+            else ["Re-collect updates from source"]
+        )
+        if not has_existing_data and st.session_state.get("collect_source_mode_radio") == "Reuse existing collected data":
+            st.session_state.pop("collect_source_mode_radio", None)
         source_choice = st.radio(
             "Collection Source",
-            options=["Reuse existing collected data", "Re-collect updates from source"],
+            options=source_options,
             index=0,
             horizontal=True,
             key="collect_source_mode_radio",
             disabled=not admin,
         )
+        if not has_existing_data:
+            st.caption("No existing team collection is staged yet — collect from source or load Cloud Cache below.")
         source_mode = "reuse" if source_choice == "Reuse existing collected data" else "recollect"
 
         scope_choice = st.radio(
