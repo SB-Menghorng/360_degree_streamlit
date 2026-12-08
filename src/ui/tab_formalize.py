@@ -16,11 +16,13 @@ from src.config import (
     DEFAULT_EVALUATION_YEAR,
     FINAL_MASTER_SPREADSHEET_ID,
     FINAL_MASTER_WORKSHEET_GID,
+    RAW_EXPORT_COLUMNS,
     REPORT_SPREADSHEET_ID,
     TARGET_SPREADSHEET_ID,
 )
 from src.formalize_dashboard import (
     STAGING_EDITABLE_COLUMNS,
+    apply_conflict_resolution,
     apply_incomplete_evaluation_autofill,
     apply_relationship_typo_fixes,
     apply_staging_category_deletion,
@@ -39,6 +41,7 @@ from src.formalize_dashboard import (
     load_checkpoints_from_uploads,
     load_collected_teams_from_sheet,
     prepare_master_export_preview,
+    preview_conflict_resolution,
     preview_incomplete_evaluation_autofill,
     preview_relationship_typo_fixes,
     preview_staging_category_deletion,
@@ -130,6 +133,8 @@ def init_formalize_wizard_state() -> None:
     st.session_state.setdefault("tab2_staging_feedback", "")
     st.session_state.setdefault("tab2_staging_error", "")
     st.session_state.setdefault("tab2_durable_cache_auto_save", True)
+    st.session_state.setdefault("tab2_target_master_sid", str(FINAL_MASTER_SPREADSHEET_ID))
+    st.session_state.setdefault("tab2_target_master_gid", str(FINAL_MASTER_WORKSHEET_GID))
 
 
 def invalidate_from_reconciliation() -> None:
@@ -891,6 +896,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
         st.session_state["tab2_rel_fix_confirm"] = False
         st.session_state["tab2_wrong_team_confirm"] = False
         st.session_state["tab2_incomp_confirm"] = False
+        st.session_state["tab2_conflict_res_confirm"] = False
     df_collected = st.session_state.get("tab2_df_collected")
     if df_collected is None or df_collected.empty:
         return
@@ -1282,6 +1288,42 @@ def _render_step_3_review(role: str | None = None) -> None:
 
     if category == "Validation Issues":
         _render_step_3_resolution_tools(role, val_rec)
+    elif category == "Conflicts" and role == "admin" and not df_raw.empty:
+        if st.session_state.pop("_reset_step3_confirms", False):
+            st.session_state["tab2_conflict_res_confirm"] = False
+        df_collected_curr = st.session_state.get("tab2_df_collected")
+        df_users_curr = st.session_state.get("tab2_df_users")
+        conf_plan = preview_conflict_resolution(
+            df_collected=df_collected_curr,
+            df_users=df_users_curr,
+            reconciliation_result=val_rec.get("reconciliation", {}),
+        )
+        if conf_plan["drop_count"] > 0:
+            with st.expander("Quick Action — Resolve Conflicts (Hierarchy Precedence)", expanded=True):
+                st.caption(
+                    f"Found **{conf_plan['group_count']}** conflicting pair(s): will keep **{conf_plan['keep_count']}** "
+                    f"and remove **{conf_plan['drop_count']}** row(s) "
+                    "(checks `standardized_users`: true `Subordinate` takes precedence; otherwise `Peer` takes precedence)."
+                )
+                with st.expander("Preview Conflict Resolution", expanded=False):
+                    st.dataframe(conf_plan["preview_df"], width="stretch", hide_index=True)
+                conf_ok = st.checkbox(
+                    f"Confirm removing {conf_plan['drop_count']} losing conflict row(s) from staging",
+                    key="tab2_conflict_res_confirm",
+                )
+                if st.button(
+                    "Resolve Conflicts & Re-Validate",
+                    type="primary",
+                    disabled=not conf_ok,
+                    key="tab2_conflict_res_apply_btn",
+                ):
+                    df_cand = apply_conflict_resolution(df_collected_curr, conf_plan["drop_indices"])
+                    _commit_staging_update(
+                        role=role,
+                        df_candidate=df_cand,
+                        action_label="Resolve Conflicts (Precedence)",
+                        action_details=f"Kept {conf_plan['keep_count']}, removed {conf_plan['drop_count']} conflicting row(s).",
+                    )
 
     audit_log = st.session_state.get("tab2_staging_audit_log", [])
     if audit_log:
@@ -1366,8 +1408,19 @@ def _open_master_sync_dialog(role: str | None) -> None:
         "This operation updates **columns A:N** of the Master Google Sheet "
         f"(`{dest['worksheet_title']}`, GID `{dest['worksheet_gid']}`) while preserving columns **O:Z**."
     )
+    target_sid = str(
+        dest.get("spreadsheet_id")
+        or st.session_state.get("tab2_target_master_sid")
+        or FINAL_MASTER_SPREADSHEET_ID
+    ).strip()
+    target_gid_str = str(
+        dest.get("worksheet_gid")
+        if dest.get("worksheet_gid") is not None
+        else (st.session_state.get("tab2_target_master_gid") or FINAL_MASTER_WORKSHEET_GID)
+    ).strip()
+    target_gid = int(target_gid_str) if target_gid_str.isdigit() else target_gid_str
     st.markdown(
-        f"- **Target Spreadsheet:** `{dest['spreadsheet_title']}` (`{FINAL_MASTER_SPREADSHEET_ID}`)\n"
+        f"- **Target Spreadsheet:** `{dest['spreadsheet_title']}` (`{target_sid}`)\n"
         f"- **Target Worksheet:** `{dest['worksheet_title']}` (GID `{dest['worksheet_gid']}`)\n"
         f"- **Final Export Rows:** `{len(df_export)}` (current body rows: `{dest['populated_body_rows']}`)\n"
         f"- **Batch Run ID:** `{run_id}`"
@@ -1402,8 +1455,8 @@ def _open_master_sync_dialog(role: str | None) -> None:
                     df_export=df_export,
                     expected_destination_snapshot=dest,
                     batch_info=batch_info,
-                    spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
-                    worksheet_gid=FINAL_MASTER_WORKSHEET_GID,
+                    spreadsheet_id=target_sid,
+                    worksheet_gid=target_gid,
                     report_spreadsheet_id=report_id,
                     enable_sheets_reporting=bool(report_id),
                     ack_partial_collection=bool(st.session_state.get("tab2_ack_partial_collection", False)),
@@ -1465,8 +1518,14 @@ def _render_step_4_sync(role: str | None) -> None:
             {"label": "Missing from Teams", "value": missing_from_teams_count},
             {"label": "Excluded Unreturned", "value": excluded_unreturned_count},
         ])
+        active_target_sid = str(
+            st.session_state.get("tab2_target_master_sid") or FINAL_MASTER_SPREADSHEET_ID
+        ).strip()
+        active_target_gid = str(
+            st.session_state.get("tab2_target_master_gid") or FINAL_MASTER_WORKSHEET_GID
+        ).strip()
         st.caption(
-            f"Target Master Sheet: `{FINAL_MASTER_SPREADSHEET_ID}` (Worksheet GID `{FINAL_MASTER_WORKSHEET_GID}`) • "
+            f"Target Master Sheet: `{active_target_sid}` (Worksheet GID `{active_target_gid}`) • "
             f"Options: `include_unreturned={inc_unret}`, `include_conflicted_baseline={inc_conf}`"
         )
         if excluded_unreturned_count > 0:
@@ -1521,20 +1580,73 @@ def _render_step_4_sync(role: str | None) -> None:
 
     with st.container(border=True):
         st.markdown("**4B. Master Export Preview (Columns A:N Only)**")
+        with st.expander("Target Google Sheet & Worksheet Configuration", expanded=True):
+            raw_sid = st.session_state.get("tab2_target_master_sid")
+            if raw_sid is None or not isinstance(raw_sid, str) or not raw_sid.strip():
+                st.session_state["tab2_target_master_sid"] = str(FINAL_MASTER_SPREADSHEET_ID)
+            raw_gid = st.session_state.get("tab2_target_master_gid")
+            if raw_gid is None or not isinstance(raw_gid, str) or not str(raw_gid).strip():
+                st.session_state["tab2_target_master_gid"] = str(
+                    raw_gid if raw_gid not in (None, "") else FINAL_MASTER_WORKSHEET_GID
+                )
+
+            cfg_col1, cfg_col2, cfg_col3 = st.columns([3, 1.2, 1], vertical_alignment="bottom")
+            cfg_master_sid = str(
+                cfg_col1.text_input(
+                    "Target Master Spreadsheet ID",
+                    key="tab2_target_master_sid",
+                    on_change=invalidate_from_reconciliation,
+                    help="Google Spreadsheet ID where the finalized Master records will be stored.",
+                )
+                or ""
+            ).strip()
+            cfg_master_gid = str(
+                cfg_col2.text_input(
+                    "Target Worksheet GID",
+                    key="tab2_target_master_gid",
+                    on_change=invalidate_from_reconciliation,
+                    help="Numeric Worksheet GID inside the target spreadsheet (e.g., 1255188154).",
+                )
+                or ""
+            ).strip()
+            target_sheet_url = (
+                f"https://docs.google.com/spreadsheets/d/{cfg_master_sid}/edit#gid={cfg_master_gid}"
+                if cfg_master_sid and cfg_master_gid
+                else (
+                    f"https://docs.google.com/spreadsheets/d/{cfg_master_sid}"
+                    if cfg_master_sid
+                    else "https://docs.google.com/spreadsheets/"
+                )
+            )
+            cfg_col3.link_button(
+                "Open Sheet",
+                url=target_sheet_url,
+                disabled=not cfg_master_sid,
+                width="stretch",
+            )
+            st.text_input(
+                "Target Columns (A:N — Read-Only Schema)",
+                value=", ".join(RAW_EXPORT_COLUMNS),
+                disabled=True,
+                key="tab2_target_cols_ghost",
+                help="Fixed Columns A:N schema enforced for Master Sheet export.",
+            )
+
         if st.button(
             "Refresh Master Export Preview" if st.session_state.get("tab2_export_preview") is not None else "Generate Master Export Preview",
             key="tab2_generate_preview_btn",
-            disabled=not readiness["can_preview"],
+            disabled=not readiness["can_preview"] or not cfg_master_sid or not cfg_master_gid,
         ):
             assert_admin_role(role, "preview Master Google Sheet export")
+            cfg_master_gid_val = int(cfg_master_gid) if cfg_master_gid.isdigit() else cfg_master_gid
             try:
                 gc = get_authenticated_gspread_client()
                 preview = prepare_master_export_preview(
                     gc=gc,
                     reconciliation_result=reconciliation,
                     df_standardized_users=df_u,
-                    spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
-                    worksheet_gid=FINAL_MASTER_WORKSHEET_GID,
+                    spreadsheet_id=cfg_master_sid,
+                    worksheet_gid=cfg_master_gid_val,
                     previous_batch=st.session_state.get("tab2_previous_batch"),
                 )
                 st.session_state["tab2_export_preview"] = preview
@@ -1546,7 +1658,8 @@ def _render_step_4_sync(role: str | None) -> None:
             except Exception as exc:
                 st.session_state["tab2_export_preview"] = None
                 st.session_state["tab2_preview_reconcile_hash"] = ""
-                st.error(f"Unable to prepare Master export preview: {exc}")
+                err_detail = str(exc).strip() or repr(exc)
+                st.error(f"Unable to prepare Master export preview ({type(exc).__name__}): {err_detail}")
 
         readiness = _current_step4_readiness(role)
         preview = st.session_state.get("tab2_export_preview")
@@ -1563,16 +1676,76 @@ def _render_step_4_sync(role: str | None) -> None:
                 f"Columns O:Z preserved intact: `{dest.get('headers_o_plus', [])}` • "
                 f"Current destination body rows: `{dest['populated_body_rows']}`"
             )
-            df_preview_display = df_export.head(20).copy()
+            df_preview_all = df_export.copy()
             seen_cols: dict[str, int] = {}
             display_cols: list[str] = []
-            for col in df_preview_display.columns:
+            for col in df_preview_all.columns:
                 col_str = str(col)
                 count = seen_cols.get(col_str, 0) + 1
                 seen_cols[col_str] = count
                 display_cols.append(col_str if count == 1 else f"{col_str} ({count})")
-            df_preview_display.columns = display_cols
-            st.dataframe(df_preview_display, use_container_width=True, hide_index=True)
+            df_preview_all.columns = display_cols
+
+            f_col1, f_col2, f_col3, f_col4 = st.columns([2, 1.5, 1.5, 1])
+            preview_search = str(
+                f_col1.text_input(
+                    "Search Preview",
+                    key="tab2_preview_search",
+                    placeholder="Filter by ID, Name, Supervisor, Peer...",
+                )
+                or ""
+            ).strip().lower()
+
+            team_options = (
+                sorted({str(v).strip() for v in df_preview_all["Team"].dropna() if str(v).strip()})
+                if "Team" in df_preview_all.columns
+                else []
+            )
+            selected_teams = f_col2.multiselect(
+                "Filter by Team",
+                options=team_options,
+                key="tab2_preview_team_filter",
+            )
+
+            club_options = (
+                sorted({str(v).strip() for v in df_preview_all["Club"].dropna() if str(v).strip()})
+                if "Club" in df_preview_all.columns
+                else []
+            )
+            selected_clubs = f_col3.multiselect(
+                "Filter by Club",
+                options=club_options,
+                key="tab2_preview_club_filter",
+            )
+
+            preview_limit = f_col4.selectbox(
+                "Rows to Show",
+                options=[20, 50, 100, 500, "All"],
+                index=0,
+                key="tab2_preview_limit",
+            )
+
+            df_filtered = df_preview_all
+            if selected_teams and "Team" in df_filtered.columns:
+                df_filtered = df_filtered[df_filtered["Team"].astype(str).str.strip().isin(selected_teams)]
+            if selected_clubs and "Club" in df_filtered.columns:
+                df_filtered = df_filtered[df_filtered["Club"].astype(str).str.strip().isin(selected_clubs)]
+            if preview_search:
+                mask = (
+                    df_filtered.astype(str)
+                    .apply(lambda col: col.str.lower().str.contains(preview_search, regex=False, na=False))
+                    .any(axis=1)
+                )
+                df_filtered = df_filtered[mask]
+
+            df_preview_display = (
+                df_filtered if preview_limit == "All" else df_filtered.head(int(preview_limit))
+            )
+            st.caption(
+                f"Showing {len(df_preview_display)} of {len(df_filtered)} matching row(s) "
+                f"(total export rows: {len(df_preview_all)})."
+            )
+            st.dataframe(df_preview_display, width="stretch", hide_index=True)
         elif readiness["preview_reasons"]:
             st.info("\n".join(readiness["preview_reasons"]))
 

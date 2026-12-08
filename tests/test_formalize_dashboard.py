@@ -10,6 +10,7 @@ import pandas as pd
 
 from src.config import EVALUATION_COLUMNS, FINAL_MASTER_EXPORT_COLUMNS
 from src.formalize_dashboard import (
+    apply_conflict_resolution,
     apply_incomplete_evaluation_autofill,
     apply_relationship_typo_fixes,
     apply_staging_category_deletion,
@@ -28,6 +29,7 @@ from src.formalize_dashboard import (
     load_checkpoints_from_uploads,
     load_collected_teams_from_sheet,
     prepare_master_export_preview,
+    preview_conflict_resolution,
     preview_incomplete_evaluation_autofill,
     preview_relationship_typo_fixes,
     preview_staging_category_deletion,
@@ -1222,6 +1224,55 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
 
         vr_after = run_formalize_validation_and_reconciliation(df_filled, df_base, df_u)
         self.assertEqual(vr_after["validation"]["summary"]["incomplete_evaluations"], 0)
+
+    def test_conflict_resolution_subordinate_precedence_and_peer_fallback(self):
+        # 00123's supervisor is 00999; 00456's supervisor is 00999 (so 00456 IS subordinate of 00999; 00456 is NOT subordinate of 00123)
+        df_u = _sample_users_df()
+        df_base = _sample_baseline_df()
+        df_coll = pd.DataFrame([
+            # Conflict 1: 00999 evaluated by 00456 (00456 IS true subordinate of 00999) -> Subordinate wins
+            {
+                "employee_user_id": "00999", "employee_name": "Sup One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "2",
+            },
+            {
+                "employee_user_id": "00999", "employee_name": "Sup One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Subordinate", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "3",
+            },
+            # Conflict 2: 00123 evaluated by 00456 (00456 is NOT subordinate of 00123) -> Peer wins
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "4",
+            },
+            {
+                "employee_user_id": "00123", "employee_name": "User One", "employee_club": "Club A", "employee_team": "TeamA",
+                "evaluator_user_id": "00456", "evaluator_name": "User Two", "evaluator_club": "Club A", "evaluator_team": "TeamA",
+                "relationship_type": "Subordinate", "strength": "1", "status": "ACTIVE", "year": "2026",
+                "_source_team": "TeamA", "_source_spreadsheet_id": "sid_a", "_source_row_number": "5",
+            },
+        ])
+
+        vr = run_formalize_validation_and_reconciliation(df_coll, df_base, df_u)
+        self.assertEqual(vr["reconciliation"]["summary"]["conflict_rows"], 4)
+
+        plan = preview_conflict_resolution(df_coll, df_u, vr["reconciliation"])
+        self.assertEqual(plan["group_count"], 2)
+        self.assertEqual(plan["drop_count"], 2)
+
+        df_resolved = apply_conflict_resolution(df_coll, plan["drop_indices"])
+        self.assertEqual(len(df_resolved), 2)
+        rels = dict(zip(df_resolved["employee_user_id"], df_resolved["relationship_type"]))
+        self.assertEqual(rels["00999"], "Subordinate")
+        self.assertEqual(rels["00123"], "Peer")
+
+        vr_after = run_formalize_validation_and_reconciliation(df_resolved, df_base, df_u)
+        self.assertEqual(vr_after["reconciliation"]["summary"]["conflict_rows"], 0)
 
 
 if __name__ == "__main__":

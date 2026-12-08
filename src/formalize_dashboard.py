@@ -1735,3 +1735,118 @@ def apply_incomplete_evaluation_autofill(
             if col in updated.columns and not str(updated.at[idx, col]).strip():
                 updated.at[idx, col] = str(val).strip()
     return _normalize_dataframe_strings(updated)
+
+
+def preview_conflict_resolution(
+    df_collected: pd.DataFrame,
+    df_users: pd.DataFrame,
+    reconciliation_result: dict,
+) -> dict:
+    """Resolve conflicting (employee, evaluator) pairs using hierarchy truth: true Subordinate > Supervisor > Peer."""
+    if df_collected is None or df_collected.empty:
+        return {"group_count": 0, "keep_count": 0, "drop_count": 0, "drop_indices": [], "preview_df": pd.DataFrame()}
+
+    df_conf = reconciliation_result.get("df_conflicts") if isinstance(reconciliation_result, dict) else None
+    if not isinstance(df_conf, pd.DataFrame) or df_conf.empty:
+        return {"group_count": 0, "keep_count": 0, "drop_count": 0, "drop_indices": [], "preview_df": pd.DataFrame()}
+
+    sup_map: dict[str, str] = {}
+    if isinstance(df_users, pd.DataFrame) and not df_users.empty and "user_id" in df_users.columns and "user_supervisor_id" in df_users.columns:
+        sup_map = (
+            df_users.assign(
+                _uid=df_users["user_id"].astype(str).str.strip(),
+                _sup=df_users["user_supervisor_id"].astype(str).str.strip(),
+            )
+            .drop_duplicates(subset=["_uid"])
+            .set_index("_uid")["_sup"]
+            .to_dict()
+        )
+
+    conflict_pairs = {
+        (
+            str(r.get("employee_user_id", "")).strip(),
+            str(r.get("evaluator_user_id", "")).strip(),
+        )
+        for _, r in df_conf.iterrows()
+    }
+
+    groups: dict[tuple[str, str], list] = {}
+    for idx, row in df_collected.iterrows():
+        pair = (
+            str(row.get("employee_user_id", "")).strip(),
+            str(row.get("evaluator_user_id", "")).strip(),
+        )
+        if pair in conflict_pairs:
+            groups.setdefault(pair, []).append(idx)
+
+    drop_indices: list = []
+    preview_rows: list[dict] = []
+    group_count = 0
+    keep_count = 0
+
+    for (emp_id, eval_id), idx_list in sorted(groups.items()):
+        if len(idx_list) < 2:
+            continue
+        group_count += 1
+        keep_count += 1
+
+        rels_present = {str(df_collected.at[i, "relationship_type"]).strip() for i in idx_list}
+        is_true_sub = bool(emp_id and eval_id and sup_map.get(eval_id, "") == emp_id)
+        is_true_sup = bool(emp_id and eval_id and sup_map.get(emp_id, "") == eval_id)
+
+        if is_true_sub and "Subordinate" in rels_present:
+            winning_rel = "Subordinate"
+            reason = "True Subordinate in standardized_users"
+        elif is_true_sup and "Supervisor" in rels_present:
+            winning_rel = "Supervisor"
+            reason = "True Supervisor in standardized_users"
+        elif "Peer" in rels_present:
+            winning_rel = "Peer"
+            reason = "Not Subordinate/Supervisor -> Peer takes precedence"
+        else:
+            winning_rel = ""
+            reason = "Most complete record"
+
+        candidates = [
+            i for i in idx_list
+            if not winning_rel or str(df_collected.at[i, "relationship_type"]).strip() == winning_rel
+        ] or idx_list
+        scored_keep = sorted(
+            candidates,
+            key=lambda i: _score_canonical_duplicate_row(
+                df_collected.loc[i].to_dict(),
+                int(df_collected.index.get_loc(i)),
+            ),
+            reverse=True,
+        )[0]
+
+        for i in idx_list:
+            row_dict = df_collected.loc[i].to_dict()
+            action = "KEEP" if i == scored_keep else "DELETE"
+            if action == "DELETE":
+                drop_indices.append(i)
+            preview_rows.append({
+                "Action": action,
+                "employee_user_id": emp_id,
+                "evaluator_user_id": eval_id,
+                "relationship_type": row_dict.get("relationship_type", ""),
+                "Hierarchy Check": reason,
+                "_source_team": row_dict.get("_source_team", ""),
+                "_source_row_number": row_dict.get("_source_row_number", ""),
+            })
+
+    return {
+        "group_count": group_count,
+        "keep_count": keep_count,
+        "drop_count": len(drop_indices),
+        "drop_indices": drop_indices,
+        "preview_df": pd.DataFrame(preview_rows),
+    }
+
+
+def apply_conflict_resolution(
+    df_collected: pd.DataFrame,
+    drop_indices: list,
+) -> pd.DataFrame:
+    """Remove losing conflict rows from a copy of df_collected."""
+    return apply_staging_duplicate_resolution(df_collected, drop_indices)
