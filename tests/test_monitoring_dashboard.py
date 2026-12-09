@@ -2140,6 +2140,143 @@ class TestMonitoringDashboardApp(unittest.TestCase):
             self.assertTrue(at.session_state["_cache_cleared"])
             self.assertIn("Added 3 relationship row(s)", at.session_state["last_insuff_peers_feedback"])
 
+    def test_insufficient_peers_cross_team_fallback_when_team_member_exhausted(self):
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.ui.tab_monitor import (
+            execute_no_relationships_resolution,
+            load_no_relationships_preview,
+        )
+
+        # Small team "General Admin": every working member in team_member is already
+        # G4B-2315 (self), their Supervisor (SUP-1), their Subordinate (SUB-1), or their 3 existing Peers.
+        tm_rows = [
+            list(STANDARDIZED_USER_COLUMNS),
+            ["G4B-2315", "", "TARGET EMP", "SUP-1", "", "", "Admin Club", "General Admin", "", "working"],
+            ["SUP-1", "", "SUP ONE", "", "", "", "Admin Club", "General Admin", "", "working"],
+            ["SUB-1", "", "SUB ONE", "G4B-2315", "", "", "Admin Club", "General Admin", "", "working"],
+            ["P-1", "", "PEER ONE", "SUP-1", "", "", "Admin Club", "General Admin", "", "working"],
+            ["P-2", "", "PEER TWO", "SUP-1", "", "", "Admin Club", "General Admin", "", "working"],
+            ["P-3", "", "PEER THREE", "SUP-1", "", "", "Admin Club", "General Admin", "", "working"],
+            ["RES-1", "", "RESIGNED", "SUP-1", "", "", "Admin Club", "General Admin", "", "resigned"],
+        ]
+        me_rows = [
+            list(EVALUATION_COLUMNS),
+            # Existing active relationships for G4B-2315 (1 Sup + 1 Sub + 3 Peers -> needs >=4 Peers)
+            ["G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "SUP-1", "SUP ONE", "Admin Club", "General Admin", "Supervisor", "1", "ACTIVE", "2026"],
+            ["G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "SUB-1", "SUB ONE", "Admin Club", "General Admin", "Subordinate", "1", "ACTIVE", "2026"],
+            ["G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "P-1", "PEER ONE", "Admin Club", "General Admin", "Peer", "1", "ACTIVE", "2026"],
+            ["G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "P-2", "PEER TWO", "Admin Club", "General Admin", "Peer", "1", "ACTIVE", "2026"],
+            ["G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "P-3", "PEER THREE", "Admin Club", "General Admin", "Peer", "1", "ACTIVE", "2026"],
+            # Cross-team reciprocal peer (not in team_member) already evaluates G4B-2315 as Peer
+            ["X-RECIP", "CROSS RECIP", "Finance Club", "Finance", "G4B-2315", "TARGET EMP", "Admin Club", "General Admin", "Peer", "1", "ACTIVE", "2026"],
+            # Cross-team active evaluators participating in General Admin's sheet (same club vs other club)
+            ["P-1", "PEER ONE", "Admin Club", "General Admin", "X-CLUB-SHEET", "CROSS SAME CLUB", "Admin Club", "HR", "Peer", "1", "ACTIVE", "2026"],
+            ["P-1", "PEER ONE", "Admin Club", "General Admin", "X-OTHER-SHEET", "CROSS OTHER CLUB", "Ops Club", "Ops", "Peer", "1", "ACTIVE", "2026"],
+            ["P-1", "PEER ONE", "Admin Club", "General Admin", "X-NOTWORK", "CROSS NOT WORKING", "Admin Club", "HR", "Peer", "1", "ACTIVE", "2026"],
+        ]
+        global_users = pd.DataFrame([
+            {"user_id": "X-SUP-GLOBAL", "user_eng_name": "GLOBAL SAME SUP", "club": "Ops Club", "team": "Ops", "user_supervisor_id": "SUP-1", "status": "working"},
+            {"user_id": "X-CLUB-GLOBAL", "user_eng_name": "GLOBAL SAME CLUB", "club": "Admin Club", "team": "Legal", "user_supervisor_id": "DIR-9", "status": "working"},
+            {"user_id": "X-DIFF-GLOBAL", "user_eng_name": "GLOBAL OTHER", "club": "Sales Club", "team": "Sales", "user_supervisor_id": "DIR-9", "status": "working"},
+        ])
+
+        mock_gc = MagicMock()
+        appended_payloads: list[dict] = []
+
+        def _fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get" and "'team_member'" in url:
+                resp.json.return_value = {"values": tm_rows}
+            elif method == "get" and "'master_evaluations'" in url:
+                resp.json.return_value = {"values": me_rows}
+            elif method == "post" and ":append" in url:
+                appended_payloads.append(kwargs.get("json", {}))
+                resp.json.return_value = {"updates": {"updatedRows": len(kwargs.get("json", {}).get("values", []))}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = _fake_request
+
+        snap = {
+            "run_id": "MON_GA",
+            "evaluation_year": "2026",
+            "evaluation_round": "2",
+            "reports": {
+                "project_tracker": pd.DataFrame([
+                    {"Team Name": "General Admin", "Spreadsheet ID": "sid_ga", "Team Progress Status": "IN_PROGRESS"},
+                ]),
+                "member_progress": pd.DataFrame([
+                    {"Team": "HR", "Employee ID": "X-NOTWORK", "Employment Status": "NOT_WORKING"},
+                    {"Team": "General Admin", "Employee ID": "G4B-2315", "Employment Status": "WORKING"},
+                ]),
+                "issue_details": pd.DataFrame([
+                    {"Issue ID": "ISS-00001", "Team": "General Admin", "Employee ID": "G4B-2315", "Issue Type": "INSUFFICIENT_PEERS"},
+                ]),
+                "team_member_sync": pd.DataFrame(),
+            },
+        }
+
+        # 1. Without global_users_df (e.g., Overview opened directly): finds cross-team reciprocal + sheet evaluators
+        prev_sheet_only = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="General Admin",
+            employee_ids=["G4B-2315"],
+            include_teammate_peers=True,
+            max_peers_per_employee=5,
+            global_users_df=None,
+            gc=mock_gc,
+        )
+        self.assertEqual(
+            [(r["evaluator_user_id"], r["source"]) for r in prev_sheet_only["rows"]],
+            [
+                ("X-RECIP", "Cross-team (reciprocal Peer)"),
+                ("X-CLUB-SHEET", "Cross-team (same club in sheet)"),
+                ("X-OTHER-SHEET", "Cross-team (sheet evaluator)"),
+            ],
+        )
+
+        # 2. With global_users_df: also appends same-supervisor & same-club cross-team colleagues (excludes unrelated club)
+        prev_with_global = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="General Admin",
+            employee_ids=["G4B-2315"],
+            include_teammate_peers=True,
+            max_peers_per_employee=5,
+            global_users_df=global_users,
+            gc=mock_gc,
+        )
+        self.assertEqual(
+            [(r["evaluator_user_id"], r["source"]) for r in prev_with_global["rows"]],
+            [
+                ("X-RECIP", "Cross-team (reciprocal Peer)"),
+                ("X-CLUB-SHEET", "Cross-team (same club in sheet)"),
+                ("X-OTHER-SHEET", "Cross-team (sheet evaluator)"),
+                ("X-SUP-GLOBAL", "Cross-team (same supervisor)"),
+                ("X-CLUB-GLOBAL", "Cross-team (same club)"),
+            ],
+        )
+
+        # 3. Execute appends selected cross-team peer row and rescans team
+        with patch("src.ui.tab_monitor.rescan_single_team_into_snapshot") as mock_rescan:
+            mock_rescan.return_value = {"snapshot": snap, "team_name": "General Admin"}
+            outcome = execute_no_relationships_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="General Admin",
+                rows_to_add=[prev_with_global["rows"][0]],
+                expected_fingerprint=prev_with_global["fingerprint"],
+                global_users_df=global_users,
+                gc=mock_gc,
+            )
+        self.assertEqual(outcome["status"], "added")
+        self.assertEqual(outcome["add"]["added_count"], 1)
+        self.assertEqual(len(appended_payloads), 1)
+        mock_rescan.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

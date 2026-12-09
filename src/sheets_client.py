@@ -3723,6 +3723,8 @@ def find_no_relationships_candidates(
     reverse_sup_by_emp: dict[str, str] = {}
     reverse_subs_by_emp: dict[str, list[str]] = {}
     reciprocal_peers_by_emp: dict[str, list[str]] = {}
+    me_active_eval_order: list[str] = []
+    me_active_eval_seen: set[str] = set()
     me_info_by_uid: dict[str, dict[str, str]] = {}
 
     for raw_row in me_values[me_hdr_idx + 1 :]:
@@ -3758,6 +3760,10 @@ def find_no_relationships_candidates(
             continue
 
         existing_active_tuples.add((emp_id, eval_id, canon_rel, row_yr or yr_str))
+        for participant_uid in (eval_id, emp_id):
+            if participant_uid not in blocked_ids and participant_uid not in me_active_eval_seen:
+                me_active_eval_seen.add(participant_uid)
+                me_active_eval_order.append(participant_uid)
         if canon_rel == "Supervisor":
             existing_active_sup_emps.add(emp_id)
             if emp_id not in blocked_ids:
@@ -3896,6 +3902,44 @@ def find_no_relationships_candidates(
                 if tm_uid in used_eval_ids or tm_uid in blocked_ids or tm_uid in seen_tm:
                     continue
                 ordered_teammates.append((tm_uid, "Teammate (team_member)"))
+                seen_tm.add(tm_uid)
+
+            # Cross-team fallbacks when team_member has fewer than max_peers unused teammates
+            emp_club_low = str(emp_meta.get("club", "") or "").strip().lower()
+            for r_uid in reciprocal_peers_by_emp.get(emp_id, []):
+                if r_uid in used_eval_ids or r_uid in blocked_ids or r_uid in seen_tm:
+                    continue
+                ordered_teammates.append((r_uid, "Cross-team (reciprocal Peer)"))
+                seen_tm.add(r_uid)
+            if emp_club_low:
+                for me_uid in me_active_eval_order:
+                    if me_uid in used_eval_ids or me_uid in blocked_ids or me_uid in seen_tm:
+                        continue
+                    me_club_low = str((_meta_for(me_uid).get("club", "") or "")).strip().lower()
+                    if me_club_low and me_club_low == emp_club_low:
+                        ordered_teammates.append((me_uid, "Cross-team (same club in sheet)"))
+                        seen_tm.add(me_uid)
+            for me_uid in me_active_eval_order:
+                if me_uid in used_eval_ids or me_uid in blocked_ids or me_uid in seen_tm:
+                    continue
+                ordered_teammates.append((me_uid, "Cross-team (sheet evaluator)"))
+                seen_tm.add(me_uid)
+            if global_info_by_uid:
+                if emp_sup_ref:
+                    for g_uid in sorted(global_info_by_uid.keys()):
+                        if g_uid in used_eval_ids or g_uid in blocked_ids or g_uid in seen_tm:
+                            continue
+                        if global_sup_by_uid.get(g_uid, "") == emp_sup_ref:
+                            ordered_teammates.append((g_uid, "Cross-team (same supervisor)"))
+                            seen_tm.add(g_uid)
+                if emp_club_low:
+                    for g_uid in sorted(global_info_by_uid.keys()):
+                        if g_uid in used_eval_ids or g_uid in blocked_ids or g_uid in seen_tm:
+                            continue
+                        g_club_low = str(global_info_by_uid[g_uid].get("club", "") or "").strip().lower()
+                        if g_club_low and g_club_low == emp_club_low:
+                            ordered_teammates.append((g_uid, "Cross-team (same club)"))
+                            seen_tm.add(g_uid)
 
             peers_added_for_emp = 0
             for peer_id, peer_source in ordered_teammates:
