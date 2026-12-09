@@ -100,26 +100,33 @@ def _resolve_home_peer_datasets(
 
 def _build_most_selected_peers_chart(df_ranked: pd.DataFrame) -> alt.LayerChart:
     """Build a horizontal Altair bar chart highlighting top-selected peer evaluators in exact rank order."""
-    max_val = int(df_ranked["selection_count"].max()) if not df_ranked.empty else 10
-    x_domain_max = max(int(max_val * 1.14), max_val + 2)
-    ordered_labels = df_ranked["rank_label"].tolist()
+    df_plot = df_ranked.copy()
+    max_val = int(df_plot["selection_count"].max()) if not df_plot.empty else 10
+    x_domain_max = max(int(max_val * 1.22), max_val + 3)
+    ordered_labels = df_plot["rank_label"].tolist()
+    df_plot["value_label"] = df_plot.apply(
+        lambda r: f"{int(r['selection_count']):,} ({float(r.get('share_pct', 0.0)):.1f}%)",
+        axis=1,
+    )
+    bar_height = 28 if len(df_plot) <= 4 else 22
+    show_legend = df_plot["highlight_tier"].nunique() > 1 if "highlight_tier" in df_plot.columns else False
 
     bars = (
-        alt.Chart(df_ranked)
-        .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, height=22)
+        alt.Chart(df_plot)
+        .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, height=bar_height)
         .encode(
             y=alt.Y(
                 "rank_label:N",
                 sort=ordered_labels,
                 title=None,
                 axis=alt.Axis(
-                    labelLimit=300,
+                    labelLimit=320,
                     labelFontSize=12,
                     labelFontWeight=600,
                     labelColor="#0F172A",
                     ticks=False,
                     domain=False,
-                    labelPadding=8,
+                    labelPadding=10,
                 ),
             ),
             x=alt.X(
@@ -143,7 +150,7 @@ def _build_most_selected_peers_chart(df_ranked: pd.DataFrame) -> alt.LayerChart:
                     domain=["Top 3", "Top 4–10", "Rank 11+"],
                     range=["#1D4ED8", "#3B82F6", "#93C5FD"],
                 ),
-                legend=alt.Legend(orient="top", titleFontSize=11, labelFontSize=11),
+                legend=alt.Legend(orient="top", titleFontSize=11, labelFontSize=11) if show_legend else None,
             ),
             tooltip=[
                 alt.Tooltip("rank:Q", title="Rank"),
@@ -158,7 +165,7 @@ def _build_most_selected_peers_chart(df_ranked: pd.DataFrame) -> alt.LayerChart:
     )
 
     value_labels = (
-        alt.Chart(df_ranked)
+        alt.Chart(df_plot)
         .mark_text(
             align="left",
             baseline="middle",
@@ -170,36 +177,55 @@ def _build_most_selected_peers_chart(df_ranked: pd.DataFrame) -> alt.LayerChart:
         .encode(
             y=alt.Y("rank_label:N", sort=ordered_labels),
             x=alt.X("selection_count:Q"),
-            text=alt.Text("selection_count:Q", format=",d"),
+            text=alt.Text("value_label:N"),
         )
     )
 
-    chart_height = max(180, len(df_ranked) * 34 + 52)
-    return (bars + value_labels).properties(height=chart_height).configure_view(strokeWidth=0)
+    layers: list[alt.Chart] = [bars, value_labels]
+    if len(df_plot) >= 2:
+        avg_val = float(df_plot["selection_count"].mean())
+        df_avg = pd.DataFrame([{"avg_val": avg_val, "avg_label": f"Avg: {avg_val:.1f}"}])
+        avg_rule = (
+            alt.Chart(df_avg)
+            .mark_rule(strokeDash=[4, 4], color="#64748B", strokeWidth=1.5)
+            .encode(x=alt.X("avg_val:Q"), tooltip=[alt.Tooltip("avg_label:N", title="Displayed Avg")])
+        )
+        layers.insert(0, avg_rule)
+
+    row_step = 42 if len(df_plot) <= 4 else 34
+    chart_height = max(84, len(df_plot) * row_step + 44)
+    return alt.layer(*layers).properties(height=chart_height).configure_view(strokeWidth=0)
 
 
 def _build_team_peer_selections_chart(df_teams: pd.DataFrame) -> alt.LayerChart:
     """Build a horizontal Altair bar chart comparing total peer selections across teams."""
-    max_val = int(df_teams["total_selections"].max()) if not df_teams.empty else 10
-    x_domain_max = max(int(max_val * 1.14), max_val + 2)
-    ordered_labels = df_teams["rank_label"].tolist()
+    df_plot = df_teams.copy()
+    max_val = int(df_plot["total_selections"].max()) if not df_plot.empty else 10
+    x_domain_max = max(int(max_val * 1.22), max_val + 3)
+    ordered_labels = df_plot["rank_label"].tolist()
+    df_plot["value_label"] = df_plot.apply(
+        lambda r: f"{int(r['total_selections']):,} ({float(r.get('share_pct', 0.0)):.1f}%)",
+        axis=1,
+    )
+    bar_height = 28 if len(df_plot) <= 4 else 22
+    show_legend = df_plot["highlight_tier"].nunique() > 1 if "highlight_tier" in df_plot.columns else False
 
     bars = (
-        alt.Chart(df_teams)
-        .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, height=22)
+        alt.Chart(df_plot)
+        .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, height=bar_height)
         .encode(
             y=alt.Y(
                 "rank_label:N",
                 sort=ordered_labels,
                 title=None,
                 axis=alt.Axis(
-                    labelLimit=300,
+                    labelLimit=320,
                     labelFontSize=12,
                     labelFontWeight=600,
                     labelColor="#0F172A",
                     ticks=False,
                     domain=False,
-                    labelPadding=8,
+                    labelPadding=10,
                 ),
             ),
             x=alt.X(
@@ -223,7 +249,7 @@ def _build_team_peer_selections_chart(df_teams: pd.DataFrame) -> alt.LayerChart:
                     domain=["Top 3", "Top 4–10", "Rank 11+"],
                     range=["#1D4ED8", "#3B82F6", "#93C5FD"],
                 ),
-                legend=alt.Legend(orient="top", titleFontSize=11, labelFontSize=11),
+                legend=alt.Legend(orient="top", titleFontSize=11, labelFontSize=11) if show_legend else None,
             ),
             tooltip=[
                 alt.Tooltip("rank:Q", title="Team Rank"),
@@ -239,7 +265,7 @@ def _build_team_peer_selections_chart(df_teams: pd.DataFrame) -> alt.LayerChart:
     )
 
     value_labels = (
-        alt.Chart(df_teams)
+        alt.Chart(df_plot)
         .mark_text(
             align="left",
             baseline="middle",
@@ -251,12 +277,24 @@ def _build_team_peer_selections_chart(df_teams: pd.DataFrame) -> alt.LayerChart:
         .encode(
             y=alt.Y("rank_label:N", sort=ordered_labels),
             x=alt.X("total_selections:Q"),
-            text=alt.Text("total_selections:Q", format=",d"),
+            text=alt.Text("value_label:N"),
         )
     )
 
-    chart_height = max(180, len(df_teams) * 34 + 52)
-    return (bars + value_labels).properties(height=chart_height).configure_view(strokeWidth=0)
+    layers: list[alt.Chart] = [bars, value_labels]
+    if len(df_plot) >= 2:
+        avg_val = float(df_plot["total_selections"].mean())
+        df_avg = pd.DataFrame([{"avg_val": avg_val, "avg_label": f"Avg: {avg_val:.1f}"}])
+        avg_rule = (
+            alt.Chart(df_avg)
+            .mark_rule(strokeDash=[4, 4], color="#64748B", strokeWidth=1.5)
+            .encode(x=alt.X("avg_val:Q"), tooltip=[alt.Tooltip("avg_label:N", title="Displayed Avg")])
+        )
+        layers.insert(0, avg_rule)
+
+    row_step = 42 if len(df_plot) <= 4 else 34
+    chart_height = max(84, len(df_plot) * row_step + 44)
+    return alt.layer(*layers).properties(height=chart_height).configure_view(strokeWidth=0)
 
 
 def _render_most_selected_peers_section(
