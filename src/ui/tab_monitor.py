@@ -3944,15 +3944,25 @@ def _render_team_header_or_delete_panel(
                 st.session_state.pop("tab2_registry", None)
                 tres = outcome["trash"]
                 drive_err = tres.get("drive_trash_error")
-                drive_note = "moved empty spreadsheet to Drive Trash, " if tres.get("trashed_in_drive") else ""
+                if tres.get("trashed_in_drive"):
+                    drive_note = "moved empty spreadsheet to Drive Trash, "
+                elif tres.get("archived_in_drive"):
+                    drive_note = f"renamed spreadsheet to `{tres.get('archived_title', '[ARCHIVED]')}` so live scans ignore it, "
+                else:
+                    drive_note = ""
                 if outcome["status"] == "deleted":
                     st.session_state["last_team_hdr_del_feedback"] = (
                         f"Deleted empty team `{target_team}` ({drive_note}unregistered from team registry, "
                         "and refreshed monitoring snapshot)."
                     )
-                    if drive_err:
+                    if drive_err and tres.get("archived_in_drive"):
                         st.session_state["last_team_hdr_del_warning"] = (
-                            f"File could not be deleted from Google Drive ({drive_err}). "
+                            f"Drive Trash was blocked ({drive_err}), so the spreadsheet was renamed to "
+                            f"`{tres.get('archived_title', '[ARCHIVED]')}` to prevent future rescans from rediscovering it."
+                        )
+                    elif drive_err:
+                        st.session_state["last_team_hdr_del_warning"] = (
+                            f"File could not be deleted or renamed in Google Drive ({drive_err}). "
                             f"Team `{target_team}` was still removed from the tracker/registry and the snapshot was refreshed."
                         )
                     st.session_state["_select_latest_snapshot"] = True

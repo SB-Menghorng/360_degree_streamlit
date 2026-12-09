@@ -2446,6 +2446,69 @@ class TestMonitoringDashboardApp(unittest.TestCase):
         self.assertIn("FINANCE DIRECTOR", appended_row)
         mock_rescan.assert_called_once()
 
+    def test_delete_empty_team_renames_to_archived_when_drive_trash_returns_403(self):
+        import gspread
+
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.sheets_client import inspect_team_sheet_header_and_records, trash_empty_team_spreadsheet
+
+        ws_tm = MagicMock()
+        ws_tm.title = "team_member"
+        ws_tm.col_count = 10
+        ws_tm.row_count = 60
+        ws_tm.get_all_values.return_value = [list(STANDARDIZED_USER_COLUMNS)]
+
+        ws_me_empty = MagicMock()
+        ws_me_empty.title = "master_evaluations"
+        ws_me_empty.col_count = 12
+        ws_me_empty.row_count = 60
+        ws_me_empty.get_all_values.return_value = [list(EVALUATION_COLUMNS)]
+
+        mock_sh = MagicMock()
+        mock_sh.title = "KFP_Team_Evaluations2_EmptyTeam"
+        mock_sh.worksheets.return_value = [ws_tm, ws_me_empty]
+        mock_gc = MagicMock()
+        mock_gc.open_by_key.return_value = mock_sh
+
+        err_resp = MagicMock()
+        err_resp.status_code = 403
+        err_resp.reason = "Forbidden"
+        err_resp.text = '{"error": {"code": 403, "message": "Insufficient Permission"}}'
+        err_resp.json.return_value = {"error": {"code": 403, "message": "Insufficient Permission"}}
+
+        batch_calls: list[dict] = []
+
+        def _fake_request(method, url, **kwargs):
+            if method == "patch" and "drive/v3/files" in url:
+                raise gspread.exceptions.APIError(err_resp)
+            if method == "post" and ":batchUpdate" in url:
+                batch_calls.append(kwargs.get("json", {}))
+                resp = MagicMock()
+                resp.raise_for_status = MagicMock()
+                resp.json.return_value = {}
+                return resp
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        mock_gc.http_client.request.side_effect = _fake_request
+
+        prev = inspect_team_sheet_header_and_records(mock_gc, "sid_empty_archive")
+        result = trash_empty_team_spreadsheet(
+            mock_gc,
+            "sid_empty_archive",
+            prev["fingerprint"],
+            trash_in_drive=True,
+        )
+        self.assertFalse(result["trashed_in_drive"])
+        self.assertIsNotNone(result["drive_trash_error"])
+        self.assertTrue(result["archived_in_drive"])
+        self.assertEqual(result["archived_title"], "[ARCHIVED]_KFP_Team_Evaluations2_EmptyTeam")
+        self.assertIsNone(result["drive_archive_error"])
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(
+            batch_calls[0]["requests"][0]["updateSpreadsheetProperties"]["properties"]["title"],
+            "[ARCHIVED]_KFP_Team_Evaluations2_EmptyTeam",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

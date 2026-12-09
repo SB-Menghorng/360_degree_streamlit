@@ -3797,12 +3797,16 @@ def trash_empty_team_spreadsheet(
 
     trashed_in_drive = False
     drive_trash_error: str | None = None
+    archived_in_drive = False
+    archived_title = ""
+    drive_archive_error: str | None = None
     if trash_in_drive and sid and current["accessible"]:
         try:
             resp = call_with_429_retry(
                 gc.http_client.request,
                 "patch",
                 f"https://www.googleapis.com/drive/v3/files/{sid}",
+                params={"supportsAllDrives": True},
                 json={"trashed": True},
                 max_retries=max_retries,
                 retry_forever=False,
@@ -3813,12 +3817,46 @@ def trash_empty_team_spreadsheet(
             trashed_in_drive = True
         except Exception as error:
             drive_trash_error = f"{type(error).__name__}: {error}"
+            orig_title = str(current.get("spreadsheet_title") or "").strip()
+            candidate_title = (
+                orig_title
+                if orig_title.startswith("[ARCHIVED]_")
+                else f"[ARCHIVED]_{orig_title or sid}"
+            )
+            try:
+                arch_resp = call_with_429_retry(
+                    gc.http_client.request,
+                    "post",
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate",
+                    json={
+                        "requests": [
+                            {
+                                "updateSpreadsheetProperties": {
+                                    "properties": {"title": candidate_title},
+                                    "fields": "title",
+                                }
+                            }
+                        ]
+                    },
+                    max_retries=max_retries,
+                    retry_forever=False,
+                    context=f"rename empty team spreadsheet to '{candidate_title}' ({sid})",
+                )
+                if hasattr(arch_resp, "raise_for_status"):
+                    arch_resp.raise_for_status()
+                archived_in_drive = True
+                archived_title = candidate_title
+            except Exception as arch_error:
+                drive_archive_error = f"{type(arch_error).__name__}: {arch_error}"
 
     return {
         "spreadsheet_id": sid,
         "was_accessible": current["accessible"],
         "trashed_in_drive": trashed_in_drive,
         "drive_trash_error": drive_trash_error,
+        "archived_in_drive": archived_in_drive,
+        "archived_title": archived_title,
+        "drive_archive_error": drive_archive_error,
         "relation_record_count": 0,
     }
 
