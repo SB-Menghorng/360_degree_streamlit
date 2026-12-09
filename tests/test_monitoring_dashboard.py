@@ -1445,6 +1445,290 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 self.assertEqual(at.session_state["selected_team_name"], "")
                 self.assertIn("All Teams Details", [s.value for s in at.subheader])
 
+    def test_team_header_repair_and_empty_team_deletion_quick_action(self):
+        import json
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.sheets_client import (
+            inspect_team_sheet_header_and_records,
+            repair_team_sheet_headers,
+            trash_empty_team_spreadsheet,
+        )
+        from src.ui.tab_monitor import (
+            execute_delete_empty_team_resolution,
+            execute_team_header_repair_resolution,
+            load_team_header_or_delete_preview,
+        )
+
+        # 1. Sheet with data in Row 1 (missing headers, 1 relation record) -> blocks deletion & inserts header row safely
+        ws_tm = MagicMock()
+        ws_tm.title = "team_member"
+        ws_tm.col_count = 10
+        ws_tm.row_count = 60
+        ws_tm.get_all_values.return_value = [list(STANDARDIZED_USER_COLUMNS), ["G4A-100", "", "Sok", "", "", "", "IT", "IT", "", "working"]]
+
+        ws_me_data = MagicMock()
+        ws_me_data.title = "master_evaluations"
+        ws_me_data.col_count = 12
+        ws_me_data.row_count = 60
+        ws_me_data.get_all_values.return_value = [
+            ["G4A-100", "Sok", "IT", "IT", "G4A-200", "Peer A", "IT", "IT", "Peer", "1", "ACTIVE", "2026"]
+        ]
+
+        mock_sh = MagicMock()
+        mock_sh.title = "KFP_Team_Evaluations2_Peeling"
+        mock_sh.worksheets.return_value = [ws_tm, ws_me_data]
+        mock_gc = MagicMock()
+        mock_gc.open_by_key.return_value = mock_sh
+
+        prev_non_empty = inspect_team_sheet_header_and_records(mock_gc, "sid_peel")
+        self.assertTrue(prev_non_empty["accessible"])
+        self.assertEqual(prev_non_empty["relation_record_count"], 1)
+        self.assertTrue(prev_non_empty["me_row1_is_data"])
+        self.assertFalse(prev_non_empty["can_delete_team"])
+        self.assertEqual(prev_non_empty["recommended_action"], "add_headers")
+
+        # Refuses to delete when relation_record_count > 0
+        with self.assertRaises(ValueError):
+            trash_empty_team_spreadsheet(mock_gc, "sid_peel", prev_non_empty["fingerprint"])
+
+        # Repairs by inserting header row at index 1 without overwriting Row 1 data
+        rep = repair_team_sheet_headers(mock_gc, "sid_peel", prev_non_empty["fingerprint"])
+        ws_me_data.insert_row.assert_called_once_with(list(EVALUATION_COLUMNS), index=1, value_input_option="RAW")
+        self.assertTrue(any("Inserted standard header row" in a for a in rep["repaired_actions"]))
+
+        # Stale fingerprint rejected
+        with self.assertRaises(RuntimeError):
+            repair_team_sheet_headers(mock_gc, "sid_peel", "stale_fp")
+
+        # 2. Accessible sheet with 0 relation records -> allows trashing & removes from registry + snapshot
+        ws_me_empty = MagicMock()
+        ws_me_empty.title = "master_evaluations"
+        ws_me_empty.get_all_values.return_value = [list(EVALUATION_COLUMNS), ["", "", "", "", "", "", "", "", "", "", "", ""]]
+        mock_sh.worksheets.return_value = [ws_tm, ws_me_empty]
+        trash_resp = MagicMock()
+        trash_resp.raise_for_status = MagicMock()
+        mock_gc.http_client.request.return_value = trash_resp
+
+        prev_empty = inspect_team_sheet_header_and_records(mock_gc, "sid_empty")
+        self.assertEqual(prev_empty["relation_record_count"], 0)
+        self.assertTrue(prev_empty["can_delete_team"])
+        self.assertEqual(prev_empty["recommended_action"], "delete_team")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tpath = Path(tmpdir)
+            reg_file = tpath / "team_spreadsheets.json"
+            reg_file.write_text(
+                json.dumps({
+                    "Peeling (Zone2) M": {"spreadsheet_id": "sid_empty", "spreadsheet_title": "Peel"},
+                    "Alpha": {"spreadsheet_id": "sid_alpha", "spreadsheet_title": "Alpha"},
+                }),
+                encoding="utf-8",
+            )
+            snap = {
+                "run_id": "MON_OLD",
+                "execution_timestamp": "2026-12-09T00:00:00",
+                "evaluation_year": "2026",
+                "evaluation_round": "2",
+                "reports": {
+                    "project_tracker": pd.DataFrame([
+                        {"Team Name": "Peeling (Zone2) M", "Spreadsheet ID": "sid_empty", "Team Progress Status": "INSPECTION_FAILED", "Working Members": "0", "Completed Members": "0", "Members In Progress": "0", "Members Not Started": "0", "Not Working Members": "0", "Access Status": "FAILED", "Worksheet Status": "FAILED", "Header Status": "FAILED", "Progress Percentage": "N/A"},
+                        {"Team Name": "Alpha", "Spreadsheet ID": "sid_alpha", "Team Progress Status": "COMPLETED", "Working Members": "5", "Completed Members": "5", "Members In Progress": "0", "Members Not Started": "0", "Not Working Members": "0", "Access Status": "OK", "Worksheet Status": "OK", "Header Status": "OK", "Progress Percentage": "100.0%"},
+                    ]),
+                    "member_progress": pd.DataFrame([{"Team": "Alpha", "Employee ID": "G4A-100"}]),
+                    "issue_details": pd.DataFrame([{"Issue ID": "ISS-00087", "Team": "Peeling (Zone2) M", "Issue Type": "INACCESSIBLE_SPREADSHEET"}]),
+                    "team_member_sync": pd.DataFrame(),
+                },
+            }
+
+            # Viewer RBAC blocked
+            with self.assertRaises(PermissionError):
+                load_team_header_or_delete_preview("viewer", snap, "Peeling (Zone2) M", gc=mock_gc)
+            with self.assertRaises(PermissionError):
+                execute_team_header_repair_resolution("viewer", snap, "Peeling (Zone2) M", prev_empty["fingerprint"], gc=mock_gc)
+            with self.assertRaises(PermissionError):
+                execute_delete_empty_team_resolution("viewer", snap, "Peeling (Zone2) M", prev_empty["fingerprint"], gc=mock_gc)
+
+            outcome = execute_delete_empty_team_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="Peeling (Zone2) M",
+                expected_fingerprint=prev_empty["fingerprint"],
+                spreadsheet_id="sid_empty",
+                trash_in_drive=True,
+                registry_path=reg_file,
+                reports_dir=tpath / "reports",
+                gc=mock_gc,
+            )
+            self.assertEqual(outcome["status"], "deleted")
+            self.assertTrue(outcome["trash"]["trashed_in_drive"])
+            saved_reg = json.loads(reg_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Peeling (Zone2) M", saved_reg)
+            self.assertIn("Alpha", saved_reg)
+            new_snap = outcome["snapshot"]
+            self.assertEqual(list(new_snap["reports"]["project_tracker"]["Team Name"]), ["Alpha"])
+            self.assertTrue(new_snap["reports"]["issue_details"].empty)
+
+    def test_no_relationships_supervisor_subordinate_optional_peers_quick_action(self):
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.sheets_client import (
+            add_no_relationships_rows,
+            find_no_relationships_candidates,
+        )
+        from src.ui.tab_monitor import (
+            execute_no_relationships_resolution,
+            load_no_relationships_preview,
+        )
+
+        # Team "simi" roster:
+        # - G4A-240: manager with NO_RELATIONSHIPS (supervisor KFP1-001 via global_users_df; direct reports G4B-2330, G4B-2318)
+        # - G4B-2330: staff with NO_RELATIONSHIPS (supervisor G4A-240; teammates G4B-2318, G4B-2319, G4B-2320; G4B-9999 resigned)
+        # - G4B-2319 already listed G4B-2330 as Peer in master_evaluations (reciprocal peer priority)
+        tm_rows = [
+            list(STANDARDIZED_USER_COLUMNS),
+            ["G4A-240", "", "MGR SIMI", "", "", "", "Processing", "simi", "", "working"],
+            ["G4B-2330", "", "STAFF TARGET", "G4A-240", "", "", "Processing", "simi", "", "working"],
+            ["G4B-2318", "", "TEAMMATE SAME SUP 1", "G4A-240", "", "", "Processing", "simi", "", "working"],
+            ["G4B-2319", "", "TEAMMATE RECIPROCAL", "G4A-240", "", "", "Processing", "simi", "", "working"],
+            ["G4B-2320", "", "TEAMMATE OTHER SUP", "KFP1-050", "", "", "Processing", "simi", "", "working"],
+            ["G4B-9999", "", "RESIGNED MEMBER", "G4A-240", "", "", "Processing", "simi", "", "resigned"],
+            ["G4B-8888", "", "SNAPSHOT NOT WORKING", "G4A-240", "", "", "Processing", "simi", "", "working"],
+        ]
+        me_rows = [
+            list(EVALUATION_COLUMNS),
+            # Reciprocal peer: G4B-2319 already evaluates G4B-2330 as Peer
+            ["G4B-2319", "TEAMMATE RECIPROCAL", "Processing", "simi", "G4B-2330", "STAFF TARGET", "Processing", "simi", "Peer", "1", "ACTIVE", "2026"],
+        ]
+
+        global_users = pd.DataFrame([
+            {"user_id": "G4A-240", "user_eng_name": "MGR SIMI", "club": "Processing", "team": "simi", "user_supervisor_id": "KFP1-001", "status": "working"},
+            {"user_id": "KFP1-001", "user_eng_name": "DIRECTOR ONE", "club": "Executive", "team": "CEO", "user_supervisor_id": "", "status": "working"},
+        ])
+
+        mock_gc = MagicMock()
+        appended_payloads: list[dict] = []
+
+        def _fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get" and "'team_member'" in url:
+                resp.json.return_value = {"values": tm_rows}
+            elif method == "get" and "'master_evaluations'" in url:
+                resp.json.return_value = {"values": me_rows}
+            elif method == "post" and ":append" in url:
+                appended_payloads.append(kwargs.get("json", {}))
+                resp.json.return_value = {"updates": {"updatedRows": len(kwargs.get("json", {}).get("values", []))}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = _fake_request
+
+        snap = {
+            "run_id": "MON_SIMI",
+            "evaluation_year": "2026",
+            "evaluation_round": "2",
+            "reports": {
+                "project_tracker": pd.DataFrame([
+                    {"Team Name": "simi", "Spreadsheet ID": "sid_simi", "Team Progress Status": "IN_PROGRESS"},
+                ]),
+                "member_progress": pd.DataFrame([
+                    {"Team": "simi", "Employee ID": "G4B-8888", "Employment Status": "NOT_WORKING"},
+                    {"Team": "simi", "Employee ID": "G4B-2330", "Employment Status": "WORKING"},
+                ]),
+                "issue_details": pd.DataFrame([
+                    {"Issue ID": "ISS-00021", "Team": "simi", "Employee ID": "G4B-2330", "Issue Type": "NO_RELATIONSHIPS"},
+                    {"Issue ID": "ISS-00026", "Team": "simi", "Employee ID": "G4A-240", "Issue Type": "NO_RELATIONSHIPS"},
+                ]),
+                "team_member_sync": pd.DataFrame(),
+            },
+        }
+
+        # 1. Viewer RBAC blocked
+        with self.assertRaises(PermissionError):
+            load_no_relationships_preview("viewer", snap, "simi", gc=mock_gc)
+        with self.assertRaises(PermissionError):
+            execute_no_relationships_resolution("viewer", snap, "simi", [], "fp", gc=mock_gc)
+
+        # 2. Preview WITHOUT optional teammate peers -> only Supervisor + Subordinate rows
+        prev_no_peers = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="simi",
+            employee_ids=["G4A-240", "G4B-2330"],
+            include_teammate_peers=False,
+            global_users_df=global_users,
+            gc=mock_gc,
+        )
+        self.assertEqual(prev_no_peers["peer_count"], 0)
+        self.assertEqual(prev_no_peers["supervisor_count"], 2)  # KFP1-001 for G4A-240, G4A-240 for G4B-2330
+        # G4A-240 gets working direct reports G4B-2318, G4B-2319, G4B-2330 (excludes resigned G4B-9999 & NOT_WORKING G4B-8888)
+        mgr_subs = [
+            r["evaluator_user_id"]
+            for r in prev_no_peers["rows"]
+            if r["employee_user_id"] == "G4A-240" and r["relationship_type"] == "Subordinate"
+        ]
+        self.assertEqual(mgr_subs, ["G4B-2318", "G4B-2319", "G4B-2330"])
+
+        # 3. Preview WITH optional teammate peers (max_peers_per_employee=2)
+        prev_with_peers = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="simi",
+            employee_ids=["G4B-2330"],
+            include_teammate_peers=True,
+            max_peers_per_employee=2,
+            global_users_df=global_users,
+            gc=mock_gc,
+        )
+        # Fingerprint is sheet-state invariant across UI options!
+        self.assertEqual(prev_with_peers["fingerprint"], prev_no_peers["fingerprint"])
+        emp_rows = prev_with_peers["rows"]
+        self.assertEqual(
+            [(r["relationship_type"], r["evaluator_user_id"]) for r in emp_rows],
+            [
+                ("Supervisor", "G4A-240"),
+                ("Peer", "G4B-2319"),  # Reciprocal peer prioritized first
+                ("Peer", "G4B-2318"),  # Same-supervisor teammate second
+            ],
+        )
+
+        # 4. Self-evaluation & stale fingerprint rejected
+        with self.assertRaises(ValueError):
+            add_no_relationships_rows(
+                mock_gc,
+                "sid_simi",
+                [{"employee_user_id": "G4B-2330", "evaluator_user_id": "G4B-2330", "relationship_type": "Peer"}],
+                prev_with_peers["fingerprint"],
+            )
+        with self.assertRaises(ValueError):
+            add_no_relationships_rows(
+                mock_gc,
+                "sid_simi",
+                emp_rows,
+                "stale_fingerprint",
+                default_year="2026",
+                default_round="2",
+                global_users_df=global_users,
+            )
+
+        # 5. Execute resolution appends all 3 rows in one batch and rescans single team
+        with patch("src.ui.tab_monitor.rescan_single_team_into_snapshot") as mock_rescan:
+            mock_rescan.return_value = {"snapshot": snap, "team_name": "simi"}
+            outcome = execute_no_relationships_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="simi",
+                rows_to_add=emp_rows,
+                expected_fingerprint=prev_with_peers["fingerprint"],
+                global_users_df=global_users,
+                gc=mock_gc,
+            )
+        self.assertEqual(outcome["status"], "added")
+        self.assertEqual(outcome["add"]["added_count"], 3)
+        self.assertEqual(len(appended_payloads), 1)
+        self.assertEqual(len(appended_payloads[0]["values"]), 3)
+        mock_rescan.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,16 +23,20 @@ from src.monitoring_dashboard import (
     filter_issue_details,
     filter_member_progress,
     filter_project_tracker,
+    remove_team_from_registry_and_snapshot,
     rescan_single_team_into_snapshot,
     run_live_monitoring_scan,
 )
+from src.registry import load_spreadsheet_registry, save_spreadsheet_registry
 from src.sheets_client import (
     add_missing_supervisor_rows,
+    add_no_relationships_rows,
     delete_duplicate_relationship_rows,
     delete_duplicate_team_member_rows,
     delete_extra_supervisor_rows,
     delete_invalid_evaluator_rows,
     delete_not_working_rows,
+    discover_team_spreadsheets,
     fill_missing_evaluation_year_cells,
     fill_missing_relationship_status_cells,
     fill_unknown_relationship_type_cells,
@@ -43,11 +47,15 @@ from src.sheets_client import (
     find_missing_evaluation_year_rows,
     find_missing_relationship_status_rows,
     find_missing_supervisor_candidates,
+    find_no_relationships_candidates,
     find_not_working_rows,
     find_supervisor_conflict_rows,
     find_unknown_relationship_type_rows,
     get_authenticated_gspread_client,
+    inspect_team_sheet_header_and_records,
+    repair_team_sheet_headers,
     resolve_supervisor_conflict_cells,
+    trash_empty_team_spreadsheet,
 )
 from src.ui.components import (
     render_csv_download,
@@ -1162,6 +1170,295 @@ def execute_missing_supervisor_resolution(
     }
 
 
+def _extract_snapshot_not_working_ids(snapshot: dict | None) -> set[str]:
+    """Extract normalized Employee IDs marked NOT_WORKING in the current monitoring snapshot."""
+    if not isinstance(snapshot, dict):
+        return set()
+    df_mp = (snapshot.get("reports") or {}).get("member_progress")
+    if not isinstance(df_mp, pd.DataFrame) or df_mp.empty:
+        return set()
+    if "Employee ID" not in df_mp.columns or "Employment Status" not in df_mp.columns:
+        return set()
+    mask = df_mp["Employment Status"].astype(str).str.strip().str.upper() == "NOT_WORKING"
+    return {
+        str(uid).strip().upper()
+        for uid in df_mp.loc[mask, "Employee ID"].tolist()
+        if str(uid).strip()
+    }
+
+
+def _resolve_session_global_users_df(global_users_df: pd.DataFrame | None = None) -> pd.DataFrame | None:
+    """Resolve optional global baseline users DataFrame from argument or Streamlit session_state."""
+    if isinstance(global_users_df, pd.DataFrame):
+        return global_users_df
+    try:
+        cand = st.session_state.get("tab2_df_users")
+        if isinstance(cand, pd.DataFrame) and not cand.empty:
+            return cand
+    except Exception:
+        pass
+    return None
+
+
+def load_no_relationships_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | set[str] | None = None,
+    include_teammate_peers: bool = False,
+    max_peers_per_employee: int = 5,
+    spreadsheet_id: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    gc=None,
+) -> dict:
+    """Admin-gated lookup of Supervisor, Subordinates, and optional Teammate Peers for NO_RELATIONSHIPS."""
+    require_admin(role, "Preview Resolve NO_RELATIONSHIPS")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+    return find_no_relationships_candidates(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_ids=employee_ids,
+        include_teammate_peers=bool(include_teammate_peers),
+        max_peers_per_employee=int(max_peers_per_employee),
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+        global_users_df=_resolve_session_global_users_df(global_users_df),
+        not_working_ids=_extract_snapshot_not_working_ids(snapshot),
+    )
+
+
+def execute_no_relationships_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized append of NO_RELATIONSHIPS Supervisor/Subordinate/Peer rows and refresh snapshot."""
+    require_admin(role, "Resolve NO_RELATIONSHIPS")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    add_result = add_no_relationships_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        rows_to_add=rows_to_add,
+        expected_fingerprint=expected_fingerprint,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+        global_users_df=_resolve_session_global_users_df(global_users_df),
+        not_working_ids=_extract_snapshot_not_working_ids(snapshot),
+    )
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "added_but_persistence_failed",
+            "add": add_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "added_but_refresh_failed",
+            "add": add_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "added",
+        "add": add_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def _resolve_team_spreadsheet_id_lenient(
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+) -> str:
+    """Resolve Spreadsheet ID from snapshot or registry, returning '' if none exists."""
+    try:
+        return _resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    except ValueError:
+        try:
+            reg = load_spreadsheet_registry()
+            entry = reg.get(str(team_name).strip(), {}) if isinstance(reg, dict) else {}
+            return str(entry.get("spreadsheet_id", "")).strip() if isinstance(entry, dict) else ""
+        except Exception:
+            return ""
+
+
+def load_team_header_or_delete_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Admin-gated inspection of team spreadsheet headers and relationship record count."""
+    require_admin(role, "Preview Team Header Repair or Deletion")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = _resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    preview = inspect_team_sheet_header_and_records(client, resolved_sid)
+    if not preview["accessible"]:
+        try:
+            discovered = discover_team_spreadsheets(client, retry_forever=False)
+            for item in discovered:
+                if str(item.get("team_name", "")).strip().lower() == clean_team.lower():
+                    alt_sid = str(item.get("spreadsheet_id", "")).strip()
+                    if alt_sid and alt_sid != resolved_sid:
+                        alt_preview = inspect_team_sheet_header_and_records(client, alt_sid)
+                        if alt_preview["accessible"]:
+                            alt_preview["discovered_replacement_sid"] = alt_sid
+                            return alt_preview
+        except Exception:
+            pass
+    return preview
+
+
+def execute_team_header_repair_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+) -> dict:
+    """Execute Admin-authorized header creation/restoration and refresh the team snapshot."""
+    require_admin(role, "Add or Restore Team Headers")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = _resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    if not resolved_sid:
+        raise ValueError(f"Could not resolve Spreadsheet ID for team '{clean_team}'.")
+    client = gc or get_authenticated_gspread_client()
+
+    repair_result = repair_team_sheet_headers(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        expected_fingerprint=expected_fingerprint,
+    )
+
+    try:
+        reg = load_spreadsheet_registry()
+        if isinstance(reg, dict) and clean_team in reg and isinstance(reg[clean_team], dict):
+            if str(reg[clean_team].get("spreadsheet_id", "")).strip() != resolved_sid:
+                reg[clean_team]["spreadsheet_id"] = resolved_sid
+                save_spreadsheet_registry(reg)
+    except Exception:
+        pass
+
+    try:
+        rescan_result = rescan_single_team_into_snapshot(
+            snapshot=snapshot,
+            team_name=clean_team,
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "repaired_but_persistence_failed",
+            "repair": repair_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "repaired_but_refresh_failed",
+            "repair": repair_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "repaired",
+        "repair": repair_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def execute_delete_empty_team_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    trash_in_drive: bool = True,
+    registry_path=None,
+    reports_dir=None,
+    gc=None,
+) -> dict:
+    """Verify master_evaluations has 0 records, optionally trash sheet, and remove team from registry & snapshot."""
+    from src.config import MONITORING_REPORTS_DIR as _DEFAULT_MON_DIR
+
+    require_admin(role, "Delete Empty Team")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = _resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    client = gc or get_authenticated_gspread_client()
+
+    trash_result = trash_empty_team_spreadsheet(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        expected_fingerprint=expected_fingerprint,
+        trash_in_drive=trash_in_drive,
+    )
+
+    eff_reports_dir = _DEFAULT_MON_DIR if reports_dir is None else reports_dir
+    try:
+        remove_result = remove_team_from_registry_and_snapshot(
+            snapshot=snapshot,
+            team_name=clean_team,
+            spreadsheet_id=resolved_sid,
+            registry_path=registry_path,
+            reports_dir=eff_reports_dir,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "deleted_but_persistence_failed",
+            "trash": trash_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "deleted_but_refresh_failed",
+            "trash": trash_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "deleted",
+        "trash": trash_result,
+        "removal": remove_result,
+        "snapshot": remove_result["snapshot"],
+    }
+
+
 @st.dialog("Publish Monitoring Snapshot to Google Sheets", width="large")
 def _open_publish_dialog(
     role: str,
@@ -1797,6 +2094,31 @@ def _render_detail_panel_fragment(
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
+                    no_rel_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "NO_RELATIONSHIPS"
+                    ]
+                    if not no_rel_issues.empty:
+                        _render_no_relationships_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            no_rel_issues=no_rel_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    sheet_hdr_issues = filtered_issues[
+                        filtered_issues["Issue Type"]
+                        .astype(str)
+                        .str.strip()
+                        .isin({"INACCESSIBLE_SPREADSHEET", "INVALID_HEADER", "NO_RELATIONSHIPS"})
+                    ]
+                    if not sheet_hdr_issues.empty:
+                        _render_team_header_or_delete_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            sheet_hdr_issues=sheet_hdr_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
 
         with tab_s:
             if scoped_sync.empty:
@@ -2297,6 +2619,18 @@ def render_monitor_tab(
         st.warning(st.session_state["last_missing_sup_warning"])
     if st.session_state.get("last_missing_sup_error"):
         st.error(st.session_state["last_missing_sup_error"])
+    if st.session_state.get("last_team_hdr_del_feedback"):
+        st.success(st.session_state["last_team_hdr_del_feedback"])
+    if st.session_state.get("last_team_hdr_del_warning"):
+        st.warning(st.session_state["last_team_hdr_del_warning"])
+    if st.session_state.get("last_team_hdr_del_error"):
+        st.error(st.session_state["last_team_hdr_del_error"])
+    if st.session_state.get("last_no_rel_feedback"):
+        st.success(st.session_state["last_no_rel_feedback"])
+    if st.session_state.get("last_no_rel_warning"):
+        st.warning(st.session_state["last_no_rel_warning"])
+    if st.session_state.get("last_no_rel_error"):
+        st.error(st.session_state["last_no_rel_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -4161,5 +4495,561 @@ def _render_missing_supervisor_resolution_panel(
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
                 st.rerun()
+
+
+def _render_team_header_or_delete_panel(
+    role: str,
+    snapshot: dict,
+    sheet_hdr_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action for INACCESSIBLE_SPREADSHEET / INVALID_HEADER / empty NO_RELATIONSHIPS teams."""
+    if role != "admin":
+        return
+
+    issue_types_present = {
+        str(v).strip() for v in sheet_hdr_issues["Issue Type"].tolist() if str(v).strip()
+    }
+    auto_expand = bool(issue_types_present & {"INACCESSIBLE_SPREADSHEET", "INVALID_HEADER"})
+
+    with st.expander(
+        f"Quick Action: Add Missing Headers or Delete Empty Team ({len(sheet_hdr_issues)})",
+        expanded=auto_expand,
+    ):
+        st.caption(
+            "Inspects the team's Google Sheet directly: **Add / Restore Standard Headers** on `team_member` & "
+            "`master_evaluations`, or **Delete / Remove Team** if `master_evaluations` has **0 relationship records** "
+            "(or the spreadsheet was removed from Google Drive)."
+        )
+        teams = sorted(
+            {
+                str(t).strip()
+                for t in sheet_hdr_issues["Team"].tolist()
+                if str(t).strip()
+            }
+        )
+        if not teams:
+            st.caption("No target teams found in current issue filter.")
+            return
+
+        if len(teams) == 1:
+            target_team = teams[0]
+            st.markdown(f"**Target Team:** `{target_team}`")
+        else:
+            target_team = st.selectbox(
+                "Target Team",
+                options=teams,
+                key="hdr_del_team_select",
+            )
+
+        sid_for_team = selected_sid if len(teams) == 1 and selected_sid else ""
+        resolved_sid_hint = _resolve_team_spreadsheet_id_lenient(snapshot, target_team, sid_for_team)
+
+        btn_c1, btn_c2 = st.columns([2, 1])
+        if btn_c1.button(
+            "Inspect Team Sheet & Preview Action",
+            key="hdr_del_preview_btn",
+            type="primary",
+            width="stretch",
+        ):
+            try:
+                with st.spinner(f"Inspecting `{target_team}` Google Sheet..."):
+                    prev = load_team_header_or_delete_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        spreadsheet_id=sid_for_team,
+                    )
+                st.session_state["team_hdr_del_preview_state"] = {
+                    "team_name": target_team,
+                    "preview": prev,
+                }
+                st.session_state.pop("last_team_hdr_del_error", None)
+            except Exception as error:
+                st.session_state.pop("team_hdr_del_preview_state", None)
+                _render_quick_action_error(
+                    f"Inspection failed ({type(error).__name__}): {error}",
+                    snapshot,
+                    target_team,
+                    resolved_sid_hint,
+                )
+                return
+
+        if resolved_sid_hint:
+            btn_c2.link_button(
+                "Open Google Sheet",
+                url=f"https://docs.google.com/spreadsheets/d/{resolved_sid_hint}",
+                width="stretch",
+            )
+
+        prev_state = st.session_state.get("team_hdr_del_preview_state")
+        if not isinstance(prev_state, dict) or prev_state.get("team_name") != target_team:
+            return
+
+        preview = prev_state["preview"]
+        eff_sid = str(preview.get("spreadsheet_id") or resolved_sid_hint or "").strip()
+        accessible = bool(preview.get("accessible"))
+        rel_cnt = int(preview.get("relation_record_count", 0) or 0)
+        tm_cnt = int(preview.get("team_member_record_count", 0) or 0)
+        me_missing = preview.get("me_missing_headers") or []
+        tm_missing = preview.get("tm_missing_headers") or []
+
+        render_kpi_strip([
+            {"label": "Drive Sheet Status", "value": "Accessible" if accessible else "Missing / Inaccessible"},
+            {"label": "Relation Records", "value": rel_cnt},
+            {"label": "Team Member Rows", "value": tm_cnt},
+            {
+                "label": "Recommended Action",
+                "value": "Delete Empty Team" if rel_cnt == 0 else "Add / Restore Headers",
+            },
+        ])
+
+        if not accessible:
+            st.warning(
+                f"Spreadsheet `{eff_sid or 'N/A'}` could not be opened in Google Drive "
+                f"(`{preview.get('access_error', 'missing')}`). "
+                "Because there are **0 accessible relationship records**, you can safely remove this stale team "
+                "from the registry and monitoring snapshot below."
+            )
+        else:
+            st.caption(
+                f"Spreadsheet: `{preview.get('spreadsheet_title') or eff_sid}` • "
+                f"Tabs found: `{preview.get('tab_titles')}` • "
+                f"`master_evaluations` missing headers: `{me_missing or 'None'}` • "
+                f"`team_member` missing headers: `{tm_missing or 'None'}`"
+            )
+
+        action_options: list[str] = []
+        if accessible:
+            action_options.append("Add / Restore Standard Headers")
+        if rel_cnt == 0:
+            action_options.append("Delete Team (0 Relationship Records)")
+
+        if not action_options:
+            st.info("No repair or deletion action is applicable for this team.")
+            return
+
+        default_idx = (
+            action_options.index("Delete Team (0 Relationship Records)")
+            if (rel_cnt == 0 and "Delete Team (0 Relationship Records)" in action_options)
+            else 0
+        )
+        chosen_action = st.radio(
+            "Select Resolution Action",
+            options=action_options,
+            index=default_idx,
+            horizontal=True,
+            key=f"hdr_del_action_radio_{preview['fingerprint'][:8]}",
+        )
+        if rel_cnt > 0:
+            st.info(
+                f"Team deletion is disabled because `master_evaluations` contains **{rel_cnt}** relationship record(s). "
+                "Use **Add / Restore Standard Headers** to repair the worksheet without losing data."
+            )
+
+        if chosen_action == "Add / Restore Standard Headers":
+            confirm_hdr = st.checkbox(
+                f"I confirm adding/restoring standard `team_member` and `master_evaluations` headers on `{target_team}`.",
+                key=f"hdr_del_confirm_add_{preview['fingerprint'][:8]}",
+            )
+            if st.button(
+                "Add Headers & Refresh Team",
+                type="primary",
+                disabled=not confirm_hdr,
+                key="hdr_del_apply_headers_btn",
+            ):
+                try:
+                    with st.spinner(f"Restoring headers on `{target_team}` and refreshing snapshot..."):
+                        outcome = execute_team_header_repair_resolution(
+                            role=role,
+                            snapshot=snapshot,
+                            team_name=target_team,
+                            expected_fingerprint=preview["fingerprint"],
+                            spreadsheet_id=eff_sid,
+                        )
+                except Exception as error:
+                    st.session_state["last_team_hdr_del_error"] = f"Header repair failed ({type(error).__name__}): {error}"
+                    _render_quick_action_error(
+                        st.session_state["last_team_hdr_del_error"],
+                        snapshot,
+                        target_team,
+                        eff_sid,
+                    )
+                    return
+
+                st.session_state.pop("team_hdr_del_preview_state", None)
+                st.session_state.pop("last_team_hdr_del_error", None)
+                actions_txt = "; ".join(outcome["repair"].get("repaired_actions") or ["Verified headers"])
+                if outcome["status"] == "repaired":
+                    st.session_state["last_team_hdr_del_feedback"] = (
+                        f"Repaired headers for `{target_team}` ({actions_txt}) and refreshed team snapshot."
+                    )
+                    st.session_state["_select_latest_snapshot"] = True
+                    cache_clear_cb()
+                    st.rerun()
+                else:
+                    st.session_state["last_team_hdr_del_warning"] = (
+                        f"Repaired headers for `{target_team}` ({actions_txt}), "
+                        f"but refreshing snapshot failed: {outcome.get('refresh_error')}."
+                    )
+                    st.rerun()
+        else:
+            trash_drive = True
+            if accessible and eff_sid:
+                trash_drive = st.checkbox(
+                    f"Also move empty Google Spreadsheet (`{eff_sid}`) to Google Drive Trash",
+                    value=True,
+                    key=f"hdr_del_trash_drive_chk_{preview['fingerprint'][:8]}",
+                )
+            confirm_del = st.checkbox(
+                (
+                    f"I confirm `master_evaluations` has 0 records and want to delete/remove team `{target_team}` "
+                    "from the team registry and monitoring snapshot."
+                ),
+                key=f"hdr_del_confirm_del_{preview['fingerprint'][:8]}",
+            )
+            if st.button(
+                "Delete Empty Team & Refresh Snapshot",
+                type="primary",
+                disabled=not confirm_del,
+                key="hdr_del_apply_delete_btn",
+            ):
+                try:
+                    with st.spinner(f"Removing empty team `{target_team}` and refreshing snapshot..."):
+                        outcome = execute_delete_empty_team_resolution(
+                            role=role,
+                            snapshot=snapshot,
+                            team_name=target_team,
+                            expected_fingerprint=preview["fingerprint"],
+                            spreadsheet_id=eff_sid,
+                            trash_in_drive=trash_drive,
+                        )
+                except Exception as error:
+                    st.session_state["last_team_hdr_del_error"] = f"Delete team failed ({type(error).__name__}): {error}"
+                    _render_quick_action_error(
+                        st.session_state["last_team_hdr_del_error"],
+                        snapshot,
+                        target_team,
+                        eff_sid,
+                    )
+                    return
+
+                st.session_state.pop("team_hdr_del_preview_state", None)
+                st.session_state.pop("last_team_hdr_del_error", None)
+                st.session_state.pop("tab2_registry", None)
+                tres = outcome["trash"]
+                drive_note = "moved empty spreadsheet to Drive Trash, " if tres.get("trashed_in_drive") else ""
+                if outcome["status"] == "deleted":
+                    st.session_state["last_team_hdr_del_feedback"] = (
+                        f"Deleted empty team `{target_team}` ({drive_note}unregistered from team registry, "
+                        "and refreshed monitoring snapshot)."
+                    )
+                    st.session_state["_select_latest_snapshot"] = True
+                    cache_clear_cb()
+                    st.rerun()
+                else:
+                    st.session_state["last_team_hdr_del_warning"] = (
+                        f"Processed deletion for `{target_team}`, "
+                        f"but refreshing snapshot failed: {outcome.get('refresh_error')}."
+                    )
+                    st.rerun()
+
+
+def _render_no_relationships_resolution_panel(
+    role: str,
+    snapshot: dict,
+    no_rel_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick action to resolve NO_RELATIONSHIPS via Supervisor, Subordinates & optional Teammate Peers."""
+    if role != "admin":
+        return
+
+    with st.expander(
+        f"Quick Action: Resolve NO_RELATIONSHIPS — Find Supervisor, Subordinates & Optional Teammate Peers ({len(no_rel_issues)})",
+        expanded=True,
+    ):
+        st.caption(
+            "Finds each employee's **Supervisor** (`team_member.user_supervisor_id`, baseline roster, or reverse "
+            "`Subordinate` row) and **Subordinates** (direct reports or reverse `Supervisor` rows), and **optionally** "
+            "adds working teammates from `team_member` as **Peer** evaluators."
+        )
+        teams = sorted(
+            {
+                str(t).strip()
+                for t in no_rel_issues["Team"].tolist()
+                if str(t).strip()
+            }
+        )
+        if not teams:
+            st.caption("No target teams found in current issue filter.")
+            return
+
+        if len(teams) == 1:
+            target_team = teams[0]
+            st.markdown(f"**Target Team:** `{target_team}`")
+        else:
+            target_team = st.selectbox(
+                "Target Team",
+                options=teams,
+                key="no_rel_team_select",
+            )
+
+        team_issue_rows = no_rel_issues[
+            no_rel_issues["Team"].astype(str).str.strip() == target_team
+        ]
+        team_emp_ids = sorted(
+            {
+                str(e).strip().upper()
+                for e in team_issue_rows["Employee ID"].tolist()
+                if str(e).strip()
+            }
+        )
+        selected_emps = st.multiselect(
+            "Target Employee(s) with NO_RELATIONSHIPS",
+            options=team_emp_ids,
+            default=team_emp_ids,
+            key=f"no_rel_emp_select_{target_team}",
+            help="Select which NO_RELATIONSHIPS employees in this team to resolve.",
+        )
+
+        opt_c1, opt_c2 = st.columns([1.6, 1], vertical_alignment="center")
+        include_peers = opt_c1.checkbox(
+            "Optionally add teammates as Peers",
+            value=False,
+            key="no_rel_include_peers_chk",
+            help=(
+                "When enabled, adds working teammates from team_member as Peer evaluators "
+                "(prioritizing reciprocal peers and teammates sharing the same supervisor)."
+            ),
+        )
+        max_peers = int(
+            opt_c2.number_input(
+                "Max Teammate Peers per Employee",
+                min_value=1,
+                max_value=15,
+                value=int(MIN_PEER_COUNT),
+                step=1,
+                disabled=not include_peers,
+                key="no_rel_max_peers_num",
+            )
+        )
+
+        sid_for_team = selected_sid if len(teams) == 1 and selected_sid else ""
+        resolved_sid_hint = _resolve_team_spreadsheet_id_lenient(snapshot, target_team, sid_for_team)
+
+        btn_c1, btn_c2 = st.columns([2, 1])
+        if btn_c1.button(
+            "Find Supervisor / Subordinates (& Optional Peers)",
+            key="no_rel_preview_btn",
+            type="primary",
+            disabled=(len(selected_emps) == 0),
+            width="stretch",
+        ):
+            try:
+                with st.spinner(f"Scanning `{target_team}` relationships & roster..."):
+                    prev = load_no_relationships_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_ids=selected_emps,
+                        include_teammate_peers=include_peers,
+                        max_peers_per_employee=max_peers,
+                        spreadsheet_id=sid_for_team,
+                    )
+                st.session_state["no_rel_preview_state"] = {
+                    "team_name": target_team,
+                    "employee_ids": list(selected_emps),
+                    "include_peers": bool(include_peers),
+                    "max_peers": int(max_peers),
+                    "preview": prev,
+                }
+                st.session_state.pop("last_no_rel_error", None)
+            except Exception as error:
+                st.session_state.pop("no_rel_preview_state", None)
+                _render_quick_action_error(
+                    f"Preview failed ({type(error).__name__}): {error}",
+                    snapshot,
+                    target_team,
+                    resolved_sid_hint,
+                )
+                return
+
+        if resolved_sid_hint:
+            btn_c2.link_button(
+                "Open Google Sheet",
+                url=f"https://docs.google.com/spreadsheets/d/{resolved_sid_hint}",
+                width="stretch",
+            )
+
+        prev_state = st.session_state.get("no_rel_preview_state")
+        if not isinstance(prev_state, dict) or prev_state.get("team_name") != target_team:
+            return
+
+        if (
+            bool(prev_state.get("include_peers")) != bool(include_peers)
+            or (include_peers and int(prev_state.get("max_peers", max_peers)) != int(max_peers))
+            or list(prev_state.get("employee_ids") or []) != list(selected_emps)
+        ):
+            st.info(
+                "Options or selected employees changed since the last lookup — click "
+                "**Find Supervisor / Subordinates (& Optional Peers)** to refresh candidate rows."
+            )
+
+        preview = prev_state["preview"]
+        rows = list(preview.get("rows") or [])
+        user_info = preview.get("user_info_by_uid") or {}
+        yr_default = str(snapshot.get("evaluation_year") or "")
+        rnd_default = str(snapshot.get("evaluation_round") or "")
+
+        render_kpi_strip([
+            {
+                "label": "Matched Employees",
+                "value": f"{preview.get('matched_employee_count', 0)} / {preview.get('target_employee_count', 0)}",
+            },
+            {"label": "Supervisor Rows", "value": int(preview.get("supervisor_count", 0))},
+            {"label": "Subordinate Rows", "value": int(preview.get("subordinate_count", 0))},
+            {"label": "Teammate Peer Rows", "value": int(preview.get("peer_count", 0))},
+        ])
+
+        matched_emp_set = {str(r.get("employee_user_id", "")).strip().upper() for r in rows}
+        unmatched_emps = [
+            e for e in (prev_state.get("employee_ids") or []) if e and e not in matched_emp_set
+        ]
+        table_records: list[dict] = [
+            {
+                "Include": True,
+                "Employee ID": r["employee_user_id"],
+                "Employee Name": r.get("employee_name", ""),
+                "Relationship Type": r.get("relationship_type", "Supervisor"),
+                "Evaluator ID": r.get("evaluator_user_id", ""),
+                "Evaluator Name": r.get("evaluator_name", ""),
+                "Source": r.get("source", ""),
+                "Year": r.get("year", yr_default),
+                "Round": r.get("round", rnd_default),
+            }
+            for r in rows
+        ]
+        for u_emp in unmatched_emps:
+            u_meta = user_info.get(u_emp) or {}
+            table_records.append({
+                "Include": True,
+                "Employee ID": u_emp,
+                "Employee Name": u_meta.get("name", ""),
+                "Relationship Type": "Supervisor",
+                "Evaluator ID": "",
+                "Evaluator Name": "",
+                "Source": "Manual entry (no auto-match found)",
+                "Year": yr_default,
+                "Round": rnd_default,
+            })
+
+        if not table_records:
+            st.warning(
+                f"No Supervisor, Subordinate, or Teammate Peer candidates were found for `{target_team}`. "
+                "Try enabling **Optionally add teammates as Peers** or enter relationships in the Google Sheet."
+            )
+            return
+
+        if unmatched_emps:
+            st.caption(
+                f"Note: `{len(unmatched_emps)}` employee(s) had no automatic Supervisor/Subordinate match "
+                f"({', '.join(f'`{e}`' for e in unmatched_emps[:6])}). "
+                "You can type an `Evaluator ID` directly in the table below or enable **Optionally add teammates as Peers**."
+            )
+
+        preview_table = pd.DataFrame(table_records)
+        editor_suffix = (
+            f"{preview['fingerprint'][:8]}_"
+            f"{int(bool(prev_state.get('include_peers')))}_"
+            f"{int(prev_state.get('max_peers', 0))}_"
+            f"{len(table_records)}"
+        )
+        edited_df = st.data_editor(
+            preview_table,
+            width="stretch",
+            hide_index=True,
+            disabled=["Employee ID", "Employee Name", "Evaluator Name", "Source", "Year", "Round"],
+            column_config={
+                "Include": st.column_config.CheckboxColumn("Include", default=True),
+                "Relationship Type": st.column_config.SelectboxColumn(
+                    "Relationship Type",
+                    options=["Supervisor", "Subordinate", "Peer"],
+                    required=True,
+                ),
+                "Evaluator ID": st.column_config.TextColumn("Evaluator ID"),
+            },
+            key=f"no_rel_editor_{editor_suffix}",
+        )
+
+        rows_to_add = [
+            {
+                "employee_user_id": str(erow["Employee ID"]).strip(),
+                "evaluator_user_id": str(erow["Evaluator ID"]).strip(),
+                "relationship_type": str(erow["Relationship Type"]).strip(),
+                "year": str(erow["Year"]).strip(),
+                "round": str(erow["Round"]).strip(),
+            }
+            for _, erow in edited_df.iterrows()
+            if bool(erow.get("Include", False))
+            and str(erow.get("Employee ID", "") or "").strip()
+            and str(erow.get("Evaluator ID", "") or "").strip()
+        ]
+
+        confirm_add = st.checkbox(
+            f"I confirm adding {len(rows_to_add)} relationship row(s) to `{target_team}` (`master_evaluations`).",
+            disabled=(len(rows_to_add) == 0),
+            key=f"no_rel_confirm_chk_{editor_suffix}",
+        )
+        if st.button(
+            "Add Selected Relationship Row(s) & Refresh Team",
+            type="primary",
+            disabled=(not confirm_add or len(rows_to_add) == 0),
+            key="no_rel_apply_btn",
+        ):
+            try:
+                with st.spinner(
+                    f"Adding {len(rows_to_add)} relationship row(s) to '{target_team}' and refreshing team snapshot..."
+                ):
+                    outcome = execute_no_relationships_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        rows_to_add=rows_to_add,
+                        expected_fingerprint=preview["fingerprint"],
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["last_no_rel_error"] = (
+                    f"Add failed ({type(error).__name__}): {error}"
+                )
+                _render_quick_action_error(
+                    st.session_state["last_no_rel_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("no_rel_preview_state", None)
+            st.session_state.pop("last_no_rel_error", None)
+            ares = outcome["add"]
+            if outcome["status"] == "added":
+                st.session_state["last_no_rel_feedback"] = (
+                    f"Added {ares['added_count']} relationship row(s) "
+                    f"in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_no_rel_warning"] = (
+                    f"Added {ares['added_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
 
 

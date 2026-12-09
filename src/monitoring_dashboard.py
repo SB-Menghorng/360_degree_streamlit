@@ -1138,3 +1138,162 @@ def rescan_single_team_into_snapshot(
         "local_paths": local_paths,
         "team_issues_count": len(team_reports["issue_details"]),
     }
+
+
+def remove_team_from_registry_and_snapshot(
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+    registry_path: Path | None = None,
+    reports_dir: Path | None = MONITORING_REPORTS_DIR,
+) -> dict:
+    """Unregister an empty/deleted team from team_spreadsheets.json and remove it from the monitoring snapshot."""
+    from datetime import datetime, timezone
+    import secrets
+    from src.config import REGISTRY_JSON_FILE
+    from src.registry import save_spreadsheet_registry
+
+    if snapshot is None or "reports" not in snapshot:
+        raise TeamRescanError("Cannot remove team: no monitoring snapshot is loaded.")
+
+    target_team, target_sid, _, _ = _resolve_target_team_from_snapshot(
+        snapshot=snapshot,
+        team_name=team_name,
+        spreadsheet_id=spreadsheet_id,
+    )
+    if not target_team:
+        raise TeamRescanError("Cannot remove team: team_name is required.")
+
+    reg_file = registry_path if registry_path is not None else REGISTRY_JSON_FILE
+    removed_registry_keys: list[str] = []
+    if reg_file.exists():
+        reg = load_spreadsheet_registry(reg_file)
+        if isinstance(reg, dict) and reg:
+            new_reg: dict = {}
+            for k, val in reg.items():
+                entry_sid = str(val.get("spreadsheet_id", "")).strip() if isinstance(val, dict) else ""
+                if str(k).strip() == target_team or (target_sid and entry_sid == target_sid):
+                    removed_registry_keys.append(str(k))
+                else:
+                    new_reg[k] = val
+            if removed_registry_keys:
+                save_spreadsheet_registry(new_reg, reg_file)
+
+    orig_reports = snapshot["reports"]
+    orig_tracker = orig_reports.get("project_tracker", pd.DataFrame(columns=PROJECT_TRACKER_COLUMNS)).copy()
+    kept_tracker = _filter_out_target_team_rows(
+        orig_tracker,
+        target_sid=target_sid,
+        target_team=target_team,
+        team_col="Team Name",
+    ).reset_index(drop=True)
+    pct_col_letter = _excel_col_letter(PROJECT_TRACKER_COLUMNS.index("Progress Percentage"))
+    if not kept_tracker.empty:
+        kept_tracker["Progress Bar"] = [
+            build_progress_bar_formula(row_num, pct_col_letter)
+            for row_num in range(2, len(kept_tracker) + 2)
+        ]
+
+    orig_members = orig_reports.get("member_progress", pd.DataFrame(columns=MEMBER_PROGRESS_COLUMNS)).copy()
+    kept_members = _filter_out_target_team_rows(
+        orig_members,
+        target_sid="",
+        target_team=target_team,
+        team_col="Team",
+    ).reset_index(drop=True)
+
+    orig_issues = orig_reports.get("issue_details", pd.DataFrame(columns=ISSUE_DETAILS_COLUMNS)).copy()
+    kept_issues = _filter_out_target_team_rows(
+        orig_issues,
+        target_sid="",
+        target_team=target_team,
+        team_col="Team",
+    ).reset_index(drop=True)
+
+    orig_sync = orig_reports.get("team_member_sync", pd.DataFrame(columns=SYNC_REPORT_COLUMNS)).copy()
+    kept_sync = _filter_out_target_team_rows(
+        orig_sync,
+        target_sid=target_sid,
+        target_team=target_team,
+        team_col="Team",
+    ).reset_index(drop=True)
+
+    now_utc = datetime.now(timezone.utc)
+    ts_slug = now_utc.strftime("%Y%m%d_%H%M%S")
+    new_exec_ts = now_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    new_run_id = f"MON_{ts_slug}_{secrets.token_hex(3).upper()}"
+    eval_year = str(snapshot.get("evaluation_year") or DEFAULT_EVALUATION_YEAR)
+    eval_round = int(snapshot.get("evaluation_round") or DEFAULT_EVALUATION_ROUND)
+
+    merged_summary = _recompute_monitoring_summary(
+        run_id=new_run_id,
+        execution_timestamp=new_exec_ts,
+        evaluation_year=eval_year,
+        evaluation_round=eval_round,
+        df_tracker=kept_tracker,
+        df_sync=kept_sync,
+        df_issues=kept_issues,
+    )
+    merged_history = pd.DataFrame([merged_summary], columns=MONITORING_RUN_HISTORY_COLUMNS)
+    merged_reports = {
+        "project_tracker": kept_tracker,
+        "member_progress": kept_members,
+        "issue_details": kept_issues,
+        "team_member_sync": kept_sync,
+        "run_history": merged_history,
+    }
+    merged_monitoring_result = {
+        "run_id": new_run_id,
+        "execution_timestamp": new_exec_ts,
+        "timestamp_slug": ts_slug,
+        "evaluation_year": eval_year,
+        "evaluation_round": eval_round,
+        "reports": merged_reports,
+        "summary": merged_summary,
+    }
+
+    updated_snapshot = {
+        "run_id": new_run_id,
+        "execution_timestamp": new_exec_ts,
+        "evaluation_year": eval_year,
+        "evaluation_round": str(eval_round),
+        "summary": merged_summary,
+        "summary_path": snapshot.get("summary_path"),
+        "source": snapshot.get("source", "local"),
+        "reports": merged_reports,
+        "project_tracker_display": _build_project_tracker_display(kept_tracker),
+        "run_history_all": (
+            _load_aggregated_run_history(reports_dir, merged_history)
+            if reports_dir is not None
+            else merged_history
+        ),
+    }
+
+    local_paths = None
+    if reports_dir is not None:
+        try:
+            local_paths = save_monitoring_reports_locally(
+                monitoring_result=merged_monitoring_result,
+                reports_dir=reports_dir,
+            )
+            if "summary" in local_paths:
+                updated_snapshot["summary_path"] = local_paths["summary"]
+                updated_snapshot["run_history_all"] = _load_aggregated_run_history(
+                    reports_dir, merged_history
+                )
+        except Exception as error:
+            raise SnapshotPersistenceError(
+                f"Team '{target_team}' was removed, but saving the updated snapshot failed "
+                f"({type(error).__name__}): {error}",
+                updated_snapshot=updated_snapshot,
+                original_error=error,
+            ) from error
+
+    return {
+        "snapshot": updated_snapshot,
+        "team_name": target_team,
+        "spreadsheet_id": target_sid,
+        "removed_from_registry": bool(removed_registry_keys),
+        "removed_registry_keys": removed_registry_keys,
+        "local_paths": local_paths,
+    }

@@ -3738,3 +3738,964 @@ def add_missing_supervisor_rows(
 _VALID_RELATIONSHIP_TYPES = ("Peer", "Supervisor", "Subordinate")
 
 
+def _assert_not_protected_system_spreadsheet(spreadsheet_id: str) -> None:
+    """Prevent destructive team-level actions from ever targeting core system spreadsheets."""
+    from src.config import (
+        ACCOUNT_SPREADSHEET_ID,
+        CHECKPOINT_SPREADSHEET_ID,
+        COLLECTED_CACHE_SPREADSHEET_ID,
+        EXPORT_TARGET_SPREADSHEET_ID,
+        FINAL_MASTER_SPREADSHEET_ID,
+        REPORT_SPREADSHEET_ID,
+        SOURCE_SPREADSHEET_ID,
+        TARGET_SPREADSHEET_ID,
+        TEMPLATE_SPREADSHEET_ID,
+    )
+
+    sid = str(spreadsheet_id or "").strip()
+    protected = {
+        str(x).strip()
+        for x in (
+            FINAL_MASTER_SPREADSHEET_ID,
+            TARGET_SPREADSHEET_ID,
+            EXPORT_TARGET_SPREADSHEET_ID,
+            CHECKPOINT_SPREADSHEET_ID,
+            REPORT_SPREADSHEET_ID,
+            ACCOUNT_SPREADSHEET_ID,
+            COLLECTED_CACHE_SPREADSHEET_ID,
+            SOURCE_SPREADSHEET_ID,
+            TEMPLATE_SPREADSHEET_ID,
+        )
+        if str(x or "").strip()
+    }
+    if sid and sid in protected:
+        raise PermissionError(
+            f"Spreadsheet '{sid}' is a protected system spreadsheet and cannot be modified or trashed as a team sheet."
+        )
+
+
+def _count_non_empty_evaluation_records(values: list[list[str]]) -> tuple[int, list[str], bool]:
+    """Return (record_count, missing_eval_headers, row1_is_data) for raw master_evaluations values."""
+    from src.account_data import validate_employee_id
+    from src.config import EVALUATION_COLUMNS
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    if not values:
+        return 0, list(EVALUATION_COLUMNS), False
+
+    row1 = [str(c).strip() for c in values[0]]
+    eval_set = set(EVALUATION_COLUMNS)
+    overlap = [c for c in row1 if c in eval_set]
+    missing_headers = [c for c in EVALUATION_COLUMNS if c not in set(row1)]
+
+    row1_is_data = False
+    if not overlap and any(row1):
+        first_cell = row1[0] if len(row1) > 0 else ""
+        fifth_cell = row1[4] if len(row1) > 4 else ""
+        _, err1 = validate_employee_id(first_cell) if first_cell else (None, "empty")
+        _, err5 = validate_employee_id(fifth_cell) if fifth_cell else (None, "empty")
+        if err1 is None or err5 is None:
+            row1_is_data = True
+
+    data_rows = values if row1_is_data else values[1:]
+    col_idx_emp = row1.index("employee_user_id") if "employee_user_id" in row1 else 0
+    col_idx_eval = row1.index("evaluator_user_id") if "evaluator_user_id" in row1 else (4 if len(EVALUATION_COLUMNS) > 4 else 1)
+
+    record_count = 0
+    for raw_row in data_rows:
+        if not any(str(cell).strip() for cell in raw_row):
+            continue
+        emp_val = str(raw_row[col_idx_emp]).strip() if col_idx_emp < len(raw_row) else ""
+        eval_val = str(raw_row[col_idx_eval]).strip() if col_idx_eval < len(raw_row) else ""
+        probe = {"employee_user_id": emp_val, "evaluator_user_id": eval_val}
+        if is_template_or_empty_evaluation_row(probe):
+            continue
+        record_count += 1
+
+    return record_count, missing_headers, row1_is_data
+
+
+def _count_non_empty_team_member_records(values: list[list[str]]) -> tuple[int, list[str], bool]:
+    """Return (record_count, missing_required_tm_headers, row1_is_data) for raw team_member values."""
+    from src.account_data import validate_employee_id
+    from src.config import STANDARDIZED_USER_COLUMNS
+
+    req_tm = ("user_id", "user_eng_name", "club", "team")
+    if not values:
+        return 0, list(req_tm), False
+
+    row1 = [str(c).strip() for c in values[0]]
+    overlap = [c for c in row1 if c in set(STANDARDIZED_USER_COLUMNS)]
+    missing_req = [c for c in req_tm if c not in set(row1)]
+
+    row1_is_data = False
+    if not overlap and any(row1):
+        first_cell = row1[0]
+        _, err1 = validate_employee_id(first_cell) if first_cell else (None, "empty")
+        if err1 is None:
+            row1_is_data = True
+
+    data_rows = values if row1_is_data else values[1:]
+    uid_idx = row1.index("user_id") if "user_id" in row1 else 0
+    cnt = 0
+    for raw_row in data_rows:
+        uid_val = str(raw_row[uid_idx]).strip() if uid_idx < len(raw_row) else ""
+        if uid_val and uid_val.lower() not in {"user_id", "example", "sample", "template"}:
+            cnt += 1
+    return cnt, missing_req, row1_is_data
+
+
+def inspect_team_sheet_header_and_records(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    max_retries: int = 3,
+) -> dict:
+    """Inspect a team spreadsheet's accessibility, required headers, and relationship record count."""
+    import hashlib
+    import json
+    from src.config import EVALUATION_COLUMNS
+
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        fp_empty = hashlib.sha256(b"missing_sid").hexdigest()
+        return {
+            "spreadsheet_id": "",
+            "accessible": False,
+            "spreadsheet_title": "",
+            "access_error": "Spreadsheet ID is blank.",
+            "tab_titles": [],
+            "me_exists": False,
+            "tm_exists": False,
+            "me_missing_headers": list(EVALUATION_COLUMNS),
+            "tm_missing_headers": ["user_id", "user_eng_name", "club", "team"],
+            "me_row1_is_data": False,
+            "tm_row1_is_data": False,
+            "relation_record_count": 0,
+            "team_member_record_count": 0,
+            "can_add_headers": False,
+            "can_delete_team": True,
+            "recommended_action": "delete_team",
+            "fingerprint": fp_empty,
+        }
+
+    try:
+        sh = call_with_429_retry(
+            gc.open_by_key,
+            sid,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"inspect team spreadsheet ({sid})",
+        )
+        worksheets = call_with_429_retry(
+            sh.worksheets,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"list worksheets ({sid})",
+        )
+    except Exception as exc:
+        fp_payload = json.dumps({"sid": sid, "accessible": False}, sort_keys=True)
+        return {
+            "spreadsheet_id": sid,
+            "accessible": False,
+            "spreadsheet_title": "",
+            "access_error": f"{type(exc).__name__}: {exc}",
+            "tab_titles": [],
+            "me_exists": False,
+            "tm_exists": False,
+            "me_missing_headers": list(EVALUATION_COLUMNS),
+            "tm_missing_headers": ["user_id", "user_eng_name", "club", "team"],
+            "me_row1_is_data": False,
+            "tm_row1_is_data": False,
+            "relation_record_count": 0,
+            "team_member_record_count": 0,
+            "can_add_headers": False,
+            "can_delete_team": True,
+            "recommended_action": "delete_team",
+            "fingerprint": hashlib.sha256(fp_payload.encode("utf-8")).hexdigest(),
+        }
+
+    ws_by_title = {ws.title: ws for ws in worksheets}
+    tab_titles = list(ws_by_title.keys())
+    me_exists = "master_evaluations" in ws_by_title
+    tm_exists = "team_member" in ws_by_title
+
+    me_values: list[list[str]] = []
+    if me_exists:
+        me_values = call_with_429_retry(
+            ws_by_title["master_evaluations"].get_all_values,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"read master_evaluations ({sid})",
+        ) or []
+    tm_values: list[list[str]] = []
+    if tm_exists:
+        tm_values = call_with_429_retry(
+            ws_by_title["team_member"].get_all_values,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"read team_member ({sid})",
+        ) or []
+
+    rel_count, me_missing, me_row1_is_data = _count_non_empty_evaluation_records(me_values)
+    tm_count, tm_missing, tm_row1_is_data = _count_non_empty_team_member_records(tm_values)
+
+    fp_payload = json.dumps(
+        {
+            "sid": sid,
+            "accessible": True,
+            "tabs": sorted(tab_titles),
+            "me_r1": me_values[0] if me_values else [],
+            "tm_r1": tm_values[0] if tm_values else [],
+            "rel_count": rel_count,
+            "tm_count": tm_count,
+        },
+        sort_keys=True,
+    )
+    can_delete = rel_count == 0
+    recommended = "delete_team" if rel_count == 0 else "add_headers"
+
+    return {
+        "spreadsheet_id": sid,
+        "accessible": True,
+        "spreadsheet_title": str(getattr(sh, "title", "") or ""),
+        "access_error": "",
+        "tab_titles": tab_titles,
+        "me_exists": me_exists,
+        "tm_exists": tm_exists,
+        "me_missing_headers": me_missing,
+        "tm_missing_headers": tm_missing,
+        "me_row1_is_data": me_row1_is_data,
+        "tm_row1_is_data": tm_row1_is_data,
+        "relation_record_count": rel_count,
+        "team_member_record_count": tm_count,
+        "can_add_headers": True,
+        "can_delete_team": can_delete,
+        "recommended_action": recommended,
+        "fingerprint": hashlib.sha256(fp_payload.encode("utf-8")).hexdigest(),
+    }
+
+
+def repair_team_sheet_headers(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    expected_fingerprint: str,
+    max_retries: int = 3,
+) -> dict:
+    """Non-destructively create or restore canonical headers on team_member and master_evaluations."""
+    from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("Spreadsheet ID is required to add or restore headers.")
+    _assert_not_protected_system_spreadsheet(sid)
+
+    current = inspect_team_sheet_header_and_records(gc, sid, max_retries=max_retries)
+    if not current["accessible"]:
+        raise RuntimeError(
+            f"Cannot add headers because spreadsheet '{sid}' is inaccessible: {current['access_error']}"
+        )
+    if current["fingerprint"] != expected_fingerprint:
+        raise RuntimeError(
+            "Team spreadsheet changed since preview (stale preview). Please re-inspect before applying headers."
+        )
+
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        sid,
+        max_retries=max_retries,
+        retry_forever=False,
+        context=f"open team spreadsheet for header repair ({sid})",
+    )
+    ws_by_title = {
+        ws.title: ws
+        for ws in call_with_429_retry(
+            sh.worksheets,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"list worksheets for header repair ({sid})",
+        )
+    }
+
+    repaired_actions: list[str] = []
+
+    def _repair_single_tab(tab_name: str, canonical_cols: list[str], missing_cols: list[str], row1_is_data: bool) -> None:
+        if tab_name not in ws_by_title:
+            ws_new = call_with_429_retry(
+                sh.add_worksheet,
+                title=tab_name,
+                rows=60,
+                cols=max(len(canonical_cols), 12),
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"create missing worksheet '{tab_name}' ({sid})",
+            )
+            call_with_429_retry(
+                ws_new.update,
+                values=[list(canonical_cols)],
+                range_name="A1",
+                value_input_option="RAW",
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"write headers to new '{tab_name}' ({sid})",
+            )
+            repaired_actions.append(f"Created '{tab_name}' with standard headers")
+            return
+
+        if not missing_cols:
+            return
+
+        ws = ws_by_title[tab_name]
+        vals = call_with_429_retry(
+            ws.get_all_values,
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"read '{tab_name}' before header repair ({sid})",
+        ) or []
+        row1 = [str(c).strip() for c in vals[0]] if vals else []
+
+        if not vals or not any(row1):
+            if getattr(ws, "col_count", len(canonical_cols)) < len(canonical_cols):
+                call_with_429_retry(
+                    ws.resize,
+                    rows=max(getattr(ws, "row_count", 60), 60),
+                    cols=len(canonical_cols),
+                    max_retries=max_retries,
+                    retry_forever=False,
+                    context=f"resize '{tab_name}' columns ({sid})",
+                )
+            call_with_429_retry(
+                ws.update,
+                values=[list(canonical_cols)],
+                range_name="A1",
+                value_input_option="RAW",
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"populate Row 1 headers in '{tab_name}' ({sid})",
+            )
+            repaired_actions.append(f"Added standard Row 1 headers to '{tab_name}'")
+        elif row1_is_data:
+            if getattr(ws, "col_count", len(canonical_cols)) < len(canonical_cols):
+                call_with_429_retry(
+                    ws.resize,
+                    rows=max(getattr(ws, "row_count", len(vals) + 10), len(vals) + 10),
+                    cols=len(canonical_cols),
+                    max_retries=max_retries,
+                    retry_forever=False,
+                    context=f"resize '{tab_name}' before inserting header row ({sid})",
+                )
+            call_with_429_retry(
+                ws.insert_row,
+                list(canonical_cols),
+                index=1,
+                value_input_option="RAW",
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"insert Row 1 headers above data in '{tab_name}' ({sid})",
+            )
+            repaired_actions.append(f"Inserted standard header row at Row 1 in '{tab_name}' (preserved existing data)")
+        else:
+            merged_headers = list(row1)
+            for col in canonical_cols:
+                if col not in set(merged_headers):
+                    merged_headers.append(col)
+            if getattr(ws, "col_count", len(merged_headers)) < len(merged_headers):
+                call_with_429_retry(
+                    ws.resize,
+                    rows=max(getattr(ws, "row_count", len(vals) + 10), len(vals) + 10),
+                    cols=len(merged_headers),
+                    max_retries=max_retries,
+                    retry_forever=False,
+                    context=f"expand '{tab_name}' columns for missing headers ({sid})",
+                )
+            call_with_429_retry(
+                ws.update,
+                values=[merged_headers],
+                range_name="A1",
+                value_input_option="RAW",
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"append missing headers in '{tab_name}' ({sid})",
+            )
+            repaired_actions.append(f"Restored missing header column(s) in '{tab_name}'")
+
+    _repair_single_tab(
+        "team_member",
+        list(STANDARDIZED_USER_COLUMNS),
+        current["tm_missing_headers"],
+        bool(current["tm_row1_is_data"]),
+    )
+    _repair_single_tab(
+        "master_evaluations",
+        list(EVALUATION_COLUMNS),
+        current["me_missing_headers"],
+        bool(current["me_row1_is_data"]),
+    )
+
+    return {
+        "spreadsheet_id": sid,
+        "repaired_actions": repaired_actions,
+        "relation_record_count": current["relation_record_count"],
+    }
+
+
+def trash_empty_team_spreadsheet(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    expected_fingerprint: str,
+    trash_in_drive: bool = True,
+    max_retries: int = 3,
+) -> dict:
+    """Verify master_evaluations has 0 relationship records and optionally move the spreadsheet to Drive Trash."""
+    sid = str(spreadsheet_id or "").strip()
+    if sid:
+        _assert_not_protected_system_spreadsheet(sid)
+
+    current = inspect_team_sheet_header_and_records(gc, sid, max_retries=max_retries)
+    if current["fingerprint"] != expected_fingerprint:
+        raise RuntimeError(
+            "Team spreadsheet changed since preview (stale preview). Please re-inspect before deleting."
+        )
+    if current["accessible"] and current["relation_record_count"] > 0:
+        raise ValueError(
+            f"Refusing to delete team spreadsheet '{sid}': master_evaluations contains "
+            f"{current['relation_record_count']} relationship record(s)."
+        )
+
+    trashed_in_drive = False
+    if trash_in_drive and sid and current["accessible"]:
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "patch",
+            f"https://www.googleapis.com/drive/v3/files/{sid}",
+            json={"trashed": True},
+            max_retries=max_retries,
+            retry_forever=False,
+            context=f"move empty team spreadsheet to Drive trash ({sid})",
+        )
+        if hasattr(resp, "raise_for_status"):
+            resp.raise_for_status()
+        trashed_in_drive = True
+
+    return {
+        "spreadsheet_id": sid,
+        "was_accessible": current["accessible"],
+        "trashed_in_drive": trashed_in_drive,
+        "relation_record_count": 0,
+    }
+
+
+_NON_WORKING_ROSTER_STATUSES = {
+    "resigned",
+    "not working",
+    "not_working",
+    "not-working",
+    "inactive",
+    "terminated",
+    "left",
+}
+
+
+def find_no_relationships_candidates(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_ids: list[str] | set[str] | None = None,
+    include_teammate_peers: bool = False,
+    max_peers_per_employee: int = 5,
+    default_year: str = "",
+    default_round: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    not_working_ids: set[str] | None = None,
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Discover Supervisor, Subordinate, and optional Teammate Peer candidates for NO_RELATIONSHIPS employees."""
+    import hashlib
+    import json
+    from src.collection_monitoring import normalize_relationship_type
+    from src.team_collection import is_template_or_empty_evaluation_row
+
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    def _read_tab(tab: str) -> list[list]:
+        rng = f"'{tab}'!A:ZZ"
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{rng}",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{tab}' for NO_RELATIONSHIPS lookup ({sid})",
+        )
+        resp.raise_for_status()
+        return resp.json().get("values", [])
+
+    blocked_ids = {
+        _normalize_roster_user_id(x)
+        for x in (not_working_ids or set())
+        if str(x).strip()
+    }
+    blocked_ids.discard("")
+
+    global_info_by_uid: dict[str, dict[str, str]] = {}
+    global_sup_by_uid: dict[str, str] = {}
+    if global_users_df is not None and not global_users_df.empty and "user_id" in global_users_df.columns:
+        for _, urow in global_users_df.iterrows():
+            uid = _normalize_roster_user_id(str(urow.get("user_id", "")))
+            if not uid:
+                continue
+            st_low = str(urow.get("status", "working") or "working").strip().lower()
+            if st_low in _NON_WORKING_ROSTER_STATUSES:
+                blocked_ids.add(uid)
+                continue
+            global_info_by_uid[uid] = {
+                "name": str(urow.get("user_eng_name") or urow.get("user_kh_name") or "").strip(),
+                "club": str(urow.get("club", "") or "").strip(),
+                "team": str(urow.get("team", "") or "").strip(),
+            }
+            g_sup = _normalize_roster_user_id(str(urow.get("user_supervisor_id", "")))
+            if g_sup and g_sup != uid:
+                global_sup_by_uid[uid] = g_sup
+
+    tm_values = _read_tab(team_member_tab)
+    tm_hdr_idx, tm_headers = _detect_worksheet_header(
+        tm_values,
+        required_headers=("user_id",),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=team_member_tab,
+    )
+    tm_max_len = len(tm_headers)
+    tm_info_by_uid: dict[str, dict[str, str]] = {}
+    tm_sup_by_uid: dict[str, str] = {}
+    tm_working_order: list[str] = []
+
+    for raw_row in tm_values[tm_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (tm_max_len - len(raw_row)))[:tm_max_len]
+        rmap = {
+            tm_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(tm_max_len)
+            if tm_headers[idx]
+        }
+        uid = _normalize_roster_user_id(rmap.get("user_id", ""))
+        if not uid:
+            continue
+        st_low = str(rmap.get("status", "") or "").strip().lower()
+        if st_low in _NON_WORKING_ROSTER_STATUSES:
+            blocked_ids.add(uid)
+        tm_info_by_uid[uid] = {
+            "name": (
+                rmap.get("user_eng_name")
+                or rmap.get("user_name")
+                or rmap.get("user_kh_name")
+                or global_info_by_uid.get(uid, {}).get("name", "")
+            ),
+            "club": (
+                rmap.get("club")
+                or rmap.get("user_club")
+                or global_info_by_uid.get(uid, {}).get("club", "")
+            ),
+            "team": (
+                rmap.get("team")
+                or rmap.get("user_team")
+                or global_info_by_uid.get(uid, {}).get("team", "")
+            ),
+        }
+        sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
+        if sup and sup != uid:
+            tm_sup_by_uid[uid] = sup
+        if uid not in blocked_ids and uid not in tm_working_order:
+            tm_working_order.append(uid)
+
+    me_values = _read_tab(tab_name)
+    me_hdr_idx, me_headers = _detect_worksheet_header(
+        me_values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    me_max_len = len(me_headers)
+    has_status = "status" in me_headers
+    has_year = "year" in me_headers
+    yr_str = str(default_year or "").strip()
+    rnd_str = str(default_round or "").strip()
+
+    existing_active_tuples: set[tuple[str, str, str, str]] = set()
+    existing_active_sup_emps: set[str] = set()
+    reverse_sup_by_emp: dict[str, str] = {}
+    reverse_subs_by_emp: dict[str, list[str]] = {}
+    reciprocal_peers_by_emp: dict[str, list[str]] = {}
+    me_info_by_uid: dict[str, dict[str, str]] = {}
+
+    for raw_row in me_values[me_hdr_idx + 1 :]:
+        padded = (list(raw_row) + [""] * (me_max_len - len(raw_row)))[:me_max_len]
+        rmap = {
+            me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(me_max_len)
+            if me_headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(rmap):
+            continue
+        emp_id = _normalize_roster_user_id(rmap.get("employee_user_id", ""))
+        eval_id = _normalize_roster_user_id(rmap.get("evaluator_user_id", ""))
+        if emp_id and emp_id not in me_info_by_uid:
+            me_info_by_uid[emp_id] = {
+                "name": rmap.get("employee_name", ""),
+                "club": rmap.get("employee_club", ""),
+                "team": rmap.get("employee_team", ""),
+            }
+        if eval_id and eval_id not in me_info_by_uid:
+            me_info_by_uid[eval_id] = {
+                "name": rmap.get("evaluator_name", ""),
+                "club": rmap.get("evaluator_club", ""),
+                "team": rmap.get("evaluator_team", ""),
+            }
+        if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+        row_yr = str(rmap.get("year", "")).strip() if has_year else yr_str
+        if yr_str and has_year and row_yr and row_yr != yr_str:
+            continue
+        canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
+        if not (canon_rel and emp_id and eval_id and emp_id != eval_id):
+            continue
+
+        existing_active_tuples.add((emp_id, eval_id, canon_rel, row_yr or yr_str))
+        if canon_rel == "Supervisor":
+            existing_active_sup_emps.add(emp_id)
+            if emp_id not in blocked_ids:
+                reverse_subs_by_emp.setdefault(eval_id, []).append(emp_id)
+        elif canon_rel == "Subordinate":
+            if emp_id not in blocked_ids:
+                reverse_sup_by_emp.setdefault(eval_id, emp_id)
+        elif canon_rel == "Peer":
+            if emp_id not in blocked_ids:
+                reciprocal_peers_by_emp.setdefault(eval_id, []).append(emp_id)
+
+    # Combine direct reports from team_member + global_users_df
+    direct_reports_by_sup: dict[str, list[str]] = {}
+    for sub_uid, sup_uid in {**global_sup_by_uid, **tm_sup_by_uid}.items():
+        if sub_uid not in blocked_ids and sup_uid and sub_uid != sup_uid:
+            lst = direct_reports_by_sup.setdefault(sup_uid, [])
+            if sub_uid not in lst:
+                lst.append(sub_uid)
+
+    if employee_ids:
+        target_emps = sorted(
+            {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
+        )
+    else:
+        emps_with_any_row = {t[0] for t in existing_active_tuples}
+        target_emps = [u for u in tm_working_order if u not in emps_with_any_row]
+
+    def _meta_for(uid: str) -> dict[str, str]:
+        return (
+            tm_info_by_uid.get(uid)
+            or global_info_by_uid.get(uid)
+            or me_info_by_uid.get(uid)
+            or {}
+        )
+
+    candidates: list[dict] = []
+    max_peers = max(0, int(max_peers_per_employee or 0))
+
+    for emp_id in target_emps:
+        if not emp_id or emp_id in blocked_ids:
+            continue
+        emp_meta = _meta_for(emp_id)
+        used_eval_ids: set[str] = {emp_id}
+
+        # 1. Supervisor discovery
+        sup_id = ""
+        sup_source = ""
+        if emp_id not in existing_active_sup_emps:
+            cand_sup = tm_sup_by_uid.get(emp_id, "")
+            if cand_sup and cand_sup != emp_id and cand_sup not in blocked_ids:
+                sup_id = cand_sup
+                sup_source = "team_member.user_supervisor_id"
+            if not sup_id:
+                cand_sup = global_sup_by_uid.get(emp_id, "")
+                if cand_sup and cand_sup != emp_id and cand_sup not in blocked_ids:
+                    sup_id = cand_sup
+                    sup_source = "baseline_users.user_supervisor_id"
+            if not sup_id:
+                cand_sup = reverse_sup_by_emp.get(emp_id, "")
+                if cand_sup and cand_sup != emp_id and cand_sup not in blocked_ids:
+                    sup_id = cand_sup
+                    sup_source = "master_evaluations (reverse Subordinate)"
+
+            if sup_id and (emp_id, sup_id, "Supervisor", yr_str) not in existing_active_tuples:
+                sup_meta = _meta_for(sup_id)
+                used_eval_ids.add(sup_id)
+                candidates.append({
+                    "employee_user_id": emp_id,
+                    "employee_name": emp_meta.get("name", ""),
+                    "employee_club": emp_meta.get("club", ""),
+                    "employee_team": emp_meta.get("team", ""),
+                    "evaluator_user_id": sup_id,
+                    "evaluator_name": sup_meta.get("name", ""),
+                    "evaluator_club": sup_meta.get("club", ""),
+                    "evaluator_team": sup_meta.get("team", ""),
+                    "relationship_type": "Supervisor",
+                    "source": sup_source,
+                    "year": yr_str,
+                    "round": rnd_str,
+                })
+
+        # 2. Subordinate discovery (direct reports + reverse Supervisor rows)
+        sub_candidates: list[tuple[str, str]] = []
+        for s_uid in sorted(direct_reports_by_sup.get(emp_id, [])):
+            sub_candidates.append((s_uid, "Direct report (user_supervisor_id)"))
+        for s_uid in sorted(reverse_subs_by_emp.get(emp_id, [])):
+            if all(existing != s_uid for existing, _ in sub_candidates):
+                sub_candidates.append((s_uid, "master_evaluations (reverse Supervisor)"))
+
+        for sub_id, sub_source in sub_candidates:
+            if (
+                sub_id in used_eval_ids
+                or sub_id in blocked_ids
+                or (emp_id, sub_id, "Subordinate", yr_str) in existing_active_tuples
+            ):
+                continue
+            sub_meta = _meta_for(sub_id)
+            used_eval_ids.add(sub_id)
+            candidates.append({
+                "employee_user_id": emp_id,
+                "employee_name": emp_meta.get("name", ""),
+                "employee_club": emp_meta.get("club", ""),
+                "employee_team": emp_meta.get("team", ""),
+                "evaluator_user_id": sub_id,
+                "evaluator_name": sub_meta.get("name", ""),
+                "evaluator_club": sub_meta.get("club", ""),
+                "evaluator_team": sub_meta.get("team", ""),
+                "relationship_type": "Subordinate",
+                "source": sub_source,
+                "year": yr_str,
+                "round": rnd_str,
+            })
+
+        # 3. Optional Teammate Peers discovery
+        if include_teammate_peers and max_peers > 0:
+            emp_sup_ref = sup_id or tm_sup_by_uid.get(emp_id) or global_sup_by_uid.get(emp_id) or ""
+            recip_set = set(reciprocal_peers_by_emp.get(emp_id, []))
+            ordered_teammates: list[tuple[str, str]] = []
+
+            for tm_uid in tm_working_order:
+                if tm_uid in used_eval_ids or tm_uid in blocked_ids:
+                    continue
+                if tm_uid in recip_set:
+                    ordered_teammates.append((tm_uid, "Teammate (reciprocal Peer)"))
+            for tm_uid in tm_working_order:
+                if tm_uid in used_eval_ids or tm_uid in blocked_ids or tm_uid in recip_set:
+                    continue
+                tm_sup_ref = tm_sup_by_uid.get(tm_uid) or global_sup_by_uid.get(tm_uid) or ""
+                if emp_sup_ref and tm_sup_ref == emp_sup_ref:
+                    ordered_teammates.append((tm_uid, "Teammate (same supervisor)"))
+            seen_tm = {u for u, _ in ordered_teammates}
+            for tm_uid in tm_working_order:
+                if tm_uid in used_eval_ids or tm_uid in blocked_ids or tm_uid in seen_tm:
+                    continue
+                ordered_teammates.append((tm_uid, "Teammate (team_member)"))
+
+            peers_added_for_emp = 0
+            for peer_id, peer_source in ordered_teammates:
+                if peers_added_for_emp >= max_peers:
+                    break
+                if (emp_id, peer_id, "Peer", yr_str) in existing_active_tuples:
+                    continue
+                peer_meta = _meta_for(peer_id)
+                used_eval_ids.add(peer_id)
+                peers_added_for_emp += 1
+                candidates.append({
+                    "employee_user_id": emp_id,
+                    "employee_name": emp_meta.get("name", ""),
+                    "employee_club": emp_meta.get("club", ""),
+                    "employee_team": emp_meta.get("team", ""),
+                    "evaluator_user_id": peer_id,
+                    "evaluator_name": peer_meta.get("name", ""),
+                    "evaluator_club": peer_meta.get("club", ""),
+                    "evaluator_team": peer_meta.get("team", ""),
+                    "relationship_type": "Peer",
+                    "source": peer_source,
+                    "year": yr_str,
+                    "round": rnd_str,
+                })
+
+    fp_payload = json.dumps(
+        {
+            "sid": sid,
+            "tm_uids": sorted(tm_info_by_uid.keys()),
+            "tm_sups": sorted(tm_sup_by_uid.items()),
+            "active_tuples": sorted(list(t) for t in existing_active_tuples),
+        },
+        sort_keys=True,
+    )
+    fingerprint = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+
+    combined_info = {**me_info_by_uid, **global_info_by_uid, **tm_info_by_uid}
+    matched_emps = len({c["employee_user_id"] for c in candidates})
+    sup_cnt = sum(1 for c in candidates if c["relationship_type"] == "Supervisor")
+    sub_cnt = sum(1 for c in candidates if c["relationship_type"] == "Subordinate")
+    peer_cnt = sum(1 for c in candidates if c["relationship_type"] == "Peer")
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "headers": me_headers,
+        "rows": candidates,
+        "target_employee_count": len([e for e in target_emps if e and e not in blocked_ids]),
+        "matched_employee_count": matched_emps,
+        "supervisor_count": sup_cnt,
+        "subordinate_count": sub_cnt,
+        "peer_count": peer_cnt,
+        "user_info_by_uid": combined_info,
+        "existing_active_tuples": existing_active_tuples,
+        "fingerprint": fingerprint,
+    }
+
+
+def add_no_relationships_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    default_year: str = "",
+    default_round: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    not_working_ids: set[str] | None = None,
+    tab_name: str = "master_evaluations",
+    team_member_tab: str = "team_member",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Append discovered Supervisor, Subordinate, and/or Teammate Peer rows after stale-preview validation."""
+    from src.collection_monitoring import normalize_relationship_type
+
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+    if not str(expected_fingerprint or "").strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+    _assert_not_protected_system_spreadsheet(sid)
+
+    clean_items: list[dict[str, str]] = []
+    seen_batch: set[tuple[str, str, str, str]] = set()
+    for item in rows_to_add:
+        emp_id = _normalize_roster_user_id(item.get("employee_user_id", ""))
+        eval_id = _normalize_roster_user_id(item.get("evaluator_user_id", ""))
+        if not emp_id or not eval_id:
+            continue
+        if emp_id == eval_id:
+            raise ValueError(f"Self-evaluation is not allowed ('{emp_id}' -> '{eval_id}').")
+        canon_rel, _, _ = normalize_relationship_type(item.get("relationship_type", ""))
+        if canon_rel not in _VALID_RELATIONSHIP_TYPES:
+            raise ValueError(
+                f"Invalid relationship_type {item.get('relationship_type')!r}; expected Peer, Supervisor, or Subordinate."
+            )
+        yr_val = str(item.get("year") or default_year).strip()
+        rnd_val = str(item.get("round") or default_round).strip()
+        bkey = (emp_id, eval_id, canon_rel, yr_val)
+        if bkey in seen_batch:
+            continue
+        seen_batch.add(bkey)
+        clean_items.append({
+            "employee_user_id": emp_id,
+            "evaluator_user_id": eval_id,
+            "relationship_type": canon_rel,
+            "year": yr_val,
+            "round": rnd_val,
+        })
+
+    if not clean_items:
+        raise ValueError("No valid relationship rows selected to add.")
+
+    current_preview = find_no_relationships_candidates(
+        gc=gc,
+        spreadsheet_id=sid,
+        employee_ids=[c["employee_user_id"] for c in clean_items],
+        include_teammate_peers=False,
+        default_year=default_year,
+        default_round=default_round,
+        global_users_df=global_users_df,
+        not_working_ids=not_working_ids,
+        tab_name=tab_name,
+        team_member_tab=team_member_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations or team_member changed since preview. "
+            "Reload the NO_RELATIONSHIPS preview before adding rows."
+        )
+
+    headers = current_preview["headers"]
+    user_info = current_preview["user_info_by_uid"]
+    existing_tuples = current_preview["existing_active_tuples"]
+
+    append_values: list[list[str]] = []
+    added_items: list[dict[str, str]] = []
+    for item in clean_items:
+        emp_id = item["employee_user_id"]
+        eval_id = item["evaluator_user_id"]
+        rel_type = item["relationship_type"]
+        yr_val = item["year"]
+        if (emp_id, eval_id, rel_type, yr_val) in existing_tuples:
+            continue
+        emp_meta = user_info.get(emp_id) or {}
+        eval_meta = user_info.get(eval_id) or {}
+        row_dict = {
+            "employee_user_id": emp_id,
+            "employee_name": emp_meta.get("name", ""),
+            "employee_club": emp_meta.get("club", ""),
+            "employee_team": emp_meta.get("team", ""),
+            "evaluator_user_id": eval_id,
+            "evaluator_name": eval_meta.get("name", ""),
+            "evaluator_club": eval_meta.get("club", ""),
+            "evaluator_team": eval_meta.get("team", ""),
+            "relationship_type": rel_type,
+            "strength": "1",
+            "status": "ACTIVE",
+            "year": yr_val,
+            "evaluation_year": yr_val,
+            "round": item["round"],
+            "evaluation_round": item["round"],
+        }
+        append_values.append([row_dict.get(h, "") for h in headers])
+        added_items.append(item)
+
+    if append_values:
+        app_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/'{tab_name}'!A1:append",
+            params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+            json={"values": append_values},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"append {len(append_values)} NO_RELATIONSHIPS row(s) in '{tab_name}' ({sid})",
+        )
+        app_resp.raise_for_status()
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "added_count": len(append_values),
+        "added_rows": added_items,
+    }
+
+
