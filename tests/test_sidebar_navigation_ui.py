@@ -132,8 +132,23 @@ class TestSidebarNavigationAndHomeUi(unittest.TestCase):
                     any(m.label == "Matched Peer Rank" and m.value == "Bob Peer" and "Rank #2 of 2" in (m.delta or "") for m in at.metric)
                 )
 
-                # Switch visualization view to "By Team" -> renders Most Selected Team KPI & chart
+                # Filter by User Name multiselect (G4A-102 -> Bob Peer)
                 at.text_input(key="home_peer_name_search").set_value("").run()
+                at.multiselect(key="home_peer_user_filter").select("G4A-102").run()
+                self.assertEqual(at.exception, [])
+                self.assertTrue(
+                    any(m.label == "Matched Peer Rank" and m.value == "Bob Peer" and "Rank #2 of 2" in (m.delta or "") for m in at.metric)
+                )
+
+                # Clear multiselect and filter directly inside the full ranking table by user name
+                at.multiselect(key="home_peer_user_filter").set_value([]).run()
+                at.text_input(key="home_peer_table_name_filter").set_value("Alice").run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(len(at.dataframe[0].value), 1)
+                self.assertEqual(at.dataframe[0].value.iloc[0]["Peer Name"], "Alice Peer")
+                at.text_input(key="home_peer_table_name_filter").set_value("").run()
+
+                # Switch visualization view to "By Team" -> renders Most Selected Team KPI & chart
                 at.radio(key="home_peer_view_mode").set_value("By Team").run()
                 self.assertEqual(at.exception, [])
                 self.assertTrue(any(m.label == "Most Selected Team" and m.value == "IT" for m in at.metric))

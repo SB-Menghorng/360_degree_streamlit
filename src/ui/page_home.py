@@ -416,8 +416,8 @@ def _render_most_selected_peers_section(
                 )
             return
 
-        # Individual Peer view: Filter by Team + Selection Count Range + Name/ID Rank Lookup
-        flt_c1, flt_c2 = st.columns([1.6, 1.4])
+        # Individual Peer view: Filter by Team + User Name + Selection Count Range + Name/ID Rank Lookup
+        flt_c1, flt_c2, flt_c3 = st.columns([1.2, 1.4, 1.1])
         team_options = ["All Teams", *baseline_peer_stats["available_teams"]]
         if st.session_state.get("home_peer_team_filter") not in team_options:
             st.session_state["home_peer_team_filter"] = "All Teams"
@@ -441,10 +441,34 @@ def _render_most_selected_peers_section(
 
         p_sum = peer_stats["summary"]
         df_all_ranked = peer_stats["df_all_ranked"]
+
+        user_label_by_id: dict[str, str] = {}
+        for _, urow in df_all_ranked.iterrows():
+            uid = str(urow.get("evaluator_user_id", "") or "").strip()
+            uname = str(urow.get("evaluator_name", "") or "").strip()
+            if uid and uid not in user_label_by_id:
+                user_label_by_id[uid] = f"{uname} ({uid})" if uname else uid
+        user_id_options = sorted(
+            user_label_by_id.keys(),
+            key=lambda u: (user_label_by_id[u].lower(), u),
+        )
+        prev_sel_users = st.session_state.get("home_peer_user_filter")
+        if isinstance(prev_sel_users, list):
+            st.session_state["home_peer_user_filter"] = [
+                u for u in prev_sel_users if u in user_label_by_id
+            ]
+        selected_user_ids = flt_c2.multiselect(
+            "Filter by User Name",
+            options=user_id_options,
+            format_func=lambda uid: user_label_by_id.get(uid, uid),
+            placeholder="Select or type user name...",
+            key="home_peer_user_filter",
+        )
+
         min_cnt = int(df_all_ranked["selection_count"].min())
         max_cnt = int(df_all_ranked["selection_count"].max())
         if max_cnt > min_cnt:
-            sel_min, sel_max = flt_c2.slider(
+            sel_min, sel_max = flt_c3.slider(
                 "Filter by Selection Count Range",
                 min_value=min_cnt,
                 max_value=max_cnt,
@@ -458,6 +482,12 @@ def _render_most_selected_peers_section(
             (df_all_ranked["selection_count"] >= sel_min)
             & (df_all_ranked["selection_count"] <= sel_max)
         ].copy()
+
+        if selected_user_ids:
+            sel_user_set = set(selected_user_ids)
+            df_filtered = df_filtered[
+                df_filtered["evaluator_user_id"].astype(str).str.strip().isin(sel_user_set)
+            ].copy()
 
         q_low = name_query.lower()
         if q_low:
@@ -477,9 +507,10 @@ def _render_most_selected_peers_section(
         df_ranked = df_filtered.head(top_n_choice).copy()
         focus_peer = df_ranked.iloc[0]
 
+        has_user_filter = bool(q_low or selected_user_ids)
         render_kpi_strip([
             {
-                "label": "Matched Peer Rank" if q_low else "Most Selected Peer",
+                "label": "Matched Peer Rank" if has_user_filter else "Most Selected Peer",
                 "value": str(focus_peer["evaluator_name"]),
                 "delta": (
                     f"Rank #{int(focus_peer['rank'])} of {len(df_all_ranked):,} • "
@@ -492,7 +523,7 @@ def _render_most_selected_peers_section(
             {"label": "Avg Selections / Peer", "value": f"{p_sum['avg_selections']:,.1f}"},
         ])
 
-        if q_low:
+        if has_user_filter:
             scope_note = f"in **{selected_team}**" if selected_team != "All Teams" else "across **All Teams**"
             st.success(
                 f"Found **{len(df_filtered):,}** matching peer(s) {scope_note} — "
@@ -505,9 +536,26 @@ def _render_most_selected_peers_section(
 
         with st.expander(
             f"View Full Peer Selection Ranking Table ({len(df_filtered):,} matching of {len(df_all_ranked):,} peer evaluator(s))",
-            expanded=bool(q_low),
+            expanded=has_user_filter,
         ):
-            df_table = df_filtered[
+            table_query = str(
+                st.text_input(
+                    "Filter Table by User Name or ID",
+                    placeholder="Type user name or ID to filter rows...",
+                    key="home_peer_table_name_filter",
+                )
+                or ""
+            ).strip()
+            df_table_src = df_filtered
+            if table_query:
+                tq_low = table_query.lower()
+                t_mask = (
+                    df_table_src["evaluator_name"].astype(str).str.lower().str.contains(tq_low, regex=False)
+                    | df_table_src["evaluator_user_id"].astype(str).str.lower().str.contains(tq_low, regex=False)
+                )
+                df_table_src = df_table_src[t_mask].copy()
+
+            df_table = df_table_src[
                 [
                     "rank",
                     "evaluator_name",
