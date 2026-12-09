@@ -20,6 +20,7 @@ from src.config import (
     TEMPLATE_EXTRA_ROWS,
     TEMPLATE_SPREADSHEET_ID,
 )
+from src.core.auth import assert_admin_role as assert_admin_role
 from src.data_cleaning import (
     audit_non_khmer_names,
     check_team_org_consistency,
@@ -39,12 +40,6 @@ from src.relationships import (
 )
 from src.sheets_client import call_with_429_retry, read_source
 from src.team_distribution import split_evaluations_by_team_template
-
-
-def assert_admin_role(role: str | None, operation: str = "this operation") -> None:
-    """Enforce Admin-only access at the backend operation boundary."""
-    if role != "admin":
-        raise PermissionError(f"Admin authorization required for {operation}.")
 
 
 def load_configure_sources(
@@ -105,19 +100,19 @@ def run_user_standardization(
     df_missing_official = get_missing_official_users(
         df_official_user,
         df_standardized,
-        drop_last_row=drop_last_row,
+        drop_last_row=False,
     )
 
     if merge_missing_official and not df_missing_official.empty:
         df_standardized = merge_missing_into_standardized(
             df_standardized,
             df_official_user,
-            drop_last_row=drop_last_row,
+            drop_last_row=False,
         )
         df_missing_official = get_missing_official_users(
             df_official_user,
             df_standardized,
-            drop_last_row=drop_last_row,
+            drop_last_row=False,
         )
 
     if df_standardized.empty:
@@ -128,6 +123,9 @@ def run_user_standardization(
         raise ValueError(f"Standardized users missing required columns: {missing_cols}")
 
     org_inconsistencies = check_team_org_consistency(df_standardized)
+    inconsistent_team_count = len(
+        set(org_inconsistencies[0].keys()) | set(org_inconsistencies[1].keys())
+    )
     non_khmer_audit = audit_non_khmer_names(df_standardized, column="user_kh_name")
 
     return {
@@ -142,7 +140,7 @@ def run_user_standardization(
             "official_users": len(df_official_user),
             "standardized_users": len(df_standardized),
             "missing_official_users": len(df_missing_official),
-            "org_inconsistency_teams": len(org_inconsistencies),
+            "org_inconsistency_teams": inconsistent_team_count,
             "non_khmer_names": len(non_khmer_audit),
         },
     }

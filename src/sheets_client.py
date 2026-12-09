@@ -1,18 +1,16 @@
 """Google Sheets & Drive client helpers (OAuth, read, write, retry, ID resolution)."""
 
-from pathlib import Path
 import hashlib
 import json
+from pathlib import Path
 import re
 import time
 from urllib.parse import quote
 
 from google.auth.exceptions import RefreshError
 import gspread
-from gspread.exceptions import APIError
 import pandas as pd
 
-from src.account_data import validate_employee_id
 from src.config import (
     AUTHORIZED_USER_FILE,
     CREDENTIALS_FILE,
@@ -20,6 +18,20 @@ from src.config import (
     SERVICE_ACCOUNT_FILE,
     TEAM_SPREADSHEET_PREFIX,
     UPLOAD_BATCH_SIZE,
+)
+from src.core.identifiers import (
+    NON_WORKING_STATUS_VALUES as _NON_WORKING_ROSTER_STATUSES,
+)
+from src.core.identifiers import (
+    is_template_or_empty_evaluation_row,
+    normalize_relationship_type,
+    validate_employee_id,
+)
+from src.core.sheets_utils import (
+    assert_not_protected_system_spreadsheet as _assert_not_protected_system_spreadsheet,
+)
+from src.core.sheets_utils import (
+    col_index_to_letter as _col_index_to_letter,
 )
 
 
@@ -940,21 +952,6 @@ def _get_worksheet_sheet_id(
     raise ValueError(f"Worksheet '{tab_name}' not found in spreadsheet '{spreadsheet_id}'.")
 
 
-def _col_index_to_letter(zero_based_idx: int) -> str:
-    """Convert 0-based column index to A1 column letters (0 -> A, 25 -> Z, 26 -> AA)."""
-    idx = int(zero_based_idx)
-    if idx < 0:
-        raise ValueError(f"Column index must be non-negative, got {idx}.")
-    letters: list[str] = []
-    while True:
-        idx, rem = divmod(idx, 26)
-        letters.append(chr(ord("A") + rem))
-        if idx == 0:
-            break
-        idx -= 1
-    return "".join(reversed(letters))
-
-
 def _is_protected_cell_error(error: Exception) -> bool:
     """Return True when Google Sheets rejected an edit due to sheet/range protection."""
     msg = str(error).lower()
@@ -978,6 +975,7 @@ def delete_duplicate_team_member_rows(
     """Safely delete selected duplicate team_member rows after stale-preview validation."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -1154,7 +1152,6 @@ def find_missing_evaluation_year_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Retrieve non-template master_evaluations rows with a blank 'year' cell and preview fingerprint."""
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -1247,6 +1244,7 @@ def fill_missing_evaluation_year_cells(
     """Safely populate blank 'year' cells in master_evaluations using values:batchUpdate."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     clean_year = str(target_year).strip()
     if not clean_year:
         raise ValueError("target_year must be non-empty.")
@@ -1344,15 +1342,6 @@ def fill_missing_evaluation_year_cells(
         "updated_row_numbers": sorted_rows,
         "updated_count": len(sorted_rows),
     }
-
-
-def _col_idx_to_letter(idx: int) -> str:
-    col = ""
-    num = int(idx) + 1
-    while num > 0:
-        num, rem = divmod(num - 1, 26)
-        col = chr(65 + rem) + col
-    return col
 
 
 def find_supervisor_conflict_rows(
@@ -1458,8 +1447,8 @@ def find_supervisor_conflict_rows(
     return {
         "spreadsheet_id": spreadsheet_id,
         "rows": conflicts,
-        "tm_sup_col_letter": _col_idx_to_letter(tm_cols["user_supervisor_id"]),
-        "me_eval_col_letter": _col_idx_to_letter(me_cols["evaluator_user_id"]),
+        "tm_sup_col_letter": _col_index_to_letter(tm_cols["user_supervisor_id"]),
+        "me_eval_col_letter": _col_index_to_letter(me_cols["evaluator_user_id"]),
         "fingerprint": fingerprint,
     }
 
@@ -1481,6 +1470,7 @@ def resolve_supervisor_conflict_cells(
         raise ValueError("source_choice must be 'expected' or 'actual'.")
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
     target_emps = [_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()]
@@ -1693,6 +1683,7 @@ def delete_not_working_rows(
     """Safely delete rows referencing NOT_WORKING IDs from master_evaluations and optionally team_member."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -1852,7 +1843,6 @@ def find_missing_relationship_status_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Retrieve non-template master_evaluations rows with blank/non-ACTIVE 'status' cell and fingerprint."""
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -1946,6 +1936,7 @@ def fill_missing_relationship_status_cells(
     """Safely populate blank/non-ACTIVE 'status' cells in master_evaluations using values:batchUpdate."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     clean_status = str(target_status).strip().upper()
     if not clean_status:
         raise ValueError("target_status must be non-empty.")
@@ -2033,8 +2024,6 @@ def find_unknown_relationship_type_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Inspect master_evaluations for unrecognized ('unknown') or typo ('normalized') relationship_type rows."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -2189,6 +2178,7 @@ def fill_unknown_relationship_type_cells(
     """Safely populate unrecognized/blank 'relationship_type' cells in master_evaluations."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
     if not row_updates:
@@ -2284,8 +2274,6 @@ def find_invalid_evaluator_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Inspect master_evaluations for blank/malformed evaluator_user_id ('invalid_evaluator') or self-evaluations ('self_evaluation')."""
-    from src.collection_monitoring import validate_employee_id
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -2385,6 +2373,7 @@ def delete_invalid_evaluator_rows(
     """Safely delete master_evaluations rows with blank/malformed evaluator_user_id."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -2481,8 +2470,6 @@ def find_missing_supervisor_candidates(
     max_wait: float = 65.0,
 ) -> dict:
     """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -2646,6 +2633,7 @@ def add_missing_supervisor_rows(
     """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -2752,8 +2740,6 @@ def find_extra_supervisor_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Inspect master_evaluations for active Supervisor rows for an employee (INVALID_SUPERVISOR_COUNT)."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -2889,6 +2875,7 @@ def delete_extra_supervisor_rows(
     """Safely delete extra active Supervisor rows in master_evaluations, keeping exactly one."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -2995,8 +2982,6 @@ def find_duplicate_relationship_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Inspect master_evaluations for duplicate active 5-tuple (year, round, emp, eval, rel) rows."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -3107,6 +3092,7 @@ def delete_duplicate_relationship_rows(
     """Safely delete duplicate 5-tuple relationship rows in master_evaluations (keeping the earliest row)."""
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(spreadsheet_id)
     if not str(expected_fingerprint).strip():
         raise ValueError("expected_fingerprint must be non-empty.")
 
@@ -3189,596 +3175,12 @@ def delete_duplicate_relationship_rows(
     }
 
 
-def find_missing_supervisor_candidates(
-    gc: gspread.Client,
-    spreadsheet_id: str,
-    employee_ids: list[str] | set[str] | None = None,
-    default_year: str = "",
-    default_round: str = "",
-    tab_name: str = "master_evaluations",
-    team_member_tab: str = "team_member",
-    max_header_scan_rows: int = 25,
-    max_retries: int | None = 5,
-    retry_forever: bool = False,
-    initial_wait: float = 5.0,
-    max_wait: float = 65.0,
-) -> dict:
-    """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
-
-    if not str(spreadsheet_id).strip():
-        raise ValueError("spreadsheet_id must be non-empty.")
-
-    def _read_tab(tab: str) -> list[list]:
-        rng = f"'{tab}'!A:ZZ"
-        resp = call_with_429_retry(
-            gc.http_client.request,
-            "get",
-            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
-            max_retries=max_retries,
-            retry_forever=retry_forever,
-            initial_wait=initial_wait,
-            max_wait=max_wait,
-            context=f"read '{tab}' for missing supervisor lookup ({spreadsheet_id})",
-        )
-        resp.raise_for_status()
-        return resp.json().get("values", [])
-
-    tm_values = _read_tab(team_member_tab)
-    tm_hdr_idx, tm_headers = _detect_worksheet_header(
-        tm_values,
-        required_headers=("user_id", "user_supervisor_id"),
-        max_header_scan_rows=max_header_scan_rows,
-        tab_label=team_member_tab,
-    )
-    tm_max_len = len(tm_headers)
-    tm_info_by_uid: dict[str, dict[str, str]] = {}
-    tm_sup_by_uid: dict[str, str] = {}
-    for raw_row in tm_values[tm_hdr_idx + 1 :]:
-        padded = (list(raw_row) + [""] * (tm_max_len - len(raw_row)))[:tm_max_len]
-        rmap = {
-            tm_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
-            for idx in range(tm_max_len)
-            if tm_headers[idx]
-        }
-        uid = _normalize_roster_user_id(rmap.get("user_id", ""))
-        if not uid:
-            continue
-        tm_info_by_uid[uid] = {
-            "name": rmap.get("user_name", ""),
-            "club": rmap.get("user_club", ""),
-            "team": rmap.get("user_team", ""),
-        }
-        sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
-        if sup and sup != uid:
-            tm_sup_by_uid[uid] = sup
-
-    me_values = _read_tab(tab_name)
-    me_hdr_idx, me_headers = _detect_worksheet_header(
-        me_values,
-        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
-        max_header_scan_rows=max_header_scan_rows,
-        tab_label=tab_name,
-    )
-    me_max_len = len(me_headers)
-    has_status = "status" in me_headers
-    existing_active_sups: set[str] = set()
-    reverse_sup_by_emp: dict[str, str] = {}
-    me_info_by_uid: dict[str, dict[str, str]] = {}
-
-    for raw_row in me_values[me_hdr_idx + 1 :]:
-        padded = (list(raw_row) + [""] * (me_max_len - len(raw_row)))[:me_max_len]
-        rmap = {
-            me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
-            for idx in range(me_max_len)
-            if me_headers[idx]
-        }
-        if is_template_or_empty_evaluation_row(rmap):
-            continue
-        emp_id = _normalize_roster_user_id(rmap.get("employee_user_id", ""))
-        eval_id = _normalize_roster_user_id(rmap.get("evaluator_user_id", ""))
-        if emp_id and emp_id not in me_info_by_uid:
-            me_info_by_uid[emp_id] = {
-                "name": rmap.get("employee_name", ""),
-                "club": rmap.get("employee_club", ""),
-                "team": rmap.get("employee_team", ""),
-            }
-        if eval_id and eval_id not in me_info_by_uid:
-            me_info_by_uid[eval_id] = {
-                "name": rmap.get("evaluator_name", ""),
-                "club": rmap.get("evaluator_club", ""),
-                "team": rmap.get("evaluator_team", ""),
-            }
-        if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
-            continue
-        canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
-        if canon_rel == "Supervisor" and emp_id and eval_id:
-            existing_active_sups.add(emp_id)
-        elif canon_rel == "Subordinate" and emp_id and eval_id and eval_id != emp_id:
-            reverse_sup_by_emp.setdefault(eval_id, emp_id)
-
-    if employee_ids:
-        target_emps = sorted(
-            {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
-        )
-    else:
-        target_emps = sorted(uid for uid in tm_info_by_uid if uid not in existing_active_sups)
-
-    candidates: list[dict] = []
-    for emp_id in target_emps:
-        if emp_id in existing_active_sups:
-            continue
-        sup_id = tm_sup_by_uid.get(emp_id, "")
-        source = "team_member.user_supervisor_id" if sup_id else ""
-        if not sup_id:
-            sup_id = reverse_sup_by_emp.get(emp_id, "")
-            if sup_id:
-                source = "master_evaluations (reverse Subordinate)"
-        if not source:
-            source = "Not found (enter manually)"
-
-        emp_meta = tm_info_by_uid.get(emp_id) or me_info_by_uid.get(emp_id) or {}
-        sup_meta = tm_info_by_uid.get(sup_id) or me_info_by_uid.get(sup_id) or {}
-        candidates.append(
-            {
-                "employee_user_id": emp_id,
-                "employee_name": emp_meta.get("name", ""),
-                "employee_club": emp_meta.get("club", ""),
-                "employee_team": emp_meta.get("team", ""),
-                "supervisor_user_id": sup_id,
-                "supervisor_name": sup_meta.get("name", ""),
-                "supervisor_club": sup_meta.get("club", ""),
-                "supervisor_team": sup_meta.get("team", ""),
-                "source": source,
-                "year": str(default_year).strip(),
-                "round": str(default_round).strip(),
-            }
-        )
-
-    matched_count = sum(1 for c in candidates if c["supervisor_user_id"])
-    return {
-        "spreadsheet_id": spreadsheet_id,
-        "tab_name": tab_name,
-        "headers": me_headers,
-        "rows": candidates,
-        "matched_count": matched_count,
-        "total_count": len(candidates),
-        "tm_info_by_uid": tm_info_by_uid,
-        "me_info_by_uid": me_info_by_uid,
-        "fingerprint": compute_roster_preview_fingerprint(candidates),
-    }
-
-
-def add_missing_supervisor_rows(
-    gc: gspread.Client,
-    spreadsheet_id: str,
-    rows_to_add: list[dict],
-    expected_fingerprint: str,
-    employee_ids: list[str] | set[str] | None = None,
-    default_year: str = "",
-    default_round: str = "",
-    tab_name: str = "master_evaluations",
-    team_member_tab: str = "team_member",
-    max_header_scan_rows: int = 25,
-    max_retries: int | None = 5,
-    retry_forever: bool = False,
-    initial_wait: float = 5.0,
-    max_wait: float = 65.0,
-) -> dict:
-    """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
-    if not str(spreadsheet_id).strip():
-        raise ValueError("spreadsheet_id must be non-empty.")
-    if not str(expected_fingerprint).strip():
-        raise ValueError("expected_fingerprint must be non-empty.")
-
-    clean_items: list[dict[str, str]] = []
-    for item in rows_to_add:
-        emp_id = _normalize_roster_user_id(item.get("employee_user_id", ""))
-        sup_id = _normalize_roster_user_id(item.get("supervisor_user_id", ""))
-        if not emp_id or not sup_id:
-            continue
-        if emp_id == sup_id:
-            raise ValueError(f"Employee '{emp_id}' cannot be their own supervisor.")
-        clean_items.append(
-            {
-                "employee_user_id": emp_id,
-                "supervisor_user_id": sup_id,
-                "year": str(item.get("year") or default_year).strip(),
-                "round": str(item.get("round") or default_round).strip(),
-            }
-        )
-    if not clean_items:
-        raise ValueError("No valid employee/supervisor pairs provided to add.")
-
-    current_preview = find_missing_supervisor_candidates(
-        gc=gc,
-        spreadsheet_id=spreadsheet_id,
-        employee_ids=employee_ids,
-        default_year=default_year,
-        default_round=default_round,
-        tab_name=tab_name,
-        team_member_tab=team_member_tab,
-        max_header_scan_rows=max_header_scan_rows,
-        max_retries=max_retries,
-        retry_forever=retry_forever,
-        initial_wait=initial_wait,
-        max_wait=max_wait,
-    )
-    if current_preview["fingerprint"] != expected_fingerprint:
-        raise ValueError(
-            "Stale preview detected: master_evaluations or team_member changed since preview. "
-            "Reload missing-supervisor preview before adding rows."
-        )
-
-    headers = current_preview["headers"]
-    tm_info = current_preview["tm_info_by_uid"]
-    me_info = current_preview["me_info_by_uid"]
-
-    append_values: list[list[str]] = []
-    for item in clean_items:
-        emp_id = item["employee_user_id"]
-        sup_id = item["supervisor_user_id"]
-        emp_meta = tm_info.get(emp_id) or me_info.get(emp_id) or {}
-        sup_meta = tm_info.get(sup_id) or me_info.get(sup_id) or {}
-        row_dict = {
-            "employee_user_id": emp_id,
-            "employee_name": emp_meta.get("name", ""),
-            "employee_club": emp_meta.get("club", ""),
-            "employee_team": emp_meta.get("team", ""),
-            "evaluator_user_id": sup_id,
-            "evaluator_name": sup_meta.get("name", ""),
-            "evaluator_club": sup_meta.get("club", ""),
-            "evaluator_team": sup_meta.get("team", ""),
-            "relationship_type": "Supervisor",
-            "strength": "1",
-            "status": "ACTIVE",
-            "year": item["year"],
-            "evaluation_year": item["year"],
-            "round": item["round"],
-            "evaluation_round": item["round"],
-        }
-        append_values.append([row_dict.get(h, "") for h in headers])
-
-    app_resp = call_with_429_retry(
-        gc.http_client.request,
-        "post",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/'{tab_name}'!A1:append",
-        params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
-        json={"values": append_values},
-        max_retries=max_retries,
-        retry_forever=retry_forever,
-        initial_wait=initial_wait,
-        max_wait=max_wait,
-        context=f"append {len(append_values)} missing supervisor row(s) in '{tab_name}' ({spreadsheet_id})",
-    )
-    app_resp.raise_for_status()
-
-    return {
-        "spreadsheet_id": spreadsheet_id,
-        "tab_name": tab_name,
-        "added_count": len(append_values),
-        "added_rows": clean_items,
-    }
-
-
-def find_missing_supervisor_candidates(
-    gc: gspread.Client,
-    spreadsheet_id: str,
-    employee_ids: list[str] | set[str] | None = None,
-    default_year: str = "",
-    default_round: str = "",
-    tab_name: str = "master_evaluations",
-    team_member_tab: str = "team_member",
-    max_header_scan_rows: int = 25,
-    max_retries: int | None = 5,
-    retry_forever: bool = False,
-    initial_wait: float = 5.0,
-    max_wait: float = 65.0,
-) -> dict:
-    """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
-
-    if not str(spreadsheet_id).strip():
-        raise ValueError("spreadsheet_id must be non-empty.")
-
-    def _read_tab(tab: str) -> list[list]:
-        rng = f"'{tab}'!A:ZZ"
-        resp = call_with_429_retry(
-            gc.http_client.request,
-            "get",
-            f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{rng}",
-            max_retries=max_retries,
-            retry_forever=retry_forever,
-            initial_wait=initial_wait,
-            max_wait=max_wait,
-            context=f"read '{tab}' for missing supervisor lookup ({spreadsheet_id})",
-        )
-        resp.raise_for_status()
-        return resp.json().get("values", [])
-
-    tm_values = _read_tab(team_member_tab)
-    tm_hdr_idx, tm_headers = _detect_worksheet_header(
-        tm_values,
-        required_headers=("user_id", "user_supervisor_id"),
-        max_header_scan_rows=max_header_scan_rows,
-        tab_label=team_member_tab,
-    )
-    tm_max_len = len(tm_headers)
-    tm_info_by_uid: dict[str, dict[str, str]] = {}
-    tm_sup_by_uid: dict[str, str] = {}
-    for raw_row in tm_values[tm_hdr_idx + 1 :]:
-        padded = (list(raw_row) + [""] * (tm_max_len - len(raw_row)))[:tm_max_len]
-        rmap = {
-            tm_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
-            for idx in range(tm_max_len)
-            if tm_headers[idx]
-        }
-        uid = _normalize_roster_user_id(rmap.get("user_id", ""))
-        if not uid:
-            continue
-        tm_info_by_uid[uid] = {
-            "name": rmap.get("user_name", ""),
-            "club": rmap.get("user_club", ""),
-            "team": rmap.get("user_team", ""),
-        }
-        sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
-        if sup and sup != uid:
-            tm_sup_by_uid[uid] = sup
-
-    me_values = _read_tab(tab_name)
-    me_hdr_idx, me_headers = _detect_worksheet_header(
-        me_values,
-        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
-        max_header_scan_rows=max_header_scan_rows,
-        tab_label=tab_name,
-    )
-    me_max_len = len(me_headers)
-    has_status = "status" in me_headers
-    existing_active_sups: set[str] = set()
-    reverse_sup_by_emp: dict[str, str] = {}
-    me_info_by_uid: dict[str, dict[str, str]] = {}
-
-    for raw_row in me_values[me_hdr_idx + 1 :]:
-        padded = (list(raw_row) + [""] * (me_max_len - len(raw_row)))[:me_max_len]
-        rmap = {
-            me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
-            for idx in range(me_max_len)
-            if me_headers[idx]
-        }
-        if is_template_or_empty_evaluation_row(rmap):
-            continue
-        emp_id = _normalize_roster_user_id(rmap.get("employee_user_id", ""))
-        eval_id = _normalize_roster_user_id(rmap.get("evaluator_user_id", ""))
-        if emp_id and emp_id not in me_info_by_uid:
-            me_info_by_uid[emp_id] = {
-                "name": rmap.get("employee_name", ""),
-                "club": rmap.get("employee_club", ""),
-                "team": rmap.get("employee_team", ""),
-            }
-        if eval_id and eval_id not in me_info_by_uid:
-            me_info_by_uid[eval_id] = {
-                "name": rmap.get("evaluator_name", ""),
-                "club": rmap.get("evaluator_club", ""),
-                "team": rmap.get("evaluator_team", ""),
-            }
-        if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
-            continue
-        canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
-        if canon_rel == "Supervisor" and emp_id and eval_id:
-            existing_active_sups.add(emp_id)
-        elif canon_rel == "Subordinate" and emp_id and eval_id and eval_id != emp_id:
-            reverse_sup_by_emp.setdefault(eval_id, emp_id)
-
-    if employee_ids:
-        target_emps = sorted(
-            {_normalize_roster_user_id(e) for e in employee_ids if str(e).strip()}
-        )
-    else:
-        target_emps = sorted(uid for uid in tm_info_by_uid if uid not in existing_active_sups)
-
-    candidates: list[dict] = []
-    for emp_id in target_emps:
-        if emp_id in existing_active_sups:
-            continue
-        sup_id = tm_sup_by_uid.get(emp_id, "")
-        source = "team_member.user_supervisor_id" if sup_id else ""
-        if not sup_id:
-            sup_id = reverse_sup_by_emp.get(emp_id, "")
-            if sup_id:
-                source = "master_evaluations (reverse Subordinate)"
-        if not source:
-            source = "Not found (enter manually)"
-
-        emp_meta = tm_info_by_uid.get(emp_id) or me_info_by_uid.get(emp_id) or {}
-        sup_meta = tm_info_by_uid.get(sup_id) or me_info_by_uid.get(sup_id) or {}
-        candidates.append(
-            {
-                "employee_user_id": emp_id,
-                "employee_name": emp_meta.get("name", ""),
-                "employee_club": emp_meta.get("club", ""),
-                "employee_team": emp_meta.get("team", ""),
-                "supervisor_user_id": sup_id,
-                "supervisor_name": sup_meta.get("name", ""),
-                "supervisor_club": sup_meta.get("club", ""),
-                "supervisor_team": sup_meta.get("team", ""),
-                "source": source,
-                "year": str(default_year).strip(),
-                "round": str(default_round).strip(),
-            }
-        )
-
-    matched_count = sum(1 for c in candidates if c["supervisor_user_id"])
-    return {
-        "spreadsheet_id": spreadsheet_id,
-        "tab_name": tab_name,
-        "headers": me_headers,
-        "rows": candidates,
-        "matched_count": matched_count,
-        "total_count": len(candidates),
-        "tm_info_by_uid": tm_info_by_uid,
-        "me_info_by_uid": me_info_by_uid,
-        "fingerprint": compute_roster_preview_fingerprint(candidates),
-    }
-
-
-def add_missing_supervisor_rows(
-    gc: gspread.Client,
-    spreadsheet_id: str,
-    rows_to_add: list[dict],
-    expected_fingerprint: str,
-    employee_ids: list[str] | set[str] | None = None,
-    default_year: str = "",
-    default_round: str = "",
-    tab_name: str = "master_evaluations",
-    team_member_tab: str = "team_member",
-    max_header_scan_rows: int = 25,
-    max_retries: int | None = 5,
-    retry_forever: bool = False,
-    initial_wait: float = 5.0,
-    max_wait: float = 65.0,
-) -> dict:
-    """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
-    if not str(spreadsheet_id).strip():
-        raise ValueError("spreadsheet_id must be non-empty.")
-    if not str(expected_fingerprint).strip():
-        raise ValueError("expected_fingerprint must be non-empty.")
-
-    clean_items: list[dict[str, str]] = []
-    for item in rows_to_add:
-        emp_id = _normalize_roster_user_id(item.get("employee_user_id", ""))
-        sup_id = _normalize_roster_user_id(item.get("supervisor_user_id", ""))
-        if not emp_id or not sup_id:
-            continue
-        if emp_id == sup_id:
-            raise ValueError(f"Employee '{emp_id}' cannot be their own supervisor.")
-        clean_items.append(
-            {
-                "employee_user_id": emp_id,
-                "supervisor_user_id": sup_id,
-                "year": str(item.get("year") or default_year).strip(),
-                "round": str(item.get("round") or default_round).strip(),
-            }
-        )
-    if not clean_items:
-        raise ValueError("No valid employee/supervisor pairs provided to add.")
-
-    current_preview = find_missing_supervisor_candidates(
-        gc=gc,
-        spreadsheet_id=spreadsheet_id,
-        employee_ids=employee_ids,
-        default_year=default_year,
-        default_round=default_round,
-        tab_name=tab_name,
-        team_member_tab=team_member_tab,
-        max_header_scan_rows=max_header_scan_rows,
-        max_retries=max_retries,
-        retry_forever=retry_forever,
-        initial_wait=initial_wait,
-        max_wait=max_wait,
-    )
-    if current_preview["fingerprint"] != expected_fingerprint:
-        raise ValueError(
-            "Stale preview detected: master_evaluations or team_member changed since preview. "
-            "Reload missing-supervisor preview before adding rows."
-        )
-
-    headers = current_preview["headers"]
-    tm_info = current_preview["tm_info_by_uid"]
-    me_info = current_preview["me_info_by_uid"]
-
-    append_values: list[list[str]] = []
-    for item in clean_items:
-        emp_id = item["employee_user_id"]
-        sup_id = item["supervisor_user_id"]
-        emp_meta = tm_info.get(emp_id) or me_info.get(emp_id) or {}
-        sup_meta = tm_info.get(sup_id) or me_info.get(sup_id) or {}
-        row_dict = {
-            "employee_user_id": emp_id,
-            "employee_name": emp_meta.get("name", ""),
-            "employee_club": emp_meta.get("club", ""),
-            "employee_team": emp_meta.get("team", ""),
-            "evaluator_user_id": sup_id,
-            "evaluator_name": sup_meta.get("name", ""),
-            "evaluator_club": sup_meta.get("club", ""),
-            "evaluator_team": sup_meta.get("team", ""),
-            "relationship_type": "Supervisor",
-            "strength": "1",
-            "status": "ACTIVE",
-            "year": item["year"],
-            "evaluation_year": item["year"],
-            "round": item["round"],
-            "evaluation_round": item["round"],
-        }
-        append_values.append([row_dict.get(h, "") for h in headers])
-
-    app_resp = call_with_429_retry(
-        gc.http_client.request,
-        "post",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/'{tab_name}'!A1:append",
-        params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
-        json={"values": append_values},
-        max_retries=max_retries,
-        retry_forever=retry_forever,
-        initial_wait=initial_wait,
-        max_wait=max_wait,
-        context=f"append {len(append_values)} missing supervisor row(s) in '{tab_name}' ({spreadsheet_id})",
-    )
-    app_resp.raise_for_status()
-
-    return {
-        "spreadsheet_id": spreadsheet_id,
-        "tab_name": tab_name,
-        "added_count": len(append_values),
-        "added_rows": clean_items,
-    }
-
-
 _VALID_RELATIONSHIP_TYPES = ("Peer", "Supervisor", "Subordinate")
-
-
-def _assert_not_protected_system_spreadsheet(spreadsheet_id: str) -> None:
-    """Prevent destructive team-level actions from ever targeting core system spreadsheets."""
-    from src.config import (
-        ACCOUNT_SPREADSHEET_ID,
-        CHECKPOINT_SPREADSHEET_ID,
-        COLLECTED_CACHE_SPREADSHEET_ID,
-        EXPORT_TARGET_SPREADSHEET_ID,
-        FINAL_MASTER_SPREADSHEET_ID,
-        REPORT_SPREADSHEET_ID,
-        SOURCE_SPREADSHEET_ID,
-        TARGET_SPREADSHEET_ID,
-        TEMPLATE_SPREADSHEET_ID,
-    )
-
-    sid = str(spreadsheet_id or "").strip()
-    protected = {
-        str(x).strip()
-        for x in (
-            FINAL_MASTER_SPREADSHEET_ID,
-            TARGET_SPREADSHEET_ID,
-            EXPORT_TARGET_SPREADSHEET_ID,
-            CHECKPOINT_SPREADSHEET_ID,
-            REPORT_SPREADSHEET_ID,
-            ACCOUNT_SPREADSHEET_ID,
-            COLLECTED_CACHE_SPREADSHEET_ID,
-            SOURCE_SPREADSHEET_ID,
-            TEMPLATE_SPREADSHEET_ID,
-        )
-        if str(x or "").strip()
-    }
-    if sid and sid in protected:
-        raise PermissionError(
-            f"Spreadsheet '{sid}' is a protected system spreadsheet and cannot be modified or trashed as a team sheet."
-        )
 
 
 def _count_non_empty_evaluation_records(values: list[list[str]]) -> tuple[int, list[str], bool]:
     """Return (record_count, missing_eval_headers, row1_is_data) for raw master_evaluations values."""
-    from src.account_data import validate_employee_id
     from src.config import EVALUATION_COLUMNS
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     if not values:
         return 0, list(EVALUATION_COLUMNS), False
@@ -3817,7 +3219,6 @@ def _count_non_empty_evaluation_records(values: list[list[str]]) -> tuple[int, l
 
 def _count_non_empty_team_member_records(values: list[list[str]]) -> tuple[int, list[str], bool]:
     """Return (record_count, missing_required_tm_headers, row1_is_data) for raw team_member values."""
-    from src.account_data import validate_employee_id
     from src.config import STANDARDIZED_USER_COLUMNS
 
     req_tm = ("user_id", "user_eng_name", "club", "team")
@@ -3851,8 +3252,6 @@ def inspect_team_sheet_header_and_records(
     max_retries: int = 3,
 ) -> dict:
     """Inspect a team spreadsheet's accessibility, required headers, and relationship record count."""
-    import hashlib
-    import json
     from src.config import EVALUATION_COLUMNS
 
     sid = str(spreadsheet_id or "").strip()
@@ -4162,37 +3561,31 @@ def trash_empty_team_spreadsheet(
         )
 
     trashed_in_drive = False
+    drive_trash_error: str | None = None
     if trash_in_drive and sid and current["accessible"]:
-        resp = call_with_429_retry(
-            gc.http_client.request,
-            "patch",
-            f"https://www.googleapis.com/drive/v3/files/{sid}",
-            json={"trashed": True},
-            max_retries=max_retries,
-            retry_forever=False,
-            context=f"move empty team spreadsheet to Drive trash ({sid})",
-        )
-        if hasattr(resp, "raise_for_status"):
-            resp.raise_for_status()
-        trashed_in_drive = True
+        try:
+            resp = call_with_429_retry(
+                gc.http_client.request,
+                "patch",
+                f"https://www.googleapis.com/drive/v3/files/{sid}",
+                json={"trashed": True},
+                max_retries=max_retries,
+                retry_forever=False,
+                context=f"move empty team spreadsheet to Drive trash ({sid})",
+            )
+            if hasattr(resp, "raise_for_status"):
+                resp.raise_for_status()
+            trashed_in_drive = True
+        except Exception as error:
+            drive_trash_error = f"{type(error).__name__}: {error}"
 
     return {
         "spreadsheet_id": sid,
         "was_accessible": current["accessible"],
         "trashed_in_drive": trashed_in_drive,
+        "drive_trash_error": drive_trash_error,
         "relation_record_count": 0,
     }
-
-
-_NON_WORKING_ROSTER_STATUSES = {
-    "resigned",
-    "not working",
-    "not_working",
-    "not-working",
-    "inactive",
-    "terminated",
-    "left",
-}
 
 
 def find_no_relationships_candidates(
@@ -4216,8 +3609,6 @@ def find_no_relationships_candidates(
     """Discover Supervisor, Subordinate, and optional Teammate Peer candidates for NO_RELATIONSHIPS employees."""
     import hashlib
     import json
-    from src.collection_monitoring import normalize_relationship_type
-    from src.team_collection import is_template_or_empty_evaluation_row
 
     sid = str(spreadsheet_id or "").strip()
     if not sid:
@@ -4578,7 +3969,6 @@ def add_no_relationships_rows(
     max_wait: float = 65.0,
 ) -> dict:
     """Append discovered Supervisor, Subordinate, and/or Teammate Peer rows after stale-preview validation."""
-    from src.collection_monitoring import normalize_relationship_type
 
     sid = str(spreadsheet_id or "").strip()
     if not sid:

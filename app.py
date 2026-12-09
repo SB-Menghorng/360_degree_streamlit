@@ -31,12 +31,12 @@ from src.ui.components import (
     render_readonly_notice,
     render_section_header,
 )
-from src.ui.theme import inject_global_styles, stage_status_icon
 from src.ui.page_collect import render_collect_page
 from src.ui.page_export import render_export_page
 from src.ui.page_home import render_home_page
 from src.ui.page_overview import render_overview_page
 from src.ui.page_processing import render_processing_page
+from src.ui.theme import inject_global_styles, stage_status_icon
 from src.workflow_state import (
     NAV_SECTIONS,
     clear_local_session_snapshot,
@@ -100,7 +100,7 @@ def _main() -> None:
     role = render_auth_gate(viewer_pw, admin_pw)
     init_workflow_state()
     inject_global_styles()
-    if restore_local_session_snapshot():
+    if is_admin_role(role) and restore_local_session_snapshot(role=role):
         st.toast("Restored your previous session data from local cache.")
 
     report_id = get_dashboard_setting("REPORT_SPREADSHEET_ID", REPORT_SPREADSHEET_ID)
@@ -121,7 +121,12 @@ def _main() -> None:
 
         sb_c1, sb_c2 = st.columns(2)
         if sb_c1.button("Sign Out", key="sign_out_btn", width="stretch"):
-            clear_local_session_snapshot()
+            if is_admin_role(role):
+                clear_local_session_snapshot(role=role)
+            try:
+                st.query_params.pop("sid", None)
+            except Exception:
+                pass
             st.session_state.clear()
             st.rerun()
         if sb_c2.button(
@@ -132,7 +137,8 @@ def _main() -> None:
         ):
             saved_role = st.session_state.get("auth_role")
             saved_nav = st.session_state.get("nav_active_section", "Home")
-            clear_local_session_snapshot()
+            if is_admin_role(role):
+                clear_local_session_snapshot(role=role)
             st.session_state.clear()
             if saved_role:
                 st.session_state["auth_role"] = saved_role
@@ -244,7 +250,8 @@ def _main() -> None:
     else:
         render_home_page(snapshot, role)
 
-    save_local_session_snapshot()
+    if is_admin_role(role):
+        save_local_session_snapshot(role=role)
 
 
 _main()

@@ -51,12 +51,23 @@ Modular Python pipeline for ingesting, cleaning, standardizing, distributing, re
 1. Run [notebooks/01_process_and_distribute.ipynb](notebooks/01_process_and_distribute.ipynb) to process raw data, validate master relationships, optionally distribute team sheets (`RUN_TEAM_SPLIT = False` by default), and save checkpoints to `data/checkpoints/`.
 2. Run [notebooks/02_collect_and_update_master.ipynb](notebooks/02_collect_and_update_master.ipynb) to collect team sheets, validate and reconcile clean updates, export the 14-column A:N dataset (guarded by `APPROVE_FINAL_MASTER_UPLOAD = False`), and publish audit reports locally (`reports/`) and to Google Sheets (`ENABLE_SHEETS_REPORTING = True`).
 
-## Verification
+## Verification & Quality Gates
 
 Run the offline unit test suite:
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+Run Ruff lint checks (configured in `pyproject.toml`):
+```powershell
+.venv\Scripts\python.exe -m ruff check app.py src tests
+```
+
+## Documentation & AI Agent Conventions
+
+- [AGENTS.md](AGENTS.md) — Always-on repository safety rules, Master `A:N`/`O:Z` contracts, and test commands.
+- `docs/architecture/` — Implemented system overview, architecture, business rules, data contracts, workflows, and technical debt register.
+- `.agents/skills/` — Composable domain skills (`kfp-sheets-quick-actions`, `kfp-monitoring-rules`, `kfp-reconciliation-export`, `kfp-streamlit-ssot-ui`, `kfp-offline-testing`).
 
 ## Streamlit Monitoring Dashboard (Local & Public via ngrok)
 

@@ -1,11 +1,11 @@
 """Official Accounting Department employee verification (Check -> Preview -> Update)."""
 
-from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
 
 from src.account_data import validate_employee_id
+from src.config import now_phnom_penh
 from src.formalize_dashboard import assert_admin_role
 
 STATUS_MATCHED = "MATCHED"
@@ -220,7 +220,7 @@ def apply_approved_employee_updates(
         df_updated["status"] = "working"
 
     logs = list(audit_log or [])
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = now_phnom_penh().strftime("%Y-%m-%dT%H:%M:%S+07:00")
     applied_count = 0
 
     for item in preview_result.get("updates") or []:

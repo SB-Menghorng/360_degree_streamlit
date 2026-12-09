@@ -6,27 +6,12 @@ import gspread
 import pandas as pd
 
 from src.config import EVALUATION_COLUMNS, VALID_RELATIONSHIP_TYPES
+from src.core.identifiers import (
+    is_template_or_empty_evaluation_row as is_template_or_empty_evaluation_row,
+)
 from src.sheets_client import read_worksheet_values_with_retry
 
-_TEMPLATE_PLACEHOLDER_MARKERS = {"example", "sample", "template"}
 _METADATA_COLUMNS = ["_source_team", "_source_spreadsheet_id", "_source_row_number"]
-
-
-def is_template_or_empty_evaluation_row(row: dict | pd.Series) -> bool:
-    """Return True if a row is blank padding, a repeated header, or a placeholder."""
-    emp_id = str(row.get("employee_user_id", "")).strip()
-    eval_id = str(row.get("evaluator_user_id", "")).strip()
-
-    if not emp_id and not eval_id:
-        return True
-    if emp_id.lower() == "employee_user_id" or eval_id.lower() == "evaluator_user_id":
-        return True
-    if (
-        emp_id.lower() in _TEMPLATE_PLACEHOLDER_MARKERS
-        or eval_id.lower() in _TEMPLATE_PLACEHOLDER_MARKERS
-    ):
-        return True
-    return False
 
 
 def collect_all_team_evaluations(

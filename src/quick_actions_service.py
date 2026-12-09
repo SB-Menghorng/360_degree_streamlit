@@ -1,0 +1,969 @@
+"""Backend service orchestrators for Admin Quick Actions on team spreadsheets.
+
+Extracted from ``src/ui/tab_monitor.py`` so UI modules remain presentation-only while
+legacy ``tab_monitor`` imports continue working via thin facade wrappers.
+"""
+
+from typing import Any, Callable
+
+import pandas as pd
+
+from src.core.auth import assert_admin_role as require_admin
+from src.monitoring_dashboard import (
+    SnapshotPersistenceError,
+    TeamRescanError,
+    remove_team_from_registry_and_snapshot,
+    rescan_single_team_into_snapshot,
+)
+from src.registry import load_spreadsheet_registry, save_spreadsheet_registry
+from src.sheets_client import (
+    add_missing_supervisor_rows,
+    add_no_relationships_rows,
+    delete_duplicate_relationship_rows,
+    delete_duplicate_team_member_rows,
+    delete_extra_supervisor_rows,
+    delete_invalid_evaluator_rows,
+    delete_not_working_rows,
+    discover_team_spreadsheets,
+    fill_missing_evaluation_year_cells,
+    fill_missing_relationship_status_cells,
+    fill_unknown_relationship_type_cells,
+    find_duplicate_relationship_rows,
+    find_duplicate_team_member_rows,
+    find_extra_supervisor_rows,
+    find_invalid_evaluator_rows,
+    find_missing_evaluation_year_rows,
+    find_missing_relationship_status_rows,
+    find_missing_supervisor_candidates,
+    find_no_relationships_candidates,
+    find_not_working_rows,
+    find_supervisor_conflict_rows,
+    find_unknown_relationship_type_rows,
+    get_authenticated_gspread_client,
+    inspect_team_sheet_header_and_records,
+    repair_team_sheet_headers,
+    resolve_supervisor_conflict_cells,
+    trash_empty_team_spreadsheet,
+)
+
+
+def resolve_team_spreadsheet_id(snapshot: dict, team_name: str, spreadsheet_id: str = "") -> str:
+    """Resolve unique Spreadsheet ID for a team from snapshot Project_Tracker."""
+    clean_sid = str(spreadsheet_id).strip()
+    if clean_sid:
+        return clean_sid
+
+    clean_team = str(team_name).strip()
+    df_tracker = snapshot.get("reports", {}).get("project_tracker", pd.DataFrame())
+    if not df_tracker.empty and "Team Name" in df_tracker.columns and "Spreadsheet ID" in df_tracker.columns:
+        matched = df_tracker[df_tracker["Team Name"].astype(str).str.strip() == clean_team]
+        sids = [str(s).strip() for s in matched["Spreadsheet ID"].tolist() if str(s).strip()]
+        if len(set(sids)) > 1:
+            raise ValueError(
+                f"Multiple Spreadsheet IDs found for team '{clean_team}'; select the team row first."
+            )
+        if sids:
+            return sids[0]
+
+    raise ValueError(f"Could not find Spreadsheet ID for team '{clean_team}'.")
+
+
+def resolve_team_spreadsheet_id_lenient(
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+) -> str:
+    """Resolve Spreadsheet ID from snapshot or registry, returning '' if none exists."""
+    try:
+        return resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    except ValueError:
+        try:
+            reg = load_spreadsheet_registry()
+            entry = reg.get(str(team_name).strip(), {}) if isinstance(reg, dict) else {}
+            return str(entry.get("spreadsheet_id", "")).strip() if isinstance(entry, dict) else ""
+        except Exception:
+            return ""
+
+
+def _prepare_action(
+    role: str | None,
+    snapshot: dict | None,
+    action_label: str,
+    team_name: str,
+    spreadsheet_id: str,
+    gc: Any,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> tuple[str, Any]:
+    require_admin(role, action_label)
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    resolved_sid = resolve_team_spreadsheet_id(snapshot, team_name, spreadsheet_id)
+    client = gc or (client_fn or get_authenticated_gspread_client)()
+    return resolved_sid, client
+
+
+def _refresh_after_mutation(
+    *,
+    snapshot: dict,
+    team_name: str,
+    resolved_sid: str,
+    client: Any,
+    mutation_key: str,
+    mutation_result: dict,
+    success_status: str,
+    failure_prefix: str,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    do_rescan = rescan_fn or rescan_single_team_into_snapshot
+    try:
+        rescan_result = do_rescan(
+            snapshot=snapshot,
+            team_name=str(team_name).strip(),
+            spreadsheet_id=resolved_sid,
+            gc=client,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": f"{failure_prefix}_but_persistence_failed",
+            mutation_key: mutation_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": f"{failure_prefix}_but_refresh_failed",
+            mutation_key: mutation_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": success_status,
+        mutation_key: mutation_result,
+        "rescan": rescan_result,
+        "snapshot": rescan_result["snapshot"],
+    }
+
+
+def load_duplicate_roster_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    finder_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-authorized preview of duplicate team_member rows in Google Sheets."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Duplicate Roster ID", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    preview = (finder_fn or find_duplicate_team_member_rows)(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+    )
+    return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
+
+
+def execute_duplicate_roster_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    keep_row_number: int,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized duplicate deletion and single-team snapshot refresh."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Resolve Duplicate Roster ID", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    deletion_result = delete_duplicate_team_member_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        keep_row_number=keep_row_number,
+        delete_row_numbers=delete_row_numbers,
+        expected_fingerprint=expected_fingerprint,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="deletion",
+        mutation_result=deletion_result,
+        success_status="resolved",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_missing_year_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    finder_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-authorized preview of master_evaluations rows with a blank 'year' cell."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Missing Evaluation Year", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    preview = (finder_fn or find_missing_evaluation_year_rows)(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+    )
+    return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
+
+
+def execute_missing_year_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_year: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized batch year fill and single-team snapshot refresh."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Fill Missing Evaluation Year", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    update_result = fill_missing_evaluation_year_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_year=target_year,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="update",
+        mutation_result=update_result,
+        success_status="updated",
+        failure_prefix="updated",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_supervisor_conflict_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of live SUPERVISOR_CONFLICT rows in Google Sheets."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Supervisor Conflict Resolution", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_supervisor_conflict_rows(gc=client, spreadsheet_id=resolved_sid, employee_ids=employee_ids)
+
+
+def execute_supervisor_conflict_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    source_choice: str,
+    employee_ids: list[str] | tuple[str, ...],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized SUPERVISOR_CONFLICT fix on Google Sheets and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Resolve Supervisor Conflict", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    update_result = resolve_supervisor_conflict_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        source_choice=source_choice,
+        employee_ids=employee_ids,
+        expected_fingerprint=expected_fingerprint,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="update",
+        mutation_result=update_result,
+        success_status="updated",
+        failure_prefix="updated",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_not_working_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | set[str],
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of Google Sheet rows referencing NOT_WORKING IDs."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Remove Not Working Employee/Evaluator Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=target_user_ids,
+        include_team_member=include_team_member,
+    )
+
+
+def execute_not_working_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_user_ids: list[str] | tuple[str, ...] | set[str],
+    expected_fingerprint: str,
+    include_team_member: bool = True,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized deletion of NOT_WORKING rows in Google Sheets and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Remove Not Working Employee/Evaluator Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    delete_result = delete_not_working_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_user_ids=list(target_user_ids),
+        expected_fingerprint=expected_fingerprint,
+        include_team_member=include_team_member,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="delete",
+        mutation_result=delete_result,
+        success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_missing_status_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of master_evaluations rows with missing/non-ACTIVE status."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Missing Relationship Status Fill", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_missing_relationship_status_rows(gc=client, spreadsheet_id=resolved_sid, employee_id=employee_id)
+
+
+def execute_missing_status_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_status: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized missing relationship status fill on Google Sheets and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Fill Missing Relationship Status", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    update_result = fill_missing_relationship_status_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_status=target_status,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="update",
+        mutation_result=update_result,
+        success_status="updated",
+        failure_prefix="updated",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_unknown_rel_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of UNKNOWN_RELATIONSHIP_TYPE or NORMALIZED_RELATIONSHIP_TYPE rows."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Unknown Relationship Type Fix", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_unknown_relationship_type_rows(
+        gc=client, spreadsheet_id=resolved_sid, employee_id=employee_id, mode=mode
+    )
+
+
+def execute_unknown_rel_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_updates: list[dict] | list[tuple[int, str]],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "unknown",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized relationship_type fix on Google Sheets and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Fix Unknown Relationship Type", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    update_result = fill_unknown_relationship_type_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_updates=row_updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="update",
+        mutation_result=update_result,
+        success_status="updated",
+        failure_prefix="updated",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_invalid_evaluator_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "invalid_evaluator",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of INVALID_EVALUATOR or SELF_EVALUATION rows in master_evaluations."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Delete Invalid Evaluator Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_invalid_evaluator_rows(
+        gc=client, spreadsheet_id=resolved_sid, employee_id=employee_id, mode=mode
+    )
+
+
+def execute_invalid_evaluator_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    mode: str = "invalid_evaluator",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized deletion of INVALID_EVALUATOR / SELF_EVALUATION rows and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Delete Invalid Evaluator Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    delete_result = delete_invalid_evaluator_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        mode=mode,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="delete",
+        mutation_result=delete_result,
+        success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_extra_supervisor_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of active Supervisor rows for INVALID_SUPERVISOR_COUNT."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Delete Extra Supervisor Row", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_extra_supervisor_rows(gc=client, spreadsheet_id=resolved_sid, employee_id=employee_id)
+
+
+def execute_extra_supervisor_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str,
+    keep_row_number: int,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized deletion of extra Supervisor row(s) and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Delete Extra Supervisor Row", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    delete_result = delete_extra_supervisor_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        keep_row_number=keep_row_number,
+        delete_row_numbers=delete_row_numbers,
+        expected_fingerprint=expected_fingerprint,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="delete",
+        mutation_result=delete_result,
+        success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_duplicate_relationship_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only preview of DUPLICATE_RELATIONSHIP rows in master_evaluations."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Delete Duplicate Relationship Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_duplicate_relationship_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+
+
+def execute_duplicate_relationship_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized deletion of DUPLICATE_RELATIONSHIP rows and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Delete Duplicate Relationship Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    delete_result = delete_duplicate_relationship_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="delete",
+        mutation_result=delete_result,
+        success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_missing_supervisor_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated read-only lookup of missing Supervisor evaluators for MISSING_SUPERVISOR."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Add Missing Supervisor", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_missing_supervisor_candidates(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_ids=employee_ids,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+
+
+def execute_missing_supervisor_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    employee_ids: list[str] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized append of missing Supervisor row(s) and refresh team snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Add Missing Supervisor", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    add_result = add_missing_supervisor_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        rows_to_add=rows_to_add,
+        expected_fingerprint=expected_fingerprint,
+        employee_ids=employee_ids,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="add",
+        mutation_result=add_result,
+        success_status="added",
+        failure_prefix="added",
+        rescan_fn=rescan_fn,
+    )
+
+
+def extract_snapshot_not_working_ids(snapshot: dict | None) -> set[str]:
+    """Extract normalized Employee IDs marked NOT_WORKING in the current monitoring snapshot."""
+    if not isinstance(snapshot, dict):
+        return set()
+    df_mp = (snapshot.get("reports") or {}).get("member_progress")
+    if not isinstance(df_mp, pd.DataFrame) or df_mp.empty:
+        return set()
+    if "Employee ID" not in df_mp.columns or "Employment Status" not in df_mp.columns:
+        return set()
+    mask = df_mp["Employment Status"].astype(str).str.strip().str.upper() == "NOT_WORKING"
+    return {
+        str(uid).strip().upper()
+        for uid in df_mp.loc[mask, "Employee ID"].tolist()
+        if str(uid).strip()
+    }
+
+
+def load_no_relationships_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_ids: list[str] | set[str] | None = None,
+    include_teammate_peers: bool = False,
+    max_peers_per_employee: int = 5,
+    spreadsheet_id: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated lookup of Supervisor, Subordinates, and optional Teammate Peers for NO_RELATIONSHIPS."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Resolve NO_RELATIONSHIPS", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    return find_no_relationships_candidates(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_ids=employee_ids,
+        include_teammate_peers=bool(include_teammate_peers),
+        max_peers_per_employee=int(max_peers_per_employee),
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+        global_users_df=global_users_df,
+        not_working_ids=extract_snapshot_not_working_ids(snapshot),
+    )
+
+
+def execute_no_relationships_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    rows_to_add: list[dict],
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    global_users_df: pd.DataFrame | None = None,
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized append of NO_RELATIONSHIPS Supervisor/Subordinate/Peer rows and refresh snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Resolve NO_RELATIONSHIPS", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    add_result = add_no_relationships_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        rows_to_add=rows_to_add,
+        expected_fingerprint=expected_fingerprint,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+        global_users_df=global_users_df,
+        not_working_ids=extract_snapshot_not_working_ids(snapshot),
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="add",
+        mutation_result=add_result,
+        success_status="added",
+        failure_prefix="added",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_team_header_or_delete_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Admin-gated inspection of team spreadsheet headers and relationship record count."""
+    require_admin(role, "Preview Team Header Repair or Deletion")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    client = gc or (client_fn or get_authenticated_gspread_client)()
+
+    preview = inspect_team_sheet_header_and_records(client, resolved_sid)
+    if not preview["accessible"]:
+        try:
+            discovered = discover_team_spreadsheets(client, retry_forever=False)
+            for item in discovered:
+                if str(item.get("team_name", "")).strip().lower() == clean_team.lower():
+                    alt_sid = str(item.get("spreadsheet_id", "")).strip()
+                    if alt_sid and alt_sid != resolved_sid:
+                        alt_preview = inspect_team_sheet_header_and_records(client, alt_sid)
+                        if alt_preview["accessible"]:
+                            alt_preview["discovered_replacement_sid"] = alt_sid
+                            return alt_preview
+        except Exception:
+            pass
+    return preview
+
+
+def execute_team_header_repair_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized header creation/restoration and refresh the team snapshot."""
+    require_admin(role, "Add or Restore Team Headers")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    if not resolved_sid:
+        raise ValueError(f"Could not resolve Spreadsheet ID for team '{clean_team}'.")
+    client = gc or (client_fn or get_authenticated_gspread_client)()
+
+    repair_result = repair_team_sheet_headers(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        expected_fingerprint=expected_fingerprint,
+    )
+    try:
+        reg = load_spreadsheet_registry()
+        if isinstance(reg, dict) and clean_team in reg and isinstance(reg[clean_team], dict):
+            if str(reg[clean_team].get("spreadsheet_id", "")).strip() != resolved_sid:
+                reg[clean_team]["spreadsheet_id"] = resolved_sid
+                save_spreadsheet_registry(reg)
+    except Exception:
+        pass
+
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=clean_team,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="repair",
+        mutation_result=repair_result,
+        success_status="repaired",
+        failure_prefix="repaired",
+        rescan_fn=rescan_fn,
+    )
+
+
+def execute_delete_empty_team_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    expected_fingerprint: str,
+    spreadsheet_id: str = "",
+    trash_in_drive: bool = True,
+    registry_path=None,
+    reports_dir=None,
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+) -> dict:
+    """Verify master_evaluations has 0 records, optionally trash sheet, and remove team from registry & snapshot."""
+    from src.config import MONITORING_REPORTS_DIR as _DEFAULT_MON_DIR
+
+    require_admin(role, "Delete Empty Team")
+    if snapshot is None:
+        raise ValueError("No monitoring snapshot is loaded.")
+    clean_team = str(team_name).strip()
+    resolved_sid = resolve_team_spreadsheet_id_lenient(snapshot, clean_team, spreadsheet_id)
+    client = gc or (client_fn or get_authenticated_gspread_client)()
+
+    trash_result = trash_empty_team_spreadsheet(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        expected_fingerprint=expected_fingerprint,
+        trash_in_drive=trash_in_drive,
+    )
+
+    eff_reports_dir = _DEFAULT_MON_DIR if reports_dir is None else reports_dir
+    try:
+        remove_result = remove_team_from_registry_and_snapshot(
+            snapshot=snapshot,
+            team_name=clean_team,
+            spreadsheet_id=resolved_sid,
+            registry_path=registry_path,
+            reports_dir=eff_reports_dir,
+        )
+    except SnapshotPersistenceError as error:
+        return {
+            "status": "deleted_but_persistence_failed",
+            "trash": trash_result,
+            "refresh_error": str(error),
+            "snapshot": error.updated_snapshot,
+        }
+    except (TeamRescanError, Exception) as error:
+        return {
+            "status": "deleted_but_refresh_failed",
+            "trash": trash_result,
+            "refresh_error": str(error),
+            "snapshot": None,
+        }
+
+    return {
+        "status": "deleted",
+        "trash": trash_result,
+        "removal": remove_result,
+        "snapshot": remove_result["snapshot"],
+    }

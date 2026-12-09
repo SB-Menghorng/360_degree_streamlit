@@ -18,6 +18,7 @@ from src.config import (
     _load_dotenv,
     now_phnom_penh,
 )
+from src.core.sheets_utils import safe_non_overwriting_path as _unique_report_path
 from src.sheets_client import append_dataframe_to_worksheet
 
 
@@ -29,27 +30,6 @@ def generate_run_context(now: datetime | None = None) -> dict[str, str]:
         "execution_timestamp": current.strftime("%Y-%m-%dT%H:%M:%S"),
         "run_id": f"RUN_{current.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6].upper()}",
     }
-
-
-def _unique_report_path(
-    directory: Path,
-    stem: str,
-    suffix: str,
-    run_id: str,
-) -> Path:
-    """Return a non-overwriting path inside directory, appending a suffix if needed."""
-    directory.mkdir(parents=True, exist_ok=True)
-    candidate = directory / f"{stem}{suffix}"
-    if not candidate.exists():
-        return candidate
-
-    short_id = run_id.rsplit("_", 1)[-1]
-    candidate = directory / f"{stem}_{short_id}{suffix}"
-    counter = 1
-    while candidate.exists():
-        candidate = directory / f"{stem}_{short_id}_{counter}{suffix}"
-        counter += 1
-    return candidate
 
 
 def build_collection_report(

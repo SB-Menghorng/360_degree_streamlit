@@ -10,7 +10,6 @@ from streamlit.testing.v1 import AppTest
 
 from src.collection_monitoring import (
     ISSUE_DETAILS_COLUMNS,
-    PROJECT_TRACKER_COLUMNS,
     run_collection_monitoring,
 )
 from src.config import EVALUATION_COLUMNS

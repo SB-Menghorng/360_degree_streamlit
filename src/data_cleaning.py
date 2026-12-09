@@ -224,10 +224,12 @@ def _normalize_official_columns(df_official_user: pd.DataFrame) -> tuple[pd.Data
 def get_missing_official_users(
     df_official_user: pd.DataFrame,
     df_unique_standardized: pd.DataFrame,
-    drop_last_row: bool = True,
+    drop_last_row: bool = False,
 ) -> pd.DataFrame:
     """Identify official users missing from the standardized user list."""
     df_official_clean, id_col = _normalize_official_columns(df_official_user)
+    if drop_last_row and len(df_official_clean) > 0:
+        df_official_clean = df_official_clean.iloc[:-1].copy()
 
     official_ids = set(df_official_clean[id_col].dropna().astype(str).str.strip())
     standardized_ids = set(
@@ -248,18 +250,18 @@ def get_missing_official_users(
     ]
     display_cols = [c for c in desired_cols if c in df_missing.columns]
     df_missing = df_missing[display_cols]
-    if drop_last_row and len(df_missing) > 0:
-        df_missing = df_missing.iloc[:-1]
     return df_missing
 
 
 def merge_missing_into_standardized(
     df_standardized_users: pd.DataFrame,
     df_official_user: pd.DataFrame,
-    drop_last_row: bool = True,
+    drop_last_row: bool = False,
 ) -> pd.DataFrame:
     """Append missing official users into the standardized user DataFrame."""
     df_official_clean, id_col = _normalize_official_columns(df_official_user)
+    if drop_last_row and len(df_official_clean) > 0:
+        df_official_clean = df_official_clean.iloc[:-1].copy()
 
     official_ids = set(df_official_clean[id_col].dropna().astype(str).str.strip())
     standardized_ids = set(
@@ -270,8 +272,6 @@ def merge_missing_into_standardized(
     df_missing_raw = df_official_clean[
         df_official_clean[id_col].isin(missing_ids)
     ].copy()
-    if drop_last_row and len(df_missing_raw) > 0:
-        df_missing_raw = df_missing_raw.iloc[:-1]
 
     mapped_missing = pd.DataFrame({
         "user_id": df_missing_raw.get(id_col, ""),

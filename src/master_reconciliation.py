@@ -142,11 +142,16 @@ def auto_backfill_subordinate_rows(
     if not appended_rows:
         return df_master, []
 
+    append_cols = list(EVALUATION_COLUMNS) + (
+        ["Comment"] if "Comment" not in EVALUATION_COLUMNS else []
+    )
     df_out = (
-        pd.concat([df_master, pd.DataFrame(appended_rows, columns=EVALUATION_COLUMNS)], ignore_index=True)
+        pd.concat([df_master, pd.DataFrame(appended_rows, columns=append_cols)], ignore_index=True)
         .drop_duplicates(subset=["employee_user_id", "evaluator_user_id", "relationship_type"])
         .reset_index(drop=True)
     )
+    if "Comment" in df_out.columns:
+        df_out["Comment"] = df_out["Comment"].fillna("")
     return df_out, audit_entries
 
 

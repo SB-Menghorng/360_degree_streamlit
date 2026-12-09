@@ -144,6 +144,10 @@ def invalidate_from_reconciliation() -> None:
     st.session_state["tab2_previous_batch"] = None
     st.session_state["tab2_sync_result"] = None
     st.session_state["tab2_sync_error"] = ""
+    st.session_state["export_config_preview"] = None
+    st.session_state["export_config_reconcile_hash"] = ""
+    st.session_state["export_config_result"] = None
+    st.session_state["export_config_error"] = ""
 
 
 def invalidate_from_collection() -> None:

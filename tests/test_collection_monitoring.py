@@ -1,7 +1,6 @@
 """Offline unit tests for 360-degree collection monitoring (Stage 2: Account Data)."""
 
 from datetime import datetime
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -20,11 +19,7 @@ from src.account_data import (
     validate_employee_id,
 )
 from src.collection_monitoring import (
-    ISSUE_DETAILS_COLUMNS,
-    MEMBER_PROGRESS_COLUMNS,
-    MONITORING_RUN_HISTORY_COLUMNS,
     PROJECT_TRACKER_COLUMNS,
-    SYNC_REPORT_COLUMNS,
     build_progress_bar_formula,
     fetch_team_spreadsheets_data,
     load_spreadsheet_cycles,
@@ -35,7 +30,6 @@ from src.collection_monitoring import (
     run_collection_monitoring,
     save_monitoring_reports_locally,
 )
-from src.registry import load_spreadsheet_registry
 from src.config import (
     ACCOUNT_DATA_DIR,
     DEFAULT_EVALUATION_ROUND,
@@ -48,6 +42,7 @@ from src.config import (
     REPORT_WORKSHEET_NAMES,
     SPREADSHEET_CYCLES_FILE,
 )
+from src.registry import load_spreadsheet_registry
 from src.sheets_client import (
     call_with_429_retry,
     read_spreadsheet_tabs_with_retry,

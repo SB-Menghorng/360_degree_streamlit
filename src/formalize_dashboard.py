@@ -16,14 +16,12 @@ from typing import IO, Callable
 import gspread
 import pandas as pd
 
-from src.collection_monitoring import normalize_relationship_type
 from src.config import (
     CHECKPOINT_MASTER_TAB,
     CHECKPOINT_SPREADSHEET_ID,
     CHECKPOINT_USERS_TAB,
     CHECKPOINTS_DIR,
     COLLECTED_CACHE_SPREADSHEET_ID,
-    now_phnom_penh,
     COLLECTED_CACHE_WORKSHEET_NAME,
     DEFAULT_EVALUATION_YEAR,
     DEFAULT_RELATIONSHIP_STRENGTH,
@@ -35,6 +33,14 @@ from src.config import (
     REPORTS_DIR,
     TARGET_SPREADSHEET_ID,
     VALID_RELATIONSHIP_TYPES,
+    now_phnom_penh,
+)
+from src.core.auth import assert_admin_role
+from src.core.identifiers import (
+    NON_WORKING_STATUS_VALUES as _NON_WORKING_STATUS_VALUES,
+)
+from src.core.identifiers import (
+    normalize_relationship_type,
 )
 from src.export_builder import (
     build_master_export_dataframe,
@@ -72,12 +78,6 @@ REQUIRED_STANDARDIZED_USER_COLUMNS = [
 REQUIRED_MASTER_BASELINE_COLUMNS = list(EVALUATION_COLUMNS)
 _COLLECTION_METADATA_COLUMNS = ["_source_team", "_source_spreadsheet_id", "_source_row_number"]
 _RETRY_SEAL_KEY = secrets.token_bytes(32)
-
-
-def assert_admin_role(role: str | None, operation: str = "this operation") -> None:
-    """Enforce Admin-only access at the backend operation boundary."""
-    if role != "admin":
-        raise PermissionError(f"Admin authorization required for {operation}.")
 
 
 def _normalize_dataframe_strings(df: pd.DataFrame) -> pd.DataFrame:
@@ -2222,17 +2222,6 @@ def consolidate_unique_master_evaluations(
         "teams_covered": teams_covered,
         "duplicate_preview_df": pd.DataFrame(dup_preview_rows),
     }
-
-
-_NON_WORKING_STATUS_VALUES = {
-    "resigned",
-    "not working",
-    "not_working",
-    "not-working",
-    "inactive",
-    "terminated",
-    "left",
-}
 
 
 def update_baseline_users_from_collected(

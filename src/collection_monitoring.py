@@ -2,8 +2,11 @@
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import secrets
 import time
+from typing import Any
 from uuid import uuid4
 
 import gspread
@@ -14,7 +17,6 @@ try:
 except ImportError:
     tqdm = None
 
-from src.account_data import classify_employment_status, validate_employee_id
 from src.config import (
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
@@ -24,14 +26,32 @@ from src.config import (
     MIN_PEER_COUNT_MULTI_SUBORDINATE,
     MIN_PEER_COUNT_ONE_SUBORDINATE,
     MIN_SUBORDINATE_COUNT_IF_MANAGER,
-    NO_SUPERVISOR_TEAMS,
     MONITORING_REPORTS_DIR,
     MONITORING_WORKSHEET_NAMES,
+    NO_SUPERVISOR_TEAMS,
     REPORT_SPREADSHEET_ID,
-    now_phnom_penh,
     REPORT_WORKSHEET_NAMES,
     SPREADSHEET_CYCLES_FILE,
     TEAM_SPREADSHEET_PREFIX,
+    now_phnom_penh,
+)
+from src.core.identifiers import (
+    _CANONICAL_REL_TYPES as _CANONICAL_REL_TYPES,
+)
+from src.core.identifiers import (
+    _REL_NORMALIZATION_MAP as _REL_NORMALIZATION_MAP,
+)
+from src.core.identifiers import (
+    classify_employment_status,
+    is_template_or_empty_evaluation_row,
+    normalize_relationship_type,
+    validate_employee_id,
+)
+from src.core.sheets_utils import (
+    col_index_to_letter as _excel_col_letter,
+)
+from src.core.sheets_utils import (
+    safe_non_overwriting_path as _safe_non_overwriting_path,
 )
 from src.sheets_client import (
     append_dataframe_to_worksheet,
@@ -39,26 +59,96 @@ from src.sheets_client import (
     read_spreadsheet_tabs_with_retry,
     replace_worksheet_snapshot,
 )
-from src.team_collection import is_template_or_empty_evaluation_row
 from src.team_member_sync import (
     TEAM_MEMBER_SYNC_COLUMNS,
     reconcile_team_roster,
     validate_team_member_headers,
 )
 
-_CANONICAL_REL_TYPES = {"Peer", "Supervisor", "Subordinate"}
-_REL_NORMALIZATION_MAP = {
-    "peer": "Peer",
-    "Peer": "Peer",
-    "supervisor": "Supervisor",
-    "Supervisor": "Supervisor",
-    "Suppervisor": "Supervisor",
-    "suppervisor": "Supervisor",
-    "subordinate": "Subordinate",
-    "Subordinate": "Subordinate",
-    "Sabodinate": "Subordinate",
-    "sabodinate": "Subordinate",
-}
+MONITORING_METADATA_VERSION = 1
+_SCAN_PARAM_INT_KEYS: tuple[str, ...] = (
+    "min_peer_count",
+    "min_peer_count_one_subordinate",
+    "min_peer_count_multi_subordinate",
+    "exact_supervisor_count",
+    "min_subordinate_count_if_manager",
+)
+_SCAN_PARAM_REQUIRED_KEYS: tuple[str, ...] = (
+    *_SCAN_PARAM_INT_KEYS,
+    "auto_derive_subordinates",
+    "no_supervisor_teams",
+)
+
+
+def validate_scan_params(raw_params: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Validate and normalize persisted scan_params threshold configuration."""
+    if not isinstance(raw_params, dict):
+        return None, ["scan_params must be a JSON object."]
+
+    missing = [k for k in _SCAN_PARAM_REQUIRED_KEYS if k not in raw_params]
+    if missing:
+        return None, [f"scan_params missing required key(s): {', '.join(missing)}."]
+
+    errors: list[str] = []
+    normalized: dict[str, Any] = {}
+    for key in _SCAN_PARAM_INT_KEYS:
+        val = raw_params[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            errors.append(f"scan_params.{key} must be a non-negative integer.")
+        else:
+            normalized[key] = int(val)
+
+    auto_derive = raw_params["auto_derive_subordinates"]
+    if not isinstance(auto_derive, bool):
+        errors.append("scan_params.auto_derive_subordinates must be a boolean.")
+    else:
+        normalized["auto_derive_subordinates"] = auto_derive
+
+    no_sup = raw_params["no_supervisor_teams"]
+    if no_sup is None:
+        normalized["no_supervisor_teams"] = None
+    elif isinstance(no_sup, (list, tuple, set)) and all(isinstance(x, str) for x in no_sup):
+        normalized["no_supervisor_teams"] = sorted({x.strip() for x in no_sup if x.strip()})
+    else:
+        errors.append("scan_params.no_supervisor_teams must be null or a list of team names.")
+
+    if errors:
+        return None, errors
+    return normalized, []
+
+
+def validate_global_direct_reports(raw_gdr: Any) -> tuple[dict[str, list[str]] | None, list[str]]:
+    """Validate and normalize {supervisor_id: [subordinate_ids]} mapping."""
+    if not isinstance(raw_gdr, dict):
+        return None, ["global_direct_reports must be a JSON object."]
+
+    errors: list[str] = []
+    normalized: dict[str, list[str]] = {}
+    for raw_sup, raw_subs in raw_gdr.items():
+        if not isinstance(raw_sup, str) or not raw_sup.strip():
+            errors.append("global_direct_reports contains an invalid supervisor ID key.")
+            continue
+        sup_id = raw_sup.strip()
+        if not isinstance(raw_subs, (list, tuple, set)):
+            errors.append(f"global_direct_reports['{sup_id}'] must be a list of member IDs.")
+            continue
+        clean_subs: set[str] = set()
+        invalid_sub = False
+        for item in raw_subs:
+            if not isinstance(item, str) or not item.strip():
+                errors.append(f"global_direct_reports['{sup_id}'] contains an invalid member ID.")
+                invalid_sub = True
+                break
+            sub_id = item.strip()
+            if sub_id != sup_id:
+                clean_subs.add(sub_id)
+        if not invalid_sub and clean_subs:
+            normalized[sup_id] = sorted(clean_subs)
+
+    if errors:
+        return None, errors
+    return normalized, []
+
 
 PROJECT_TRACKER_COLUMNS = [
     "Evaluation Year",
@@ -149,18 +239,6 @@ MONITORING_RUN_HISTORY_COLUMNS = [
 ]
 
 
-def _excel_col_letter(zero_based_idx: int) -> str:
-    """Convert a 0-based column index to an A1 column letter (e.g., 20 -> 'U')."""
-    if zero_based_idx < 0:
-        raise ValueError(f"Column index must be non-negative, got {zero_based_idx}")
-    letters = ""
-    n = zero_based_idx + 1
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        letters = chr(65 + rem) + letters
-    return letters
-
-
 def resolve_member_requirements(
     direct_reports_count: int,
     min_peer_no_sub: int = MIN_PEER_COUNT,
@@ -230,18 +308,6 @@ def reconcile_discovered_with_registry(
     }
 
 
-def normalize_relationship_type(raw_value: object) -> tuple[str | None, bool, str]:
-    """Normalize known relationship_type spelling variants while preserving original text."""
-    original = "" if raw_value is None or (isinstance(raw_value, float) and pd.isna(raw_value)) else str(raw_value).strip()
-    if not original:
-        return None, False, ""
-    if original in _CANONICAL_REL_TYPES:
-        return original, False, original
-    if original in _REL_NORMALIZATION_MAP:
-        return _REL_NORMALIZATION_MAP[original], True, original
-    return None, False, original
-
-
 def resolve_row_evaluation_round(
     row: dict,
     cycle_entry: dict | None,
@@ -306,6 +372,34 @@ def compute_global_direct_reports(
                 direct_reports.setdefault(sup_id, set()).add(member_id)
 
     return direct_reports, all_accessible_and_valid
+
+
+def extract_direct_reports_from_users_df(
+    df_users: pd.DataFrame | None,
+    working_ids: set[str] | None = None,
+) -> dict[str, set[str]]:
+    """Extract {supervisor_id: {subordinate_ids}} from a users DataFrame (e.g. tab2_df_users)."""
+    direct_reports: dict[str, set[str]] = {}
+    if df_users is None or not isinstance(df_users, pd.DataFrame) or df_users.empty:
+        return direct_reports
+    if "user_id" not in df_users.columns or "user_supervisor_id" not in df_users.columns:
+        return direct_reports
+
+    for row in df_users.to_dict("records"):
+        raw_uid = str(row.get("user_id", "")).strip()
+        raw_sup = str(row.get("user_supervisor_id", "")).strip()
+        if not raw_uid or not raw_sup:
+            continue
+        member_id, m_issue = validate_employee_id(raw_uid)
+        if member_id is None or m_issue is not None:
+            continue
+        if working_ids is not None and classify_employment_status(member_id, working_ids) != "WORKING":
+            continue
+        sup_id, s_issue = validate_employee_id(raw_sup)
+        if sup_id is not None and s_issue is None and sup_id != member_id:
+            direct_reports.setdefault(sup_id, set()).add(member_id)
+
+    return direct_reports
 
 
 def fetch_team_spreadsheets_data(
@@ -444,6 +538,7 @@ def run_collection_monitoring(
     auto_derive_subordinates: bool = True,
     no_supervisor_teams: set[str] | list[str] | tuple[str, ...] | None = None,
     now: datetime | None = None,
+    extra_direct_reports: dict[str, set[str] | list[str]] | None = None,
 ) -> dict:
     """Run complete Round/Year collection monitoring and return all 5 report DataFrames."""
     if evaluation_round not in (1, 2):
@@ -495,6 +590,18 @@ def run_collection_monitoring(
         teams_data,
         working_ids=working_ids,
     )
+    if isinstance(extra_direct_reports, dict):
+        for raw_sup, raw_subs in extra_direct_reports.items():
+            sup_id, s_issue = validate_employee_id(str(raw_sup or "").strip())
+            if sup_id is None or s_issue is not None or not raw_subs:
+                continue
+            for raw_sub in raw_subs:
+                member_id, m_issue = validate_employee_id(str(raw_sub or "").strip())
+                if member_id is None or m_issue is not None or member_id == sup_id:
+                    continue
+                if working_ids is not None and classify_employment_status(member_id, working_ids) != "WORKING":
+                    continue
+                global_direct_reports.setdefault(sup_id, set()).add(member_id)
 
     # 2. Evaluate each discovered/registered team
     total_working_members = 0
@@ -1211,6 +1318,18 @@ def run_collection_monitoring(
         "evaluation_year": evaluation_year,
         "evaluation_round": evaluation_round,
         "global_roster_complete": global_roster_complete,
+        "global_direct_reports": {k: sorted(v) for k, v in global_direct_reports.items()},
+        "scan_params": {
+            "min_peer_count": int(min_peer_count),
+            "min_peer_count_one_subordinate": int(min_peer_count_one_subordinate),
+            "min_peer_count_multi_subordinate": int(min_peer_count_multi_subordinate),
+            "exact_supervisor_count": int(exact_supervisor_count),
+            "min_subordinate_count_if_manager": int(min_subordinate_count_if_manager),
+            "auto_derive_subordinates": bool(auto_derive_subordinates),
+            "no_supervisor_teams": (
+                list(no_supervisor_teams) if no_supervisor_teams is not None else None
+            ),
+        },
         "reports": {
             "project_tracker": df_tracker,
             "member_progress": df_members,
@@ -1222,25 +1341,37 @@ def run_collection_monitoring(
     }
 
 
-def _safe_non_overwriting_path(directory: Path, stem: str, suffix: str, run_id: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    candidate = directory / f"{stem}{suffix}"
-    if not candidate.exists():
-        return candidate
-    short_id = run_id.rsplit("_", 1)[-1]
-    candidate = directory / f"{stem}_{short_id}{suffix}"
-    counter = 1
-    while candidate.exists():
-        candidate = directory / f"{stem}_{short_id}_{counter}{suffix}"
-        counter += 1
-    return candidate
+def _atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") -> None:
+    tmp_path = target_path.parent / f".{target_path.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp_path.write_text(content, encoding=encoding)
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_csv(target_path: Path, df: pd.DataFrame) -> None:
+    tmp_path = target_path.parent / f".{target_path.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        df.to_csv(tmp_path, index=False, encoding="utf-8-sig")
+        os.replace(tmp_path, target_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def save_monitoring_reports_locally(
     monitoring_result: dict,
     reports_dir: Path = MONITORING_REPORTS_DIR,
 ) -> dict[str, Path]:
-    """Save timestamped monitoring CSVs and run_summary JSON locally without overwriting."""
+    """Save timestamped monitoring CSVs and run_summary JSON atomically without overwriting."""
     run_id = monitoring_result["run_id"]
     ts_slug = monitoring_result["timestamp_slug"]
     reports = monitoring_result["reports"]
@@ -1264,16 +1395,30 @@ def save_monitoring_reports_locally(
     }
 
     for key, out_path in paths.items():
-        reports[key].to_csv(out_path, index=False, encoding="utf-8-sig")
+        _atomic_write_csv(out_path, reports[key])
+
+    metadata_block: dict[str, Any] = {"version": MONITORING_METADATA_VERSION}
+    if monitoring_result.get("scan_params") is not None:
+        valid_sp, _ = validate_scan_params(monitoring_result["scan_params"])
+        if valid_sp is not None:
+            metadata_block["scan_params"] = valid_sp
+    if monitoring_result.get("global_direct_reports") is not None:
+        valid_gdr, _ = validate_global_direct_reports(monitoring_result["global_direct_reports"])
+        if valid_gdr is not None:
+            metadata_block["global_direct_reports"] = valid_gdr
 
     summary_path = _safe_non_overwriting_path(
         reports_dir, f"run_summary_{ts_slug}", ".json", run_id
     )
-    summary_payload = {
+    summary_payload: dict[str, Any] = {
         **monitoring_result["summary"],
         "local_files": {k: str(v) for k, v in paths.items()},
     }
-    summary_path.write_text(
+    if len(metadata_block) > 1:
+        summary_payload["monitoring_metadata"] = metadata_block
+
+    _atomic_write_text(
+        summary_path,
         json.dumps(summary_payload, indent=4, ensure_ascii=False),
         encoding="utf-8",
     )

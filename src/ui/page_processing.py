@@ -107,7 +107,7 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
                     {"label": "Collected Rows", "value": r_sum.get("collected_records", 0)},
                     {"label": "Updated", "value": r_sum.get("updated_records", 0)},
                     {"label": "Added", "value": r_sum.get("added_records", 0)},
-                    {"label": "Conflicts", "value": r_sum.get("conflict_count", 0)},
+                    {"label": "Conflicts", "value": r_sum.get("conflict_rows", 0)},
                     {"label": "Missing Employee IDs", "value": v_sum.get("missing_employee_id", 0)},
                 ])
             else:

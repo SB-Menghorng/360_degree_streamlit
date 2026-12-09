@@ -5,8 +5,11 @@ from typing import Mapping
 import pandas as pd
 import streamlit as st
 
+from src.core.auth import assert_admin_role
 from src.monitoring_dashboard import verify_access_password
 from src.ui.theme import format_status_badge, inject_global_styles, stage_status_icon
+
+require_admin = assert_admin_role
 
 
 def is_admin_role(role: str | None) -> bool:
@@ -20,12 +23,6 @@ def render_readonly_notice(section_name: str) -> None:
         f"Read-Only Mode (Viewer): You can inspect **{section_name}**, "
         "but administrative actions (collecting, editing, updating, syncing, or exporting) are disabled."
     )
-
-
-def require_admin(role: str | None, operation: str = "this operation") -> None:
-    """Enforce operation-level Admin authorization before sensitive UI or API actions."""
-    if role != "admin":
-        raise PermissionError(f"Admin authorization required for {operation}.")
 
 
 def render_auth_gate(viewer_pw: str, admin_pw: str) -> str:
@@ -117,7 +114,7 @@ def render_section_header(
                 st.caption(subtitle)
         with col_badge:
             st.markdown(
-                f"<div style='text-align:right;'></div>",
+                "<div style='text-align:right;'></div>",
                 unsafe_allow_html=True,
             )
             st.markdown(format_status_badge(badge_status))

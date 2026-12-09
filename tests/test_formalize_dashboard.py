@@ -18,7 +18,6 @@ from src.formalize_dashboard import (
     apply_staging_manual_edits,
     apply_wrong_team_resolution,
     assert_admin_role,
-    capture_destination_state,
     collect_teams_with_progress,
     commit_staging_changes_and_revalidate,
     evaluate_step4_readiness,
@@ -342,7 +341,6 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertFalse(res_mismatch["verification"]["values_match"])
 
         # 5. Successful write + O:Z intact, but audit report fails -> PARTIAL_FAILURE (not SUCCESS)
-        written_rows = [list(FINAL_MASTER_EXPORT_COLUMNS)] + df_export.fillna("").astype(str).values.tolist()
         state_after = {
             "spreadsheet_title": "List Name 360 Evaluation",
             "worksheet_title": "list Name 360-Degree",
@@ -1561,6 +1559,7 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
 
     def test_local_session_snapshot_save_restore_and_clear(self):
         import tempfile
+
         from src.workflow_state import (
             clear_local_session_snapshot,
             restore_local_session_snapshot,

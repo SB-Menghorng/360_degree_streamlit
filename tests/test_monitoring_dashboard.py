@@ -44,7 +44,7 @@ from src.ui.tab_monitor import (
     sort_project_tracker_exception_first,
     summarize_publish_result,
 )
-from src.ui.theme import TAB_CONFIGURE, TAB_FORMALIZE, TAB_MONITOR, format_status_badge
+from src.ui.theme import format_status_badge
 
 
 def _create_synthetic_snapshot(reports_dir: Path) -> Path:
@@ -475,8 +475,8 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             execute_supervisor_conflict_resolution("viewer", snap, "Building KJ", "expected", ["G4B-585"], prev["fingerprint"])
 
     def test_not_working_preview_delete_stale_and_rbac(self):
-        from src.sheets_client import find_not_working_rows, delete_not_working_rows
-        from src.ui.tab_monitor import load_not_working_preview, execute_not_working_resolution
+        from src.sheets_client import delete_not_working_rows, find_not_working_rows
+        from src.ui.tab_monitor import execute_not_working_resolution, load_not_working_preview
 
         me_values = [
             ["employee_user_id", "evaluator_user_id", "relationship_type"],
@@ -559,8 +559,11 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             execute_not_working_resolution("viewer", snap, "Finish Goods", ["G4B-1942"], prev["fingerprint"])
 
     def test_missing_relationship_status_preview_fill_stale_and_rbac(self):
-        from src.sheets_client import find_missing_relationship_status_rows, fill_missing_relationship_status_cells
-        from src.ui.tab_monitor import load_missing_status_preview, execute_missing_status_resolution
+        from src.sheets_client import (
+            fill_missing_relationship_status_cells,
+            find_missing_relationship_status_rows,
+        )
+        from src.ui.tab_monitor import execute_missing_status_resolution, load_missing_status_preview
 
         me_values = [
             ["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year", "round"],
@@ -620,8 +623,11 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             execute_missing_status_resolution("viewer", snap, "Electrical", "ACTIVE", [2, 4], prev["fingerprint"])
 
     def test_unknown_relationship_type_preview_infer_apply_stale_and_rbac(self):
-        from src.sheets_client import find_unknown_relationship_type_rows, fill_unknown_relationship_type_cells
-        from src.ui.tab_monitor import load_unknown_rel_preview, execute_unknown_rel_resolution
+        from src.sheets_client import (
+            fill_unknown_relationship_type_cells,
+            find_unknown_relationship_type_rows,
+        )
+        from src.ui.tab_monitor import execute_unknown_rel_resolution, load_unknown_rel_preview
 
         tm_values = [
             ["user_id", "user_supervisor_id"],
@@ -714,8 +720,8 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         self.assertEqual(post_calls[-1]["data"], [{"range": "'master_evaluations'!C6", "values": [["Subordinate"]]}])
 
     def test_invalid_evaluator_preview_delete_stale_and_rbac(self):
-        from src.sheets_client import find_invalid_evaluator_rows, delete_invalid_evaluator_rows
-        from src.ui.tab_monitor import load_invalid_evaluator_preview, execute_invalid_evaluator_resolution
+        from src.sheets_client import delete_invalid_evaluator_rows, find_invalid_evaluator_rows
+        from src.ui.tab_monitor import execute_invalid_evaluator_resolution, load_invalid_evaluator_preview
 
         me_values = [
             ["employee_user_id", "evaluator_user_id", "relationship_type", "year", "round"],
@@ -792,8 +798,8 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
         self.assertEqual(post_calls[-1]["requests"][0]["deleteDimension"]["range"]["startIndex"], 4)
 
     def test_extra_supervisor_preview_delete_stale_and_rbac(self):
-        from src.sheets_client import find_extra_supervisor_rows, delete_extra_supervisor_rows
-        from src.ui.tab_monitor import load_extra_supervisor_preview, execute_extra_supervisor_resolution
+        from src.sheets_client import delete_extra_supervisor_rows, find_extra_supervisor_rows
+        from src.ui.tab_monitor import execute_extra_supervisor_resolution, load_extra_supervisor_preview
 
         tm_values = [
             ["user_id", "user_supervisor_id"],
@@ -867,8 +873,11 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             execute_extra_supervisor_resolution("viewer", snap, "IT", "G4B-494", 2, [3], prev["fingerprint"])
 
     def test_duplicate_relationship_preview_delete_stale_and_rbac(self):
-        from src.sheets_client import find_duplicate_relationship_rows, delete_duplicate_relationship_rows
-        from src.ui.tab_monitor import load_duplicate_relationship_preview, execute_duplicate_relationship_resolution
+        from src.sheets_client import delete_duplicate_relationship_rows, find_duplicate_relationship_rows
+        from src.ui.tab_monitor import (
+            execute_duplicate_relationship_resolution,
+            load_duplicate_relationship_preview,
+        )
 
         me_values = [
             ["employee_user_id", "evaluator_user_id", "relationship_type", "status", "year", "round"],
@@ -934,8 +943,8 @@ class TestMonitoringDashboardBackend(unittest.TestCase):
             execute_duplicate_relationship_resolution("viewer", snap, "Building BC", [3, 5], prev["fingerprint"])
 
     def test_missing_supervisor_preview_add_stale_and_rbac(self):
-        from src.sheets_client import find_missing_supervisor_candidates, add_missing_supervisor_rows
-        from src.ui.tab_monitor import load_missing_supervisor_preview, execute_missing_supervisor_resolution
+        from src.sheets_client import add_missing_supervisor_rows, find_missing_supervisor_candidates
+        from src.ui.tab_monitor import execute_missing_supervisor_resolution, load_missing_supervisor_preview
 
         tm_values = [
             ["user_id", "user_name", "user_club", "user_team", "user_supervisor_id"],
@@ -1447,6 +1456,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
 
     def test_team_header_repair_and_empty_team_deletion_quick_action(self):
         import json
+
         from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
         from src.sheets_client import (
             inspect_team_sheet_header_and_records,
@@ -1568,11 +1578,128 @@ class TestMonitoringDashboardApp(unittest.TestCase):
             self.assertEqual(list(new_snap["reports"]["project_tracker"]["Team Name"]), ["Alpha"])
             self.assertTrue(new_snap["reports"]["issue_details"].empty)
 
+    def test_delete_empty_team_continues_when_drive_trash_raises_api_error(self):
+        import json
+
+        import gspread
+
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.sheets_client import inspect_team_sheet_header_and_records
+        from src.ui.tab_monitor import execute_delete_empty_team_resolution
+
+        ws_tm = MagicMock()
+        ws_tm.title = "team_member"
+        ws_tm.col_count = 10
+        ws_tm.row_count = 60
+        ws_tm.get_all_values.return_value = [list(STANDARDIZED_USER_COLUMNS)]
+
+        ws_me_empty = MagicMock()
+        ws_me_empty.title = "master_evaluations"
+        ws_me_empty.col_count = 12
+        ws_me_empty.row_count = 60
+        ws_me_empty.get_all_values.return_value = [list(EVALUATION_COLUMNS)]
+
+        mock_sh = MagicMock()
+        mock_sh.title = "Empty_Team_Sheet"
+        mock_sh.worksheets.return_value = [ws_tm, ws_me_empty]
+        mock_gc = MagicMock()
+        mock_gc.open_by_key.return_value = mock_sh
+
+        err_resp = MagicMock()
+        err_resp.status_code = 403
+        err_resp.reason = "Forbidden"
+        err_resp.text = '{"error": {"code": 403, "message": "Insufficient Permission"}}'
+        err_resp.json.return_value = {"error": {"code": 403, "message": "Insufficient Permission"}}
+        mock_gc.http_client.request.side_effect = gspread.exceptions.APIError(err_resp)
+
+        prev_empty = inspect_team_sheet_header_and_records(mock_gc, "sid_empty_403")
+        self.assertTrue(prev_empty["can_delete_team"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tpath = Path(tmpdir)
+            reg_file = tpath / "team_spreadsheets.json"
+            registry = {"Empty Team 67": {"spreadsheet_id": "sid_empty_403", "spreadsheet_title": "Empty"}}
+            tracker_rows = [
+                {
+                    "Team Name": "Empty Team 67",
+                    "Spreadsheet ID": "sid_empty_403",
+                    "Team Progress Status": "INSPECTION_FAILED",
+                    "Working Members": "0",
+                    "Completed Members": "0",
+                    "Members In Progress": "0",
+                    "Members Not Started": "0",
+                    "Not Working Members": "0",
+                    "Access Status": "OK",
+                    "Worksheet Status": "OK",
+                    "Header Status": "OK",
+                    "Progress Percentage": "N/A",
+                }
+            ]
+            for idx in range(1, 67):
+                tname = f"Team {idx:02d}"
+                sid = f"sid_{idx:02d}"
+                registry[tname] = {"spreadsheet_id": sid, "spreadsheet_title": tname}
+                tracker_rows.append(
+                    {
+                        "Team Name": tname,
+                        "Spreadsheet ID": sid,
+                        "Team Progress Status": "COMPLETED",
+                        "Working Members": "2",
+                        "Completed Members": "2",
+                        "Members In Progress": "0",
+                        "Members Not Started": "0",
+                        "Not Working Members": "0",
+                        "Access Status": "OK",
+                        "Worksheet Status": "OK",
+                        "Header Status": "OK",
+                        "Progress Percentage": "100.0%",
+                    }
+                )
+            reg_file.write_text(json.dumps(registry), encoding="utf-8")
+
+            snap = {
+                "run_id": "MON_OLD_67",
+                "execution_timestamp": "2026-12-09T00:00:00",
+                "evaluation_year": "2026",
+                "evaluation_round": "2",
+                "reports": {
+                    "project_tracker": pd.DataFrame(tracker_rows),
+                    "member_progress": pd.DataFrame([{"Team": "Team 01", "Employee ID": "G4A-100"}]),
+                    "issue_details": pd.DataFrame([{"Issue ID": "ISS-00001", "Team": "Empty Team 67", "Issue Type": "EMPTY_TEAM"}]),
+                    "team_member_sync": pd.DataFrame(),
+                },
+            }
+
+            outcome = execute_delete_empty_team_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="Empty Team 67",
+                expected_fingerprint=prev_empty["fingerprint"],
+                spreadsheet_id="sid_empty_403",
+                trash_in_drive=True,
+                registry_path=reg_file,
+                reports_dir=tpath / "reports",
+                gc=mock_gc,
+            )
+
+            self.assertEqual(outcome["status"], "deleted")
+            self.assertFalse(outcome["trash"]["trashed_in_drive"])
+            self.assertIn("403", outcome["trash"]["drive_trash_error"])
+
+            saved_reg = json.loads(reg_file.read_text(encoding="utf-8"))
+            self.assertNotIn("Empty Team 67", saved_reg)
+            self.assertEqual(len(saved_reg), 66)
+
+            new_snap = outcome["snapshot"]
+            self.assertEqual(new_snap["summary"]["Total Discovered Teams"], "66")
+            self.assertEqual(len(new_snap["reports"]["project_tracker"]), 66)
+            self.assertNotIn("Empty Team 67", list(new_snap["reports"]["project_tracker"]["Team Name"]))
+            self.assertTrue(new_snap["reports"]["issue_details"].empty)
+
     def test_no_relationships_supervisor_subordinate_optional_peers_quick_action(self):
         from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
         from src.sheets_client import (
             add_no_relationships_rows,
-            find_no_relationships_candidates,
         )
         from src.ui.tab_monitor import (
             execute_no_relationships_resolution,

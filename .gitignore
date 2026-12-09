@@ -44,5 +44,6 @@ Thumbs.db
 # Local checkpoints, exports, audit reports, and internal documents
 data/
 reports/
-docs/
+docs/*
+!docs/architecture/
 *.pdf

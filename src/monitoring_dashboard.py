@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import pandas as pd
 
@@ -15,6 +15,7 @@ from src.account_data import load_account_employees, load_account_employees_from
 from src.collection_monitoring import (
     ISSUE_DETAILS_COLUMNS,
     MEMBER_PROGRESS_COLUMNS,
+    MONITORING_METADATA_VERSION,
     MONITORING_RUN_HISTORY_COLUMNS,
     PROJECT_TRACKER_COLUMNS,
     SYNC_REPORT_COLUMNS,
@@ -24,6 +25,8 @@ from src.collection_monitoring import (
     reconcile_discovered_with_registry,
     run_collection_monitoring,
     save_monitoring_reports_locally,
+    validate_global_direct_reports,
+    validate_scan_params,
 )
 from src.config import (
     ACCOUNT_DATA_DIR,
@@ -42,6 +45,7 @@ from src.config import (
     REPORT_SPREADSHEET_ID,
     SPREADSHEET_CYCLES_FILE,
     TEAM_SPREADSHEET_PREFIX,
+    now_phnom_penh,
 )
 from src.registry import load_spreadsheet_registry
 from src.sheets_client import (
@@ -246,6 +250,80 @@ def _build_project_tracker_display(df_tracker_raw: pd.DataFrame) -> pd.DataFrame
     return df_display
 
 
+def parse_monitoring_metadata(summary_payload: dict | None) -> dict[str, Any]:
+    """Parse and validate persisted BUG-06 monitoring metadata from a run_summary payload."""
+    if not isinstance(summary_payload, dict):
+        return {
+            "global_direct_reports": None,
+            "scan_params": None,
+            "metadata_status": "malformed",
+            "metadata_warnings": ["run_summary payload must be a JSON object."],
+        }
+
+    warnings: list[str] = []
+    malformed = False
+
+    has_meta_key = "monitoring_metadata" in summary_payload
+    raw_meta = summary_payload.get("monitoring_metadata")
+    if has_meta_key and not isinstance(raw_meta, dict):
+        return {
+            "global_direct_reports": None,
+            "scan_params": None,
+            "metadata_status": "malformed",
+            "metadata_warnings": ["monitoring_metadata must be a JSON object."],
+        }
+
+    meta_block = raw_meta if isinstance(raw_meta, dict) else {}
+    if meta_block and "version" in meta_block:
+        ver = meta_block.get("version")
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver != MONITORING_METADATA_VERSION:
+            malformed = True
+            warnings.append(f"Unsupported monitoring_metadata version: {ver!r}.")
+
+    sp_present = "scan_params" in meta_block or "scan_params" in summary_payload
+    raw_sp = meta_block["scan_params"] if "scan_params" in meta_block else summary_payload.get("scan_params")
+    gdr_present = "global_direct_reports" in meta_block or "global_direct_reports" in summary_payload
+    raw_gdr = (
+        meta_block["global_direct_reports"]
+        if "global_direct_reports" in meta_block
+        else summary_payload.get("global_direct_reports")
+    )
+
+    valid_sp: dict[str, Any] | None = None
+    if sp_present:
+        valid_sp, sp_errs = validate_scan_params(raw_sp)
+        if sp_errs:
+            malformed = True
+            warnings.extend(sp_errs)
+
+    valid_gdr: dict[str, list[str]] | None = None
+    if gdr_present:
+        valid_gdr, gdr_errs = validate_global_direct_reports(raw_gdr)
+        if gdr_errs:
+            malformed = True
+            warnings.extend(gdr_errs)
+
+    if malformed:
+        status = "malformed"
+    elif valid_sp is not None and valid_gdr is not None:
+        status = "complete"
+    elif valid_sp is not None or valid_gdr is not None:
+        status = "partial"
+        if valid_sp is None:
+            warnings.append("Snapshot metadata is missing scan_params.")
+        if valid_gdr is None:
+            warnings.append("Snapshot metadata is missing global_direct_reports.")
+    else:
+        status = "legacy_missing"
+
+    return {
+        "global_direct_reports": valid_gdr,
+        "scan_params": valid_sp,
+        "metadata_status": status,
+        "metadata_warnings": warnings,
+    }
+
+
 def load_monitoring_snapshot(
     summary_path: Path | None = None,
     reports_dir: Path = MONITORING_REPORTS_DIR,
@@ -271,6 +349,7 @@ def load_monitoring_snapshot(
 
     df_tracker_display = _build_project_tracker_display(reports["project_tracker"])
     run_history_all = _load_aggregated_run_history(reports_dir, reports["run_history"])
+    meta_info = parse_monitoring_metadata(summary_payload)
 
     return {
         "run_id": str(summary_payload.get("Run ID", "")),
@@ -283,6 +362,10 @@ def load_monitoring_snapshot(
         "reports": reports,
         "project_tracker_display": df_tracker_display,
         "run_history_all": run_history_all,
+        "global_direct_reports": meta_info["global_direct_reports"],
+        "scan_params": meta_info["scan_params"],
+        "metadata_status": meta_info["metadata_status"],
+        "metadata_warnings": meta_info["metadata_warnings"],
     }
 
 
@@ -454,6 +537,23 @@ def filter_issue_details(
     return filtered.reset_index(drop=True)
 
 
+def _merge_direct_reports(*sources: dict | None) -> dict[str, set[str]]:
+    merged: dict[str, set[str]] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for sup_id, subs in src.items():
+            clean_sup = str(sup_id or "").strip()
+            if not clean_sup or not subs:
+                continue
+            bucket = merged.setdefault(clean_sup, set())
+            for sub_id in subs:
+                clean_sub = str(sub_id or "").strip()
+                if clean_sub and clean_sub != clean_sup:
+                    bucket.add(clean_sub)
+    return merged
+
+
 def run_live_monitoring_scan(
     progress_callback: Callable[[int, int, str], None] | None = None,
     delay_seconds: float = 1.5,
@@ -469,6 +569,7 @@ def run_live_monitoring_scan(
     skip_completed: bool = False,
     target_teams: list[str] | None = None,
     existing_snapshot: dict | None = None,
+    extra_direct_reports: dict[str, set[str]] | None = None,
 ) -> dict:
     """Run an end-to-end live Google Drive monitoring scan and save local reports."""
     gc = get_authenticated_gspread_client()
@@ -599,6 +700,10 @@ def run_live_monitoring_scan(
             "error_message": "Registered spreadsheet missing from Google Drive",
         })
 
+    merged_extra_dr = _merge_direct_reports(
+        (existing_snapshot or {}).get("global_direct_reports"),
+        extra_direct_reports,
+    )
     monitoring_result = run_collection_monitoring(
         teams_data=teams_data,
         working_ids=working_ids,
@@ -612,6 +717,7 @@ def run_live_monitoring_scan(
         min_subordinate_count_if_manager=min_subordinate_count_if_manager,
         auto_derive_subordinates=auto_derive_subordinates,
         no_supervisor_teams=no_supervisor_teams,
+        extra_direct_reports=merged_extra_dr or None,
     )
 
     is_partial_scan = (
@@ -673,6 +779,23 @@ def run_live_monitoring_scan(
             "run_history": merged_history,
         }
         monitoring_result["summary"] = merged_summary
+        monitoring_result["global_direct_reports"] = {
+            k: sorted(v)
+            for k, v in _merge_direct_reports(
+                (existing_snapshot or {}).get("global_direct_reports"),
+                monitoring_result.get("global_direct_reports"),
+            ).items()
+        }
+
+    monitoring_result["scan_params"] = {
+        "min_peer_count": int(min_peer_count),
+        "min_peer_count_one_subordinate": int(min_peer_count_one_subordinate),
+        "min_peer_count_multi_subordinate": int(min_peer_count_multi_subordinate),
+        "exact_supervisor_count": int(exact_supervisor_count),
+        "min_subordinate_count_if_manager": int(min_subordinate_count_if_manager),
+        "auto_derive_subordinates": bool(auto_derive_subordinates),
+        "no_supervisor_teams": list(no_supervisor_teams) if no_supervisor_teams is not None else None,
+    }
 
     local_paths = save_monitoring_reports_locally(
         monitoring_result=monitoring_result,
@@ -795,7 +918,7 @@ def _resolve_target_team_from_snapshot(
             resolved_team = str(row.get("Team Name", "")).strip() or clean_team
             resolved_sid = str(row.get("Spreadsheet ID", "")).strip() or clean_sid
             resolved_url = str(row.get("Spreadsheet URL", "")).strip()
-            resolved_disc = str(row.get("Discovery Status", "")).strip() or "REGISTERED"
+            resolved_disc = str(row.get("Discovery Status", "")).strip()
             return resolved_team, resolved_sid, resolved_url, resolved_disc
 
     return (
@@ -892,7 +1015,15 @@ def rescan_single_team_into_snapshot(
     reports_dir: Path | None = MONITORING_REPORTS_DIR,
     evaluation_year: str | None = None,
     evaluation_round: int | None = None,
-    min_peer_count: int = MIN_PEER_COUNT,
+    min_peer_count: int | None = None,
+    min_peer_count_one_subordinate: int | None = None,
+    min_peer_count_multi_subordinate: int | None = None,
+    exact_supervisor_count: int | None = None,
+    min_subordinate_count_if_manager: int | None = None,
+    auto_derive_subordinates: bool | None = None,
+    no_supervisor_teams: list[str] | set[str] | tuple[str, ...] | None = None,
+    extra_direct_reports: dict[str, set[str]] | None = None,
+    require_metadata: bool = False,
 ) -> dict:
     """Re-scan only the specified team from Google Sheets and merge into a new snapshot."""
     if snapshot is None or "reports" not in snapshot:
@@ -916,6 +1047,62 @@ def rescan_single_team_into_snapshot(
                 f"Ambiguous team name '{target_team}' appears {len(same_name_rows)} times in Project_Tracker; "
                 "cannot safely merge Team-only reports without risking unrelated records."
             )
+
+    all_explicit_thresholds = all(
+        x is not None
+        for x in (
+            min_peer_count,
+            min_peer_count_one_subordinate,
+            min_peer_count_multi_subordinate,
+            exact_supervisor_count,
+            min_subordinate_count_if_manager,
+            auto_derive_subordinates,
+        )
+    )
+    snap_meta_status = str(snapshot.get("metadata_status") or "").strip()
+    raw_snap_sp = snapshot.get("scan_params")
+    raw_snap_gdr = snapshot.get("global_direct_reports")
+    sp_valid, sp_errs = (
+        validate_scan_params(raw_snap_sp) if raw_snap_sp is not None else (None, [])
+    )
+    gdr_valid, gdr_errs = (
+        validate_global_direct_reports(raw_snap_gdr) if raw_snap_gdr is not None else (None, [])
+    )
+
+    if (sp_errs or snap_meta_status == "malformed") and not all_explicit_thresholds:
+        raise TeamRescanError(
+            "Snapshot monitoring scan_params metadata is malformed; run a full monitoring scan "
+            "or provide explicit scan thresholds before rescanning."
+        )
+    if (gdr_errs or snap_meta_status == "malformed") and extra_direct_reports is None:
+        raise TeamRescanError(
+            "Snapshot monitoring global_direct_reports metadata is malformed; run a full "
+            "monitoring scan or provide explicit extra_direct_reports before rescanning."
+        )
+
+    rescan_warnings: list[str] = []
+    if require_metadata:
+        if sp_valid is None and not all_explicit_thresholds:
+            raise TeamRescanError(
+                "Snapshot is missing persisted scan_params metadata; cannot rescan with require_metadata=True."
+            )
+        if gdr_valid is None and extra_direct_reports is None:
+            raise TeamRescanError(
+                "Snapshot is missing persisted global_direct_reports metadata; cannot rescan with require_metadata=True."
+            )
+
+    if sp_valid is None and not all_explicit_thresholds:
+        rescan_warnings.append(
+            "Snapshot is missing persisted scan_params metadata; using config defaults for this rescan only."
+        )
+    if gdr_valid is None and extra_direct_reports is None:
+        rescan_warnings.append(
+            "Snapshot is missing persisted global_direct_reports metadata; cross-team direct reports may be incomplete."
+        )
+
+    has_verified_scan_params = (sp_valid is not None) or all_explicit_thresholds
+    has_verified_gdr = (gdr_valid is not None) or (extra_direct_reports is not None)
+    used_default_thresholds = not has_verified_scan_params
 
     eval_year = str(evaluation_year or snapshot.get("evaluation_year") or DEFAULT_EVALUATION_YEAR)
     eval_round = int(evaluation_round or snapshot.get("evaluation_round") or DEFAULT_EVALUATION_ROUND)
@@ -954,10 +1141,11 @@ def rescan_single_team_into_snapshot(
         working_ids = account_info["working_ids"]
         registry = load_spreadsheet_registry()
         spreadsheet_cycles = load_spreadsheet_cycles(SPREADSHEET_CYCLES_FILE)
+        reg_entries = registry.get("teams") if isinstance(registry.get("teams"), dict) else registry
         reg_ids = {
             str(entry.get("spreadsheet_id", "")).strip()
-            for entry in registry.get("teams", {}).values()
-            if isinstance(entry, dict)
+            for entry in (reg_entries or {}).values()
+            if isinstance(entry, dict) and str(entry.get("spreadsheet_id", "")).strip()
         }
         if not target_discovery:
             target_discovery = "REGISTERED" if target_sid in reg_ids else "UNREGISTERED"
@@ -987,13 +1175,60 @@ def rescan_single_team_into_snapshot(
         if missing_tabs:
             raise TeamRescanError(team_record["error_message"])
 
+        snap_params = sp_valid if sp_valid is not None else {}
+        eff_min_peer = int(
+            snap_params.get("min_peer_count", MIN_PEER_COUNT)
+            if min_peer_count is None
+            else min_peer_count
+        )
+        eff_min_peer_1 = int(
+            snap_params.get("min_peer_count_one_subordinate", MIN_PEER_COUNT_ONE_SUBORDINATE)
+            if min_peer_count_one_subordinate is None
+            else min_peer_count_one_subordinate
+        )
+        eff_min_peer_2 = int(
+            snap_params.get("min_peer_count_multi_subordinate", MIN_PEER_COUNT_MULTI_SUBORDINATE)
+            if min_peer_count_multi_subordinate is None
+            else min_peer_count_multi_subordinate
+        )
+        eff_exact_sup = int(
+            snap_params.get("exact_supervisor_count", EXACT_SUPERVISOR_COUNT)
+            if exact_supervisor_count is None
+            else exact_supervisor_count
+        )
+        eff_min_sub_mgr = int(
+            snap_params.get("min_subordinate_count_if_manager", MIN_SUBORDINATE_COUNT_IF_MANAGER)
+            if min_subordinate_count_if_manager is None
+            else min_subordinate_count_if_manager
+        )
+        eff_auto_derive = bool(
+            snap_params.get("auto_derive_subordinates", True)
+            if auto_derive_subordinates is None
+            else auto_derive_subordinates
+        )
+        eff_no_sup_teams = (
+            snap_params.get("no_supervisor_teams")
+            if no_supervisor_teams is None
+            else no_supervisor_teams
+        )
+        merged_extra_dr = _merge_direct_reports(
+            gdr_valid,
+            extra_direct_reports,
+        )
         team_monitoring = run_collection_monitoring(
             teams_data=[team_record],
             working_ids=working_ids,
             spreadsheet_cycles=spreadsheet_cycles,
             evaluation_year=eval_year,
             evaluation_round=eval_round,
-            min_peer_count=min_peer_count,
+            min_peer_count=eff_min_peer,
+            min_peer_count_one_subordinate=eff_min_peer_1,
+            min_peer_count_multi_subordinate=eff_min_peer_2,
+            exact_supervisor_count=eff_exact_sup,
+            min_subordinate_count_if_manager=eff_min_sub_mgr,
+            auto_derive_subordinates=eff_auto_derive,
+            no_supervisor_teams=eff_no_sup_teams,
+            extra_direct_reports=merged_extra_dr or None,
         )
     except TeamRescanError:
         raise
@@ -1084,6 +1319,40 @@ def rescan_single_team_into_snapshot(
         "team_member_sync": merged_sync,
         "run_history": merged_history,
     }
+    merged_gdr_out: dict[str, list[str]] | None = None
+    if has_verified_gdr:
+        merged_gdr_out = {
+            k: sorted(v)
+            for k, v in _merge_direct_reports(
+                gdr_valid,
+                extra_direct_reports,
+                team_monitoring.get("global_direct_reports"),
+            ).items()
+        }
+
+    verified_scan_params_out: dict[str, Any] | None = None
+    if has_verified_scan_params:
+        verified_scan_params_out = {
+            "min_peer_count": eff_min_peer,
+            "min_peer_count_one_subordinate": eff_min_peer_1,
+            "min_peer_count_multi_subordinate": eff_min_peer_2,
+            "exact_supervisor_count": eff_exact_sup,
+            "min_subordinate_count_if_manager": eff_min_sub_mgr,
+            "auto_derive_subordinates": eff_auto_derive,
+            "no_supervisor_teams": (
+                sorted({str(x).strip() for x in eff_no_sup_teams if str(x).strip()})
+                if eff_no_sup_teams is not None
+                else None
+            ),
+        }
+
+    if has_verified_scan_params and has_verified_gdr:
+        updated_meta_status = "complete"
+    elif has_verified_scan_params or has_verified_gdr:
+        updated_meta_status = "partial"
+    else:
+        updated_meta_status = "legacy_missing"
+
     merged_monitoring_result = {
         "run_id": new_run_id,
         "execution_timestamp": new_exec_ts,
@@ -1092,6 +1361,8 @@ def rescan_single_team_into_snapshot(
         "evaluation_round": eval_round,
         "reports": merged_reports,
         "summary": merged_summary,
+        **({"global_direct_reports": merged_gdr_out} if merged_gdr_out is not None else {}),
+        **({"scan_params": verified_scan_params_out} if verified_scan_params_out is not None else {}),
     }
 
     updated_snapshot = {
@@ -1109,6 +1380,10 @@ def rescan_single_team_into_snapshot(
             if reports_dir is not None
             else merged_history
         ),
+        "global_direct_reports": merged_gdr_out,
+        "scan_params": verified_scan_params_out,
+        "metadata_status": updated_meta_status,
+        "metadata_warnings": rescan_warnings,
     }
 
     local_paths = None
@@ -1137,6 +1412,9 @@ def rescan_single_team_into_snapshot(
         "spreadsheet_id": target_sid,
         "local_paths": local_paths,
         "team_issues_count": len(team_reports["issue_details"]),
+        "metadata_status": updated_meta_status,
+        "metadata_warnings": rescan_warnings,
+        "used_default_thresholds": used_default_thresholds,
     }
 
 
@@ -1148,8 +1426,8 @@ def remove_team_from_registry_and_snapshot(
     reports_dir: Path | None = MONITORING_REPORTS_DIR,
 ) -> dict:
     """Unregister an empty/deleted team from team_spreadsheets.json and remove it from the monitoring snapshot."""
-    from datetime import datetime, timezone
     import secrets
+
     from src.config import REGISTRY_JSON_FILE
     from src.registry import save_spreadsheet_registry
 
@@ -1218,9 +1496,9 @@ def remove_team_from_registry_and_snapshot(
         team_col="Team",
     ).reset_index(drop=True)
 
-    now_utc = datetime.now(timezone.utc)
-    ts_slug = now_utc.strftime("%Y%m%d_%H%M%S")
-    new_exec_ts = now_utc.strftime("%Y-%m-%dT%H:%M:%S")
+    now_pp = now_phnom_penh()
+    ts_slug = now_pp.strftime("%Y%m%d_%H%M%S")
+    new_exec_ts = now_pp.strftime("%Y-%m-%dT%H:%M:%S")
     new_run_id = f"MON_{ts_slug}_{secrets.token_hex(3).upper()}"
     eval_year = str(snapshot.get("evaluation_year") or DEFAULT_EVALUATION_YEAR)
     eval_round = int(snapshot.get("evaluation_round") or DEFAULT_EVALUATION_ROUND)
@@ -1242,6 +1520,16 @@ def remove_team_from_registry_and_snapshot(
         "team_member_sync": kept_sync,
         "run_history": merged_history,
     }
+    rem_sp, _ = (
+        validate_scan_params(snapshot.get("scan_params"))
+        if snapshot.get("scan_params") is not None
+        else (None, [])
+    )
+    rem_gdr, _ = (
+        validate_global_direct_reports(snapshot.get("global_direct_reports"))
+        if snapshot.get("global_direct_reports") is not None
+        else (None, [])
+    )
     merged_monitoring_result = {
         "run_id": new_run_id,
         "execution_timestamp": new_exec_ts,
@@ -1250,6 +1538,8 @@ def remove_team_from_registry_and_snapshot(
         "evaluation_round": eval_round,
         "reports": merged_reports,
         "summary": merged_summary,
+        **({"global_direct_reports": rem_gdr} if rem_gdr is not None else {}),
+        **({"scan_params": rem_sp} if rem_sp is not None else {}),
     }
 
     updated_snapshot = {
@@ -1266,6 +1556,18 @@ def remove_team_from_registry_and_snapshot(
             _load_aggregated_run_history(reports_dir, merged_history)
             if reports_dir is not None
             else merged_history
+        ),
+        "global_direct_reports": rem_gdr,
+        "scan_params": rem_sp,
+        **(
+            {"metadata_status": snapshot["metadata_status"]}
+            if "metadata_status" in snapshot
+            else {}
+        ),
+        **(
+            {"metadata_warnings": snapshot["metadata_warnings"]}
+            if "metadata_warnings" in snapshot
+            else {}
         ),
     }
 

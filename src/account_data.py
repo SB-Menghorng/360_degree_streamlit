@@ -1,37 +1,28 @@
 """Authoritative Account Excel loader, ID integrity validator, and employment classifier."""
 
-from dataclasses import dataclass
 from pathlib import Path
-import re
 import xml.etree.ElementTree as ET
 import zipfile
 
 from src.config import ACCOUNT_DATA_DIR
+from src.core.identifiers import (
+    _EXCEL_ERROR_TOKENS as _EXCEL_ERROR_TOKENS,
+)
+from src.core.identifiers import (
+    _VALID_ID_PATTERN as _VALID_ID_PATTERN,
+)
+from src.core.identifiers import (
+    _ParsedCell,
+    validate_employee_id,
+)
+from src.core.identifiers import (
+    classify_employment_status as classify_employment_status,
+)
 
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _NS = {"main": _MAIN_NS}
-
-_VALID_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-_EXCEL_ERROR_TOKENS = {
-    "#N/A",
-    "#VALUE!",
-    "#REF!",
-    "#DIV/0!",
-    "#NAME?",
-    "#NUM!",
-    "#NULL!",
-    "#GETTING_DATA",
-}
-
-
-@dataclass(frozen=True)
-class _ParsedCell:
-    value: str
-    is_formula_no_cache: bool = False
-    is_ambiguous_numeric: bool = False
-    is_error_cell: bool = False
 
 
 def _col_letters_to_index(col_letters: str) -> int:
@@ -249,52 +240,6 @@ def _find_code_worksheet_and_header(
                     return sheet_name, row_idx, col_idx, rows
 
     raise ValueError(f"Could not find required '{header_label}' header in any worksheet.")
-
-
-def validate_employee_id(
-    raw_value: str | _ParsedCell | None,
-) -> tuple[str | None, str | None]:
-    """Validate and normalize an employee ID without guessing malformed/ambiguous values."""
-    if isinstance(raw_value, _ParsedCell):
-        if raw_value.is_formula_no_cache:
-            return None, "FORMULA_NO_CACHE"
-        if raw_value.is_error_cell:
-            return None, "MALFORMED_EMPLOYEE_ID"
-        if raw_value.is_ambiguous_numeric:
-            return None, "AMBIGUOUS_NUMERIC_ID"
-        text = raw_value.value
-    else:
-        text = "" if raw_value is None else str(raw_value)
-
-    cleaned = text.strip()
-    if not cleaned:
-        return None, "BLANK"
-
-    upper = cleaned.upper()
-    if upper in _EXCEL_ERROR_TOKENS or upper in {"NAN", "NONE", "NULL", "INVALID ID"}:
-        return None, "MALFORMED_EMPLOYEE_ID"
-
-    if "e" in cleaned.lower() and re.fullmatch(r"[+-]?\d+(?:\.\d+)?[eE][+-]?\d+", cleaned):
-        return None, "AMBIGUOUS_NUMERIC_ID"
-
-    if "." in cleaned:
-        return None, "AMBIGUOUS_NUMERIC_ID"
-
-    if not _VALID_ID_PATTERN.fullmatch(upper):
-        return None, "MALFORMED_EMPLOYEE_ID"
-
-    return upper, None
-
-
-def classify_employment_status(
-    employee_id: str | _ParsedCell | None,
-    working_ids: set[str],
-) -> str:
-    """Classify an employee ID as WORKING, NOT_WORKING, or UNKNOWN."""
-    normalized_id, issue_code = validate_employee_id(employee_id)
-    if issue_code is not None or normalized_id is None:
-        return "UNKNOWN"
-    return "WORKING" if normalized_id in working_ids else "NOT_WORKING"
 
 
 def is_valid_account_excel(path: Path) -> bool:

@@ -1,6 +1,5 @@
 """Export page: separate target configuration, read-only Master template, preview & safe export."""
 
-import pandas as pd
 import streamlit as st
 
 from src.config import (
@@ -36,6 +35,7 @@ from src.workflow_state import (
 
 def _invalidate_export_preview() -> None:
     st.session_state["export_config_preview"] = None
+    st.session_state["export_config_reconcile_hash"] = ""
     st.session_state["export_config_result"] = None
     st.session_state["export_config_error"] = ""
 
@@ -55,6 +55,7 @@ def _init_export_config_state() -> None:
     )
     st.session_state.setdefault("export_master_template_info", None)
     st.session_state.setdefault("export_config_preview", None)
+    st.session_state.setdefault("export_config_reconcile_hash", "")
     st.session_state.setdefault("export_config_result", None)
     st.session_state.setdefault("export_config_error", "")
 
@@ -172,6 +173,9 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             )
             or ""
         ).strip()
+        pending_ws = st.session_state.pop("_pending_export_target_ws_name", None)
+        if pending_ws is not None:
+            st.session_state["export_target_ws_name"] = str(pending_ws)
         target_ws = str(
             d_c2.text_input(
                 "Destination Worksheet Name",
@@ -221,7 +225,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                     key="export_existing_ws_sel",
                 )
                 if picked_ws != "(Keep custom name above)" and picked_ws != target_ws:
-                    st.session_state["export_target_ws_name"] = picked_ws
+                    st.session_state["_pending_export_target_ws_name"] = picked_ws
                     _invalidate_export_preview()
                     st.rerun()
 
@@ -303,10 +307,13 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                     column_headers=cleaned_cols,
                     master_spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
                 )
+                p_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
                 st.session_state["export_config_preview"] = prev
+                st.session_state["export_config_reconcile_hash"] = p_hash
                 st.session_state["export_config_error"] = ""
             except Exception as exc:
                 st.session_state["export_config_preview"] = None
+                st.session_state["export_config_reconcile_hash"] = ""
                 st.session_state["export_config_error"] = str(exc)
 
     if st.session_state.get("export_config_error"):
@@ -384,11 +391,9 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                             grid_cols=prev["grid_cols"],
                             master_spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
                         )
-                        st.session_state["export_config_result"] = res
-                        st.session_state["tab2_sync_result"] = res
                         p_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
-                        st.session_state["tab2_export_preview"] = prev
-                        st.session_state["tab2_preview_reconcile_hash"] = p_hash
+                        st.session_state["export_config_result"] = res
+                        st.session_state["export_config_reconcile_hash"] = p_hash
                         record_stage_audit_event(
                             "export",
                             role,

@@ -10,6 +10,7 @@ from src.config import (
     CHECKPOINTS_DIR,
     COLLECTED_CACHE_SPREADSHEET_ID,
     COLLECTED_CACHE_WORKSHEET_NAME,
+    now_phnom_penh,
 )
 from src.formalize_dashboard import (
     assert_admin_role,
@@ -383,8 +384,6 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                     disabled=(not registry or (source_mode == "reuse" and not plan["teams_to_fetch"])),
                     width="stretch",
                 ):
-                    from datetime import datetime, timezone
-
                     assert_admin_role(role, "collect team evaluations")
                     with st.status("Executing Team Collection Plan...", expanded=True) as status_box:
                         steps_box = st.empty()
@@ -405,7 +404,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                             )
 
                         def _append_clog(text: str) -> None:
-                            ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                            ts = now_phnom_penh().strftime("%H:%M:%S")
                             log_lines.append(f"[{ts}] {text}")
                             log_box.code("\n".join(log_lines[-12:]), language="text")
 
