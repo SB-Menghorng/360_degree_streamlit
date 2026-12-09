@@ -1856,6 +1856,290 @@ class TestMonitoringDashboardApp(unittest.TestCase):
         self.assertEqual(len(appended_payloads[0]["values"]), 3)
         mock_rescan.assert_called_once()
 
+    def test_insufficient_peers_quick_action_reuses_no_relationships_workflow(self):
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.sheets_client import add_no_relationships_rows
+        from src.ui.tab_monitor import (
+            execute_no_relationships_resolution,
+            load_no_relationships_preview,
+        )
+
+        # Team "alpha" roster:
+        # - MGR-01: manager with INSUFFICIENT_PEERS (already has 1 Peer PEER-01; missing Supervisor DIR-01 via
+        #   global_users_df, missing Subordinates SUB-01 & SUB-02, plus teammates TM-RECIP & TM-OTHER)
+        # - STAFF-01: staff with INSUFFICIENT_PEERS (already has Supervisor MGR-01 and Peer PEER-01; should NOT
+        #   re-suggest MGR-01 or PEER-01 as Peer, and should suggest TM-RECIP, SUB-01, SUB-02, TM-OTHER)
+        tm_rows = [
+            list(STANDARDIZED_USER_COLUMNS),
+            ["MGR-01", "", "MANAGER ONE", "", "", "", "Ops", "alpha", "", "working"],
+            ["STAFF-01", "", "STAFF ONE", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+            ["PEER-01", "", "EXISTING PEER", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+            ["SUB-01", "", "DIRECT REPORT 1", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+            ["SUB-02", "", "DIRECT REPORT 2", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+            ["TM-RECIP", "", "RECIPROCAL TEAMMATE", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+            ["TM-OTHER", "", "OTHER TEAMMATE", "DIR-01", "", "", "Ops", "alpha", "", "working"],
+            ["TM-RESIGNED", "", "RESIGNED USER", "MGR-01", "", "", "Ops", "alpha", "", "resigned"],
+            ["TM-NOTWORK", "", "SNAPSHOT NOT WORKING", "MGR-01", "", "", "Ops", "alpha", "", "working"],
+        ]
+        me_rows = [
+            list(EVALUATION_COLUMNS),
+            # MGR-01 already has 1 active Peer (PEER-01) -> triggers INSUFFICIENT_PEERS
+            ["MGR-01", "MANAGER ONE", "Ops", "alpha", "PEER-01", "EXISTING PEER", "Ops", "alpha", "Peer", "1", "ACTIVE", "2026"],
+            # STAFF-01 already has active Supervisor (MGR-01) and 1 active Peer (PEER-01) -> INSUFFICIENT_PEERS
+            ["STAFF-01", "STAFF ONE", "Ops", "alpha", "MGR-01", "MANAGER ONE", "Ops", "alpha", "Supervisor", "1", "ACTIVE", "2026"],
+            ["STAFF-01", "STAFF ONE", "Ops", "alpha", "PEER-01", "EXISTING PEER", "Ops", "alpha", "Peer", "1", "ACTIVE", "2026"],
+            # Reciprocal peers: TM-RECIP already lists MGR-01 and STAFF-01 as Peer
+            ["TM-RECIP", "RECIPROCAL TEAMMATE", "Ops", "alpha", "MGR-01", "MANAGER ONE", "Ops", "alpha", "Peer", "1", "ACTIVE", "2026"],
+            ["TM-RECIP", "RECIPROCAL TEAMMATE", "Ops", "alpha", "STAFF-01", "STAFF ONE", "Ops", "alpha", "Peer", "1", "ACTIVE", "2026"],
+        ]
+        global_users = pd.DataFrame([
+            {"user_id": "MGR-01", "user_eng_name": "MANAGER ONE", "club": "Ops", "team": "alpha", "user_supervisor_id": "DIR-01", "status": "working"},
+            {"user_id": "DIR-01", "user_eng_name": "DIRECTOR ONE", "club": "Exec", "team": "CEO", "user_supervisor_id": "", "status": "working"},
+        ])
+
+        mock_gc = MagicMock()
+        appended_payloads: list[dict] = []
+
+        def _fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get" and "'team_member'" in url:
+                resp.json.return_value = {"values": tm_rows}
+            elif method == "get" and "'master_evaluations'" in url:
+                resp.json.return_value = {"values": me_rows}
+            elif method == "post" and ":append" in url:
+                appended_payloads.append(kwargs.get("json", {}))
+                resp.json.return_value = {"updates": {"updatedRows": len(kwargs.get("json", {}).get("values", []))}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = _fake_request
+
+        snap = {
+            "run_id": "MON_ALPHA",
+            "evaluation_year": "2026",
+            "evaluation_round": "2",
+            "reports": {
+                "project_tracker": pd.DataFrame([
+                    {"Team Name": "alpha", "Spreadsheet ID": "sid_alpha", "Team Progress Status": "IN_PROGRESS"},
+                ]),
+                "member_progress": pd.DataFrame([
+                    {"Team": "alpha", "Employee ID": "TM-NOTWORK", "Employment Status": "NOT_WORKING"},
+                    {"Team": "alpha", "Employee ID": "MGR-01", "Employment Status": "WORKING"},
+                    {"Team": "alpha", "Employee ID": "STAFF-01", "Employment Status": "WORKING"},
+                ]),
+                "issue_details": pd.DataFrame([
+                    {"Issue ID": "ISS-00101", "Team": "alpha", "Employee ID": "MGR-01", "Issue Type": "INSUFFICIENT_PEERS"},
+                    {"Issue ID": "ISS-00102", "Team": "alpha", "Employee ID": "STAFF-01", "Issue Type": "INSUFFICIENT_PEERS"},
+                ]),
+                "team_member_sync": pd.DataFrame(),
+            },
+        }
+
+        # 1. Viewer RBAC blocked
+        with self.assertRaises(PermissionError):
+            load_no_relationships_preview("viewer", snap, "alpha", employee_ids=["MGR-01"], include_teammate_peers=True, gc=mock_gc)
+
+        # 2. Preview for MGR-01 discovers Supervisor (DIR-01), Subordinates (STAFF-01, SUB-01, SUB-02, TM-RECIP),
+        #    and remaining working teammate Peer (TM-OTHER) while skipping existing Peer (PEER-01), resigned, and NOT_WORKING
+        prev_mgr = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="alpha",
+            employee_ids=["MGR-01"],
+            include_teammate_peers=True,
+            max_peers_per_employee=5,
+            global_users_df=global_users,
+            gc=mock_gc,
+        )
+        mgr_pairs = [(r["relationship_type"], r["evaluator_user_id"]) for r in prev_mgr["rows"]]
+        self.assertIn(("Supervisor", "DIR-01"), mgr_pairs)
+        self.assertIn(("Subordinate", "SUB-01"), mgr_pairs)
+        self.assertIn(("Subordinate", "SUB-02"), mgr_pairs)
+        self.assertIn(("Peer", "TM-OTHER"), mgr_pairs)
+        # Existing Peer PEER-01, resigned TM-RESIGNED, and snapshot NOT_WORKING TM-NOTWORK must never be suggested
+        mgr_eval_ids = {r["evaluator_user_id"] for r in prev_mgr["rows"]}
+        self.assertNotIn("PEER-01", mgr_eval_ids)
+        self.assertNotIn("TM-RESIGNED", mgr_eval_ids)
+        self.assertNotIn("TM-NOTWORK", mgr_eval_ids)
+
+        # 3. Preview for STAFF-01 must NOT re-suggest existing Supervisor MGR-01 or existing Peer PEER-01 as Peer
+        prev_staff = load_no_relationships_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="alpha",
+            employee_ids=["STAFF-01"],
+            include_teammate_peers=True,
+            max_peers_per_employee=4,
+            global_users_df=global_users,
+            gc=mock_gc,
+        )
+        staff_pairs = [(r["relationship_type"], r["evaluator_user_id"]) for r in prev_staff["rows"]]
+        self.assertEqual(prev_staff["supervisor_count"], 0)
+        self.assertEqual(
+            staff_pairs,
+            [
+                ("Peer", "TM-RECIP"),  # Reciprocal peer prioritized first
+                ("Peer", "SUB-01"),    # Same-supervisor teammate
+                ("Peer", "SUB-02"),    # Same-supervisor teammate
+                ("Peer", "TM-OTHER"),  # Other working team_member
+            ],
+        )
+
+        # 4. Stale fingerprint rejected
+        with self.assertRaises(ValueError):
+            add_no_relationships_rows(
+                mock_gc,
+                "sid_alpha",
+                prev_mgr["rows"],
+                "stale_fp",
+                default_year="2026",
+                default_round="2",
+                global_users_df=global_users,
+            )
+
+        # 5. Execute resolution appends discovered rows and rescans single team into snapshot
+        with patch("src.ui.tab_monitor.rescan_single_team_into_snapshot") as mock_rescan:
+            mock_rescan.return_value = {"snapshot": snap, "team_name": "alpha"}
+            outcome = execute_no_relationships_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="alpha",
+                rows_to_add=prev_mgr["rows"],
+                expected_fingerprint=prev_mgr["fingerprint"],
+                global_users_df=global_users,
+                gc=mock_gc,
+            )
+        self.assertEqual(outcome["status"], "added")
+        self.assertEqual(outcome["add"]["added_count"], len(prev_mgr["rows"]))
+        self.assertEqual(len(appended_payloads), 1)
+        self.assertEqual(len(appended_payloads[0]["values"]), len(prev_mgr["rows"]))
+        mock_rescan.assert_called_once()
+
+    def test_insufficient_peers_quick_action_ui_panel_and_dual_panel_isolation(self):
+        def _run_panel_app(snapshot_arg, no_rel_df, insuff_df):
+            import streamlit as st
+
+            from src.ui.tab_monitor import _render_no_relationships_resolution_panel
+
+            if not no_rel_df.empty:
+                _render_no_relationships_resolution_panel(
+                    role="admin",
+                    snapshot=snapshot_arg,
+                    no_rel_issues=no_rel_df,
+                    selected_sid="sid_alpha",
+                    cache_clear_cb=lambda: st.session_state.__setitem__("_cache_cleared", True),
+                    mode="no_relationships",
+                )
+            if not insuff_df.empty:
+                _render_no_relationships_resolution_panel(
+                    role="admin",
+                    snapshot=snapshot_arg,
+                    no_rel_issues=insuff_df,
+                    selected_sid="sid_alpha",
+                    cache_clear_cb=lambda: st.session_state.__setitem__("_cache_cleared", True),
+                    mode="insufficient_peers",
+                )
+
+        snap = {
+            "run_id": "MON_ALPHA",
+            "evaluation_year": "2026",
+            "evaluation_round": "2",
+            "reports": {
+                "project_tracker": pd.DataFrame([
+                    {"Team Name": "alpha", "Spreadsheet ID": "sid_alpha", "Team Progress Status": "IN_PROGRESS"},
+                ]),
+                "member_progress": pd.DataFrame(),
+                "issue_details": pd.DataFrame([
+                    {"Issue ID": "ISS-00100", "Team": "alpha", "Employee ID": "EMP-00", "Issue Type": "NO_RELATIONSHIPS"},
+                    {"Issue ID": "ISS-00101", "Team": "alpha", "Employee ID": "MGR-01", "Issue Type": "INSUFFICIENT_PEERS"},
+                ]),
+                "team_member_sync": pd.DataFrame(),
+            },
+        }
+        no_rel_df = snap["reports"]["issue_details"].iloc[[0]].copy()
+        insuff_df = snap["reports"]["issue_details"].iloc[[1]].copy()
+
+        fake_preview = {
+            "spreadsheet_id": "sid_alpha",
+            "tab_name": "master_evaluations",
+            "headers": ["employee_user_id", "evaluator_user_id", "relationship_type"],
+            "rows": [
+                {
+                    "employee_user_id": "MGR-01",
+                    "employee_name": "MANAGER ONE",
+                    "evaluator_user_id": "DIR-01",
+                    "evaluator_name": "DIRECTOR ONE",
+                    "relationship_type": "Supervisor",
+                    "source": "baseline_users.user_supervisor_id",
+                    "year": "2026",
+                    "round": "2",
+                },
+                {
+                    "employee_user_id": "MGR-01",
+                    "employee_name": "MANAGER ONE",
+                    "evaluator_user_id": "SUB-01",
+                    "evaluator_name": "DIRECT REPORT 1",
+                    "relationship_type": "Subordinate",
+                    "source": "Direct report (user_supervisor_id)",
+                    "year": "2026",
+                    "round": "2",
+                },
+                {
+                    "employee_user_id": "MGR-01",
+                    "employee_name": "MANAGER ONE",
+                    "evaluator_user_id": "TM-OTHER",
+                    "evaluator_name": "OTHER TEAMMATE",
+                    "relationship_type": "Peer",
+                    "source": "Teammate (team_member)",
+                    "year": "2026",
+                    "round": "2",
+                },
+            ],
+            "target_employee_count": 1,
+            "matched_employee_count": 1,
+            "supervisor_count": 1,
+            "subordinate_count": 1,
+            "peer_count": 1,
+            "user_info_by_uid": {},
+            "existing_active_tuples": set(),
+            "fingerprint": "abcdef1234567890",
+        }
+
+        with (
+            patch("src.ui.tab_monitor.load_no_relationships_preview", return_value=fake_preview) as mock_prev,
+            patch(
+                "src.ui.tab_monitor.execute_no_relationships_resolution",
+                return_value={"status": "added", "add": {"added_count": 3}},
+            ) as mock_exec,
+        ):
+            at = AppTest.from_function(_run_panel_app, args=(snap, no_rel_df, insuff_df))
+            at.run(timeout=15)
+            self.assertFalse(at.exception)
+
+            # Both panels coexist without widget-key collisions; INSUFFICIENT_PEERS defaults include_peers=True
+            self.assertFalse(at.checkbox(key="no_rel_include_peers_chk").value)
+            self.assertTrue(at.checkbox(key="insuff_peers_include_peers_chk").value)
+
+            # Click preview button in INSUFFICIENT_PEERS panel
+            at.button(key="insuff_peers_preview_btn").click().run(timeout=15)
+            self.assertFalse(at.exception)
+            mock_prev.assert_called_once()
+            self.assertTrue(mock_prev.call_args.kwargs["include_teammate_peers"])
+            self.assertEqual(mock_prev.call_args.kwargs["employee_ids"], ["MGR-01"])
+
+            # Confirm and apply
+            confirm_key = "insuff_peers_confirm_chk_abcdef12_1_5_3"
+            at.checkbox(key=confirm_key).check().run(timeout=15)
+            at.button(key="insuff_peers_apply_btn").click().run(timeout=15)
+            self.assertFalse(at.exception)
+            mock_exec.assert_called_once()
+            self.assertEqual(len(mock_exec.call_args.kwargs["rows_to_add"]), 3)
+            self.assertTrue(at.session_state["_select_latest_snapshot"])
+            self.assertTrue(at.session_state["_cache_cleared"])
+            self.assertIn("Added 3 relationship row(s)", at.session_state["last_insuff_peers_feedback"])
+
 
 if __name__ == "__main__":
     unittest.main()

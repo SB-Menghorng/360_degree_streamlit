@@ -3606,7 +3606,7 @@ def find_no_relationships_candidates(
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
 ) -> dict:
-    """Discover Supervisor, Subordinate, and optional Teammate Peer candidates for NO_RELATIONSHIPS employees."""
+    """Discover Supervisor, Subordinate, and optional Teammate Peer candidates for NO_RELATIONSHIPS / INSUFFICIENT_PEERS employees."""
     import hashlib
     import json
 
@@ -3800,7 +3800,10 @@ def find_no_relationships_candidates(
         if not emp_id or emp_id in blocked_ids:
             continue
         emp_meta = _meta_for(emp_id)
-        used_eval_ids: set[str] = {emp_id}
+        existing_evals_for_emp = {
+            t[1] for t in existing_active_tuples if t[0] == emp_id
+        }
+        used_eval_ids: set[str] = {emp_id} | existing_evals_for_emp
 
         # 1. Supervisor discovery
         sup_id = ""

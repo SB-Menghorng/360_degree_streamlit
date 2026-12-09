@@ -1267,6 +1267,19 @@ def _render_detail_panel_fragment(
                             no_rel_issues=no_rel_issues,
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="no_relationships",
+                        )
+                    insufficient_peers_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "INSUFFICIENT_PEERS"
+                    ]
+                    if not insufficient_peers_issues.empty:
+                        _render_no_relationships_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            no_rel_issues=insufficient_peers_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                            mode="insufficient_peers",
                         )
                     sheet_hdr_issues = filtered_issues[
                         filtered_issues["Issue Type"]
@@ -1794,6 +1807,12 @@ def render_monitor_tab(
         st.warning(st.session_state["last_no_rel_warning"])
     if st.session_state.get("last_no_rel_error"):
         st.error(st.session_state["last_no_rel_error"])
+    if st.session_state.get("last_insuff_peers_feedback"):
+        st.success(st.session_state["last_insuff_peers_feedback"])
+    if st.session_state.get("last_insuff_peers_warning"):
+        st.warning(st.session_state["last_insuff_peers_warning"])
+    if st.session_state.get("last_insuff_peers_error"):
+        st.error(st.session_state["last_insuff_peers_error"])
 
     pub_report = st.session_state.get("last_publish_report")
     if pub_report:
@@ -3936,17 +3955,37 @@ def _render_no_relationships_resolution_panel(
     no_rel_issues: pd.DataFrame,
     selected_sid: str,
     cache_clear_cb: Callable[[], None],
+    mode: str = "no_relationships",
 ) -> None:
-    """Admin-only quick action to resolve NO_RELATIONSHIPS via Supervisor, Subordinates & optional Teammate Peers."""
+    """Admin-only quick action to resolve NO_RELATIONSHIPS or INSUFFICIENT_PEERS via Supervisor, Subordinates & Teammate Peers."""
     if role != "admin":
         return
 
+    is_insuff = mode == "insufficient_peers"
+    key_prefix = "insuff_peers" if is_insuff else "no_rel"
+    issue_label = "INSUFFICIENT_PEERS" if is_insuff else "NO_RELATIONSHIPS"
+    default_include_peers = True if is_insuff else False
+    default_manual_rel = "Peer" if is_insuff else "Supervisor"
+    preview_state_key = f"{key_prefix}_preview_state"
+    feedback_key = f"last_{key_prefix}_feedback"
+    warning_key = f"last_{key_prefix}_warning"
+    error_key = f"last_{key_prefix}_error"
+    expander_title = (
+        f"Quick Action: Resolve INSUFFICIENT_PEERS — Find Supervisor, Subordinates & Teammate Peers ({len(no_rel_issues)})"
+        if is_insuff
+        else f"Quick Action: Resolve NO_RELATIONSHIPS — Find Supervisor, Subordinates & Optional Teammate Peers ({len(no_rel_issues)})"
+    )
+
     with st.expander(
-        f"Quick Action: Resolve NO_RELATIONSHIPS — Find Supervisor, Subordinates & Optional Teammate Peers ({len(no_rel_issues)})",
+        expander_title,
         expanded=True,
     ):
         st.caption(
             "Finds each employee's **Supervisor** (`team_member.user_supervisor_id`, baseline roster, or reverse "
+            "`Subordinate` row) and **Subordinates** (direct reports or reverse `Supervisor` rows), and "
+            "suggests working teammates from `team_member` as **Peer** evaluators."
+            if is_insuff
+            else "Finds each employee's **Supervisor** (`team_member.user_supervisor_id`, baseline roster, or reverse "
             "`Subordinate` row) and **Subordinates** (direct reports or reverse `Supervisor` rows), and **optionally** "
             "adds working teammates from `team_member` as **Peer** evaluators."
         )
@@ -3968,7 +4007,7 @@ def _render_no_relationships_resolution_panel(
             target_team = st.selectbox(
                 "Target Team",
                 options=teams,
-                key="no_rel_team_select",
+                key=f"{key_prefix}_team_select",
             )
 
         team_issue_rows = no_rel_issues[
@@ -3982,18 +4021,18 @@ def _render_no_relationships_resolution_panel(
             }
         )
         selected_emps = st.multiselect(
-            "Target Employee(s) with NO_RELATIONSHIPS",
+            f"Target Employee(s) with {issue_label}",
             options=team_emp_ids,
             default=team_emp_ids,
-            key=f"no_rel_emp_select_{target_team}",
-            help="Select which NO_RELATIONSHIPS employees in this team to resolve.",
+            key=f"{key_prefix}_emp_select_{target_team}",
+            help=f"Select which {issue_label} employees in this team to resolve.",
         )
 
         opt_c1, opt_c2 = st.columns([1.6, 1], vertical_alignment="center")
         include_peers = opt_c1.checkbox(
-            "Optionally add teammates as Peers",
-            value=False,
-            key="no_rel_include_peers_chk",
+            "Include teammates as Peers" if is_insuff else "Optionally add teammates as Peers",
+            value=default_include_peers,
+            key=f"{key_prefix}_include_peers_chk",
             help=(
                 "When enabled, adds working teammates from team_member as Peer evaluators "
                 "(prioritizing reciprocal peers and teammates sharing the same supervisor)."
@@ -4007,7 +4046,7 @@ def _render_no_relationships_resolution_panel(
                 value=int(MIN_PEER_COUNT),
                 step=1,
                 disabled=not include_peers,
-                key="no_rel_max_peers_num",
+                key=f"{key_prefix}_max_peers_num",
             )
         )
 
@@ -4016,8 +4055,10 @@ def _render_no_relationships_resolution_panel(
 
         btn_c1, btn_c2 = st.columns([2, 1])
         if btn_c1.button(
-            "Find Supervisor / Subordinates (& Optional Peers)",
-            key="no_rel_preview_btn",
+            "Find Supervisor / Subordinates & Teammate Peers"
+            if is_insuff
+            else "Find Supervisor / Subordinates (& Optional Peers)",
+            key=f"{key_prefix}_preview_btn",
             type="primary",
             disabled=(len(selected_emps) == 0),
             width="stretch",
@@ -4033,16 +4074,16 @@ def _render_no_relationships_resolution_panel(
                         max_peers_per_employee=max_peers,
                         spreadsheet_id=sid_for_team,
                     )
-                st.session_state["no_rel_preview_state"] = {
+                st.session_state[preview_state_key] = {
                     "team_name": target_team,
                     "employee_ids": list(selected_emps),
                     "include_peers": bool(include_peers),
                     "max_peers": int(max_peers),
                     "preview": prev,
                 }
-                st.session_state.pop("last_no_rel_error", None)
+                st.session_state.pop(error_key, None)
             except Exception as error:
-                st.session_state.pop("no_rel_preview_state", None)
+                st.session_state.pop(preview_state_key, None)
                 _render_quick_action_error(
                     f"Preview failed ({type(error).__name__}): {error}",
                     snapshot,
@@ -4058,7 +4099,7 @@ def _render_no_relationships_resolution_panel(
                 width="stretch",
             )
 
-        prev_state = st.session_state.get("no_rel_preview_state")
+        prev_state = st.session_state.get(preview_state_key)
         if not isinstance(prev_state, dict) or prev_state.get("team_name") != target_team:
             return
 
@@ -4067,9 +4108,14 @@ def _render_no_relationships_resolution_panel(
             or (include_peers and int(prev_state.get("max_peers", max_peers)) != int(max_peers))
             or list(prev_state.get("employee_ids") or []) != list(selected_emps)
         ):
+            refresh_btn_label = (
+                "Find Supervisor / Subordinates & Teammate Peers"
+                if is_insuff
+                else "Find Supervisor / Subordinates (& Optional Peers)"
+            )
             st.info(
-                "Options or selected employees changed since the last lookup — click "
-                "**Find Supervisor / Subordinates (& Optional Peers)** to refresh candidate rows."
+                f"Options or selected employees changed since the last lookup — click "
+                f"**{refresh_btn_label}** to refresh candidate rows."
             )
 
         preview = prev_state["preview"]
@@ -4097,7 +4143,7 @@ def _render_no_relationships_resolution_panel(
                 "Include": True,
                 "Employee ID": r["employee_user_id"],
                 "Employee Name": r.get("employee_name", ""),
-                "Relationship Type": r.get("relationship_type", "Supervisor"),
+                "Relationship Type": r.get("relationship_type", default_manual_rel),
                 "Evaluator ID": r.get("evaluator_user_id", ""),
                 "Evaluator Name": r.get("evaluator_name", ""),
                 "Source": r.get("source", ""),
@@ -4112,7 +4158,7 @@ def _render_no_relationships_resolution_panel(
                 "Include": True,
                 "Employee ID": u_emp,
                 "Employee Name": u_meta.get("name", ""),
-                "Relationship Type": "Supervisor",
+                "Relationship Type": default_manual_rel,
                 "Evaluator ID": "",
                 "Evaluator Name": "",
                 "Source": "Manual entry (no auto-match found)",
@@ -4123,15 +4169,15 @@ def _render_no_relationships_resolution_panel(
         if not table_records:
             st.warning(
                 f"No Supervisor, Subordinate, or Teammate Peer candidates were found for `{target_team}`. "
-                "Try enabling **Optionally add teammates as Peers** or enter relationships in the Google Sheet."
+                "Try enabling teammate peers or enter relationships in the Google Sheet."
             )
             return
 
         if unmatched_emps:
             st.caption(
-                f"Note: `{len(unmatched_emps)}` employee(s) had no automatic Supervisor/Subordinate match "
+                f"Note: `{len(unmatched_emps)}` employee(s) had no automatic candidate match "
                 f"({', '.join(f'`{e}`' for e in unmatched_emps[:6])}). "
-                "You can type an `Evaluator ID` directly in the table below or enable **Optionally add teammates as Peers**."
+                "You can type an `Evaluator ID` directly in the table below."
             )
 
         preview_table = pd.DataFrame(table_records)
@@ -4155,7 +4201,7 @@ def _render_no_relationships_resolution_panel(
                 ),
                 "Evaluator ID": st.column_config.TextColumn("Evaluator ID"),
             },
-            key=f"no_rel_editor_{editor_suffix}",
+            key=f"{key_prefix}_editor_{editor_suffix}",
         )
 
         rows_to_add = [
@@ -4175,13 +4221,13 @@ def _render_no_relationships_resolution_panel(
         confirm_add = st.checkbox(
             f"I confirm adding {len(rows_to_add)} relationship row(s) to `{target_team}` (`master_evaluations`).",
             disabled=(len(rows_to_add) == 0),
-            key=f"no_rel_confirm_chk_{editor_suffix}",
+            key=f"{key_prefix}_confirm_chk_{editor_suffix}",
         )
         if st.button(
             "Add Selected Relationship Row(s) & Refresh Team",
             type="primary",
             disabled=(not confirm_add or len(rows_to_add) == 0),
-            key="no_rel_apply_btn",
+            key=f"{key_prefix}_apply_btn",
         ):
             try:
                 with st.spinner(
@@ -4196,22 +4242,22 @@ def _render_no_relationships_resolution_panel(
                         spreadsheet_id=preview["spreadsheet_id"],
                     )
             except Exception as error:
-                st.session_state["last_no_rel_error"] = (
+                st.session_state[error_key] = (
                     f"Add failed ({type(error).__name__}): {error}"
                 )
                 _render_quick_action_error(
-                    st.session_state["last_no_rel_error"],
+                    st.session_state[error_key],
                     snapshot,
                     target_team,
                     preview["spreadsheet_id"],
                 )
                 return
 
-            st.session_state.pop("no_rel_preview_state", None)
-            st.session_state.pop("last_no_rel_error", None)
+            st.session_state.pop(preview_state_key, None)
+            st.session_state.pop(error_key, None)
             ares = outcome["add"]
             if outcome["status"] == "added":
-                st.session_state["last_no_rel_feedback"] = (
+                st.session_state[feedback_key] = (
                     f"Added {ares['added_count']} relationship row(s) "
                     f"in `{target_team}` and refreshed team snapshot."
                 )
@@ -4219,7 +4265,7 @@ def _render_no_relationships_resolution_panel(
                 cache_clear_cb()
                 st.rerun()
             else:
-                st.session_state["last_no_rel_warning"] = (
+                st.session_state[warning_key] = (
                     f"Added {ares['added_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
