@@ -2277,6 +2277,175 @@ class TestMonitoringDashboardApp(unittest.TestCase):
         self.assertEqual(len(appended_payloads), 1)
         mock_rescan.assert_called_once()
 
+    def test_missing_supervisor_analytical_and_cross_team_lookup(self):
+        from src.config import EVALUATION_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.ui.tab_monitor import (
+            execute_missing_supervisor_resolution,
+            load_missing_supervisor_preview,
+        )
+
+        # Employees in team "Accounting & Finance" all missing Supervisor rows in master_evaluations
+        # and with blank user_supervisor_id in local team_member:
+        # - G4A-308: resolved via Snapshot global_direct_reports (DIR-FIN -> G4A-308)
+        # - G4A-309: resolved via baseline_users.user_supervisor_id (DIR-OPS)
+        # - G4A-310: resolved via Collected evaluations cross-team reverse Subordinate (DIR-CFO)
+        # - G4B-401: resolved via Peer consensus (2/2 peers report to G4A-308)
+        # - G4B-402: non-manager with no peers -> resolved via Team majority supervisor (G4A-308)
+        # - G4A-999: manager with direct report (G4B-999) and tied peers -> must NOT infer subordinate or guess tie
+        tm_rows = [
+            list(STANDARDIZED_USER_COLUMNS),
+            ["G4A-308", "", "TANG CHANTHA", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4A-309", "", "MGR TWO", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4A-310", "", "MGR THREE", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4B-401", "", "STAFF PEER CONSENSUS", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4B-402", "", "STAFF TEAM MAJORITY", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4A-999", "", "AMBIGUOUS MGR", "", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["G4B-999", "", "SUB OF 999", "G4A-999", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["P-A", "", "PEER A", "G4A-308", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["P-B", "", "PEER B", "G4A-308", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["P-C", "", "PEER C", "G4A-308", "", "", "Finance", "Accounting & Finance", "", "working"],
+            ["P-D", "", "PEER D", "G4A-309", "", "", "Finance", "Accounting & Finance", "", "working"],
+        ]
+        me_rows = [
+            list(EVALUATION_COLUMNS),
+            # P-A and P-B are Peers of G4B-401 (both report to G4A-308 -> 2/2 peer consensus)
+            ["G4B-401", "STAFF PEER CONSENSUS", "Finance", "Accounting & Finance", "P-A", "PEER A", "Finance", "Accounting & Finance", "Peer", "1", "ACTIVE", "2026"],
+            ["G4B-401", "STAFF PEER CONSENSUS", "Finance", "Accounting & Finance", "P-B", "PEER B", "Finance", "Accounting & Finance", "Peer", "1", "ACTIVE", "2026"],
+            # G4A-999 has 1 peer reporting to G4A-308 and 1 peer reporting to G4A-309 (1-1 tie -> must not guess)
+            ["G4A-999", "AMBIGUOUS MGR", "Finance", "Accounting & Finance", "P-C", "PEER C", "Finance", "Accounting & Finance", "Peer", "1", "ACTIVE", "2026"],
+            ["G4A-999", "AMBIGUOUS MGR", "Finance", "Accounting & Finance", "P-D", "PEER D", "Finance", "Accounting & Finance", "Peer", "1", "ACTIVE", "2026"],
+        ]
+        global_users = pd.DataFrame([
+            {"user_id": "DIR-FIN", "user_eng_name": "FINANCE DIRECTOR", "club": "Exec", "team": "CEO", "user_supervisor_id": "", "status": "working"},
+            {"user_id": "DIR-OPS", "user_eng_name": "OPS DIRECTOR", "club": "Exec", "team": "CEO", "user_supervisor_id": "", "status": "working"},
+            {"user_id": "G4A-309", "user_eng_name": "MGR TWO", "club": "Finance", "team": "Accounting & Finance", "user_supervisor_id": "DIR-OPS", "status": "working"},
+        ])
+        collected_evals = pd.DataFrame([
+            {
+                "employee_user_id": "DIR-CFO",
+                "employee_name": "CHIEF FINANCIAL OFFICER",
+                "employee_club": "Exec",
+                "employee_team": "CEO",
+                "evaluator_user_id": "G4A-310",
+                "evaluator_name": "MGR THREE",
+                "evaluator_club": "Finance",
+                "evaluator_team": "Accounting & Finance",
+                "relationship_type": "Subordinate",
+                "status": "ACTIVE",
+            },
+        ])
+
+        mock_gc = MagicMock()
+        appended_payloads: list[dict] = []
+
+        def _fake_request(method, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if method == "get" and "'team_member'" in url:
+                resp.json.return_value = {"values": tm_rows}
+            elif method == "get" and "'master_evaluations'" in url:
+                resp.json.return_value = {"values": me_rows}
+            elif method == "post" and ":append" in url:
+                appended_payloads.append(kwargs.get("json", {}))
+                resp.json.return_value = {"updates": {"updatedRows": len(kwargs.get("json", {}).get("values", []))}}
+            else:
+                resp.json.return_value = {}
+            return resp
+
+        mock_gc.http_client.request.side_effect = _fake_request
+
+        snap = {
+            "run_id": "MON_FIN",
+            "evaluation_year": "2026",
+            "evaluation_round": "2",
+            "global_direct_reports": {"DIR-FIN": ["G4A-308"]},
+            "reports": {
+                "project_tracker": pd.DataFrame([
+                    {"Team Name": "Accounting & Finance", "Spreadsheet ID": "sid_fin", "Team Progress Status": "IN_PROGRESS"},
+                ]),
+                "member_progress": pd.DataFrame(),
+                "issue_details": pd.DataFrame([
+                    {"Issue ID": "ISS-00007", "Team": "Accounting & Finance", "Employee ID": "G4A-308", "Issue Type": "MISSING_SUPERVISOR"},
+                ]),
+                "team_member_sync": pd.DataFrame(),
+            },
+        }
+
+        target_ids = ["G4A-308", "G4A-309", "G4A-310", "G4B-401", "G4B-402", "G4A-999"]
+        prev = load_missing_supervisor_preview(
+            role="admin",
+            snapshot=snap,
+            team_name="Accounting & Finance",
+            employee_ids=target_ids,
+            global_users_df=global_users,
+            collected_evals_df=collected_evals,
+            gc=mock_gc,
+        )
+        by_emp = {r["employee_user_id"]: r for r in prev["rows"]}
+
+        # 1. global_direct_reports (High) + employee_name populated from user_eng_name
+        self.assertEqual(by_emp["G4A-308"]["employee_name"], "TANG CHANTHA")
+        self.assertEqual(by_emp["G4A-308"]["supervisor_user_id"], "DIR-FIN")
+        self.assertEqual(by_emp["G4A-308"]["supervisor_name"], "FINANCE DIRECTOR")
+        self.assertEqual(by_emp["G4A-308"]["confidence"], "High")
+        self.assertIn("global_direct_reports", by_emp["G4A-308"]["source"])
+
+        # 2. baseline_users.user_supervisor_id (High)
+        self.assertEqual(by_emp["G4A-309"]["supervisor_user_id"], "DIR-OPS")
+        self.assertEqual(by_emp["G4A-309"]["confidence"], "High")
+        self.assertEqual(by_emp["G4A-309"]["source"], "baseline_users.user_supervisor_id")
+
+        # 3. Collected evaluations cross-team reverse Subordinate (High)
+        self.assertEqual(by_emp["G4A-310"]["supervisor_user_id"], "DIR-CFO")
+        self.assertEqual(by_emp["G4A-310"]["supervisor_name"], "CHIEF FINANCIAL OFFICER")
+        self.assertEqual(by_emp["G4A-310"]["confidence"], "High")
+        self.assertIn("reverse Subordinate", by_emp["G4A-310"]["source"])
+
+        # 4. Analytical Peer consensus (Medium)
+        self.assertEqual(by_emp["G4B-401"]["supervisor_user_id"], "G4A-308")
+        self.assertEqual(by_emp["G4B-401"]["confidence"], "Medium")
+        self.assertIn("Peer consensus: 2/2", by_emp["G4B-401"]["source"])
+
+        # 5. Analytical Team majority supervisor for non-manager staff (Medium)
+        self.assertEqual(by_emp["G4B-402"]["supervisor_user_id"], "G4A-308")
+        self.assertEqual(by_emp["G4B-402"]["confidence"], "Medium")
+        self.assertIn("Team majority supervisor", by_emp["G4B-402"]["source"])
+
+        # 6. Ambiguous manager with tie + direct report fails closed to Not found
+        self.assertEqual(by_emp["G4A-999"]["supervisor_user_id"], "")
+        self.assertEqual(by_emp["G4A-999"]["confidence"], "None")
+        self.assertEqual(by_emp["G4A-999"]["source"], "Not found (enter manually)")
+
+        # 7. Execute resolution appends resolved cross-team supervisor row with populated metadata
+        rows_to_add = [
+            {
+                "employee_user_id": "G4A-308",
+                "supervisor_user_id": "DIR-FIN",
+                "year": "2026",
+                "round": "2",
+            }
+        ]
+        with patch("src.ui.tab_monitor.rescan_single_team_into_snapshot") as mock_rescan:
+            mock_rescan.return_value = {"snapshot": snap, "team_name": "Accounting & Finance"}
+            outcome = execute_missing_supervisor_resolution(
+                role="admin",
+                snapshot=snap,
+                team_name="Accounting & Finance",
+                rows_to_add=rows_to_add,
+                expected_fingerprint=prev["fingerprint"],
+                employee_ids=target_ids,
+                global_users_df=global_users,
+                collected_evals_df=collected_evals,
+                gc=mock_gc,
+            )
+        self.assertEqual(outcome["status"], "added")
+        self.assertEqual(outcome["add"]["added_count"], 1)
+        self.assertEqual(len(appended_payloads), 1)
+        appended_row = appended_payloads[0]["values"][0]
+        self.assertIn("TANG CHANTHA", appended_row)
+        self.assertIn("FINANCE DIRECTOR", appended_row)
+        mock_rescan.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

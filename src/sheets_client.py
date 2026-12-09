@@ -2468,8 +2468,13 @@ def find_missing_supervisor_candidates(
     retry_forever: bool = False,
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
+    global_direct_reports: dict[str, list[str] | set[str]] | None = None,
+    global_users_df: pd.DataFrame | None = None,
+    collected_evals_df: pd.DataFrame | None = None,
+    not_working_ids: set[str] | None = None,
 ) -> dict:
-    """Find missing Supervisor evaluators from team_member.user_supervisor_id or reverse Subordinate rows."""
+    """Find missing Supervisor evaluators via direct sources and analytical org/peer consensus."""
+    from collections import Counter
 
     if not str(spreadsheet_id).strip():
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -2488,6 +2493,87 @@ def find_missing_supervisor_candidates(
         )
         resp.raise_for_status()
         return resp.json().get("values", [])
+
+    blocked_ids = {
+        _normalize_roster_user_id(x)
+        for x in (not_working_ids or set())
+        if str(x).strip()
+    }
+    blocked_ids.discard("")
+
+    # Build global_direct_reports inverted index (sub_id -> sup_id) and direct-reports map
+    gdr_sup_by_uid: dict[str, str] = {}
+    gdr_subs_by_sup: dict[str, set[str]] = {}
+    if isinstance(global_direct_reports, dict):
+        for raw_sup, raw_subs in global_direct_reports.items():
+            sup_norm = _normalize_roster_user_id(str(raw_sup or ""))
+            if not sup_norm:
+                continue
+            for raw_sub in (raw_subs or []):
+                sub_norm = _normalize_roster_user_id(str(raw_sub or ""))
+                if sub_norm and sub_norm != sup_norm:
+                    gdr_subs_by_sup.setdefault(sup_norm, set()).add(sub_norm)
+                    gdr_sup_by_uid.setdefault(sub_norm, sup_norm)
+
+    # Build global_users_df lookup
+    global_info_by_uid: dict[str, dict[str, str]] = {}
+    global_sup_by_uid: dict[str, str] = {}
+    if global_users_df is not None and not global_users_df.empty and "user_id" in global_users_df.columns:
+        for _, urow in global_users_df.iterrows():
+            uid = _normalize_roster_user_id(str(urow.get("user_id", "")))
+            if not uid:
+                continue
+            st_low = str(urow.get("status", "working") or "working").strip().lower()
+            if st_low in _NON_WORKING_ROSTER_STATUSES:
+                blocked_ids.add(uid)
+                continue
+            global_info_by_uid[uid] = {
+                "name": str(urow.get("user_eng_name") or urow.get("user_name") or urow.get("user_kh_name") or "").strip(),
+                "club": str(urow.get("club") or urow.get("user_club") or "").strip(),
+                "team": str(urow.get("team") or urow.get("user_team") or "").strip(),
+            }
+            g_sup = _normalize_roster_user_id(str(urow.get("user_supervisor_id", "")))
+            if g_sup and g_sup != uid:
+                global_sup_by_uid[uid] = g_sup
+
+    # Build cross-team collected evaluations lookup (if Step 3 data is available)
+    collected_reverse_sup_by_emp: dict[str, str] = {}
+    collected_sup_by_emp: dict[str, str] = {}
+    collected_peers_by_emp: dict[str, set[str]] = {}
+    collected_info_by_uid: dict[str, dict[str, str]] = {}
+    if (
+        collected_evals_df is not None
+        and not collected_evals_df.empty
+        and {"employee_user_id", "evaluator_user_id", "relationship_type"}.issubset(collected_evals_df.columns)
+    ):
+        has_col_status = "status" in collected_evals_df.columns
+        for _, crow in collected_evals_df.iterrows():
+            if has_col_status and str(crow.get("status", "")).strip().upper() != "ACTIVE":
+                continue
+            c_emp = _normalize_roster_user_id(str(crow.get("employee_user_id", "")))
+            c_eval = _normalize_roster_user_id(str(crow.get("evaluator_user_id", "")))
+            if not (c_emp and c_eval and c_emp != c_eval):
+                continue
+            if c_emp not in collected_info_by_uid:
+                collected_info_by_uid[c_emp] = {
+                    "name": str(crow.get("employee_name", "") or "").strip(),
+                    "club": str(crow.get("employee_club", "") or "").strip(),
+                    "team": str(crow.get("employee_team", "") or "").strip(),
+                }
+            if c_eval not in collected_info_by_uid:
+                collected_info_by_uid[c_eval] = {
+                    "name": str(crow.get("evaluator_name", "") or "").strip(),
+                    "club": str(crow.get("evaluator_club", "") or "").strip(),
+                    "team": str(crow.get("evaluator_team", "") or "").strip(),
+                }
+            c_rel, _, _ = normalize_relationship_type(str(crow.get("relationship_type", "")))
+            if c_rel == "Supervisor":
+                collected_sup_by_emp.setdefault(c_emp, c_eval)
+            elif c_rel == "Subordinate":
+                collected_reverse_sup_by_emp.setdefault(c_eval, c_emp)
+            elif c_rel == "Peer":
+                collected_peers_by_emp.setdefault(c_emp, set()).add(c_eval)
+                collected_peers_by_emp.setdefault(c_eval, set()).add(c_emp)
 
     tm_values = _read_tab(team_member_tab)
     tm_hdr_idx, tm_headers = _detect_worksheet_header(
@@ -2509,10 +2595,26 @@ def find_missing_supervisor_candidates(
         uid = _normalize_roster_user_id(rmap.get("user_id", ""))
         if not uid:
             continue
+        st_low = str(rmap.get("status", "") or "").strip().lower()
+        if st_low in _NON_WORKING_ROSTER_STATUSES:
+            blocked_ids.add(uid)
         tm_info_by_uid[uid] = {
-            "name": rmap.get("user_name", ""),
-            "club": rmap.get("user_club", ""),
-            "team": rmap.get("user_team", ""),
+            "name": (
+                rmap.get("user_eng_name")
+                or rmap.get("user_name")
+                or rmap.get("user_kh_name")
+                or global_info_by_uid.get(uid, {}).get("name", "")
+            ),
+            "club": (
+                rmap.get("club")
+                or rmap.get("user_club")
+                or global_info_by_uid.get(uid, {}).get("club", "")
+            ),
+            "team": (
+                rmap.get("team")
+                or rmap.get("user_team")
+                or global_info_by_uid.get(uid, {}).get("team", "")
+            ),
         }
         sup = _normalize_roster_user_id(rmap.get("user_supervisor_id", ""))
         if sup and sup != uid:
@@ -2528,7 +2630,10 @@ def find_missing_supervisor_candidates(
     me_max_len = len(me_headers)
     has_status = "status" in me_headers
     existing_active_sups: set[str] = set()
+    me_active_sup_by_emp: dict[str, str] = {}
     reverse_sup_by_emp: dict[str, str] = {}
+    me_subs_by_emp: dict[str, set[str]] = {}
+    me_peers_by_emp: dict[str, set[str]] = {}
     me_info_by_uid: dict[str, dict[str, str]] = {}
 
     for raw_row in me_values[me_hdr_idx + 1 :]:
@@ -2557,10 +2662,47 @@ def find_missing_supervisor_candidates(
         if has_status and str(rmap.get("status", "")).strip().upper() != "ACTIVE":
             continue
         canon_rel, _, _ = normalize_relationship_type(rmap.get("relationship_type", ""))
-        if canon_rel == "Supervisor" and emp_id and eval_id:
+        if canon_rel == "Supervisor" and emp_id and eval_id and emp_id != eval_id:
             existing_active_sups.add(emp_id)
+            me_active_sup_by_emp.setdefault(emp_id, eval_id)
+            me_subs_by_emp.setdefault(eval_id, set()).add(emp_id)
         elif canon_rel == "Subordinate" and emp_id and eval_id and eval_id != emp_id:
             reverse_sup_by_emp.setdefault(eval_id, emp_id)
+            me_subs_by_emp.setdefault(emp_id, set()).add(eval_id)
+        elif canon_rel == "Peer" and emp_id and eval_id and emp_id != eval_id:
+            me_peers_by_emp.setdefault(emp_id, set()).add(eval_id)
+            me_peers_by_emp.setdefault(eval_id, set()).add(emp_id)
+
+    def _known_sup_for(uid: str) -> str:
+        return (
+            me_active_sup_by_emp.get(uid)
+            or tm_sup_by_uid.get(uid)
+            or gdr_sup_by_uid.get(uid)
+            or global_sup_by_uid.get(uid)
+            or collected_sup_by_emp.get(uid)
+            or collected_reverse_sup_by_emp.get(uid)
+            or ""
+        )
+
+    def _subordinates_of(uid: str) -> set[str]:
+        subs: set[str] = set(me_subs_by_emp.get(uid, set()))
+        subs.update(gdr_subs_by_sup.get(uid, set()))
+        for sub_u, sup_u in tm_sup_by_uid.items():
+            if sup_u == uid:
+                subs.add(sub_u)
+        for sub_u, sup_u in global_sup_by_uid.items():
+            if sup_u == uid:
+                subs.add(sub_u)
+        return subs
+
+    def _meta_for(uid: str) -> dict[str, str]:
+        return (
+            tm_info_by_uid.get(uid)
+            or global_info_by_uid.get(uid)
+            or me_info_by_uid.get(uid)
+            or collected_info_by_uid.get(uid)
+            or {}
+        )
 
     if employee_ids:
         target_emps = sorted(
@@ -2573,17 +2715,98 @@ def find_missing_supervisor_candidates(
     for emp_id in target_emps:
         if emp_id in existing_active_sups:
             continue
-        sup_id = tm_sup_by_uid.get(emp_id, "")
-        source = "team_member.user_supervisor_id" if sup_id else ""
+
+        emp_subs = _subordinates_of(emp_id)
+
+        def _is_valid_sup(cand: str) -> bool:
+            return bool(cand) and cand != emp_id and cand not in blocked_ids and cand not in emp_subs
+
+        sup_id = ""
+        source = ""
+        confidence = "None"
+
+        # 1. Direct: team_member.user_supervisor_id
+        cand = tm_sup_by_uid.get(emp_id, "")
+        if _is_valid_sup(cand):
+            sup_id, source, confidence = cand, "team_member.user_supervisor_id", "High"
+
+        # 2. Direct: master_evaluations (reverse Subordinate)
         if not sup_id:
-            sup_id = reverse_sup_by_emp.get(emp_id, "")
-            if sup_id:
-                source = "master_evaluations (reverse Subordinate)"
+            cand = reverse_sup_by_emp.get(emp_id, "")
+            if _is_valid_sup(cand):
+                sup_id, source, confidence = cand, "master_evaluations (reverse Subordinate)", "High"
+
+        # 3. Direct: snapshot global_direct_reports (cross-team)
+        if not sup_id:
+            cand = gdr_sup_by_uid.get(emp_id, "")
+            if _is_valid_sup(cand):
+                sup_id, source, confidence = cand, "Snapshot global_direct_reports (cross-team)", "High"
+
+        # 4. Direct: baseline_users.user_supervisor_id
+        if not sup_id:
+            cand = global_sup_by_uid.get(emp_id, "")
+            if _is_valid_sup(cand):
+                sup_id, source, confidence = cand, "baseline_users.user_supervisor_id", "High"
+
+        # 5. Direct: cross-team collected evaluations (reverse Subordinate)
+        if not sup_id:
+            cand = collected_reverse_sup_by_emp.get(emp_id, "")
+            if _is_valid_sup(cand):
+                sup_id, source, confidence = (
+                    cand,
+                    "Collected evaluations (cross-team reverse Subordinate)",
+                    "High",
+                )
+
+        # 6. Analytical: Peer consensus (majority supervisor of employee's peers)
+        if not sup_id:
+            peer_ids = (
+                (me_peers_by_emp.get(emp_id, set()) | collected_peers_by_emp.get(emp_id, set()))
+                - {emp_id}
+                - blocked_ids
+            )
+            peer_sup_votes: Counter[str] = Counter()
+            for p_uid in peer_ids:
+                p_sup = _known_sup_for(p_uid)
+                if _is_valid_sup(p_sup):
+                    peer_sup_votes[p_sup] += 1
+            if peer_sup_votes:
+                top_items = peer_sup_votes.most_common(2)
+                top_sup, top_cnt = top_items[0]
+                is_unique_winner = len(top_items) == 1 or top_cnt > top_items[1][1]
+                total_votes = sum(peer_sup_votes.values())
+                if is_unique_winner and top_cnt >= 1:
+                    sup_id = top_sup
+                    source = f"Inferred (Peer consensus: {top_cnt}/{total_votes} peers)"
+                    confidence = "Medium"
+
+        # 7. Analytical: Team majority supervisor (for non-manager staff without direct reports)
+        if not sup_id and not emp_subs:
+            team_sup_votes: Counter[str] = Counter()
+            for tm_uid in tm_info_by_uid:
+                if tm_uid == emp_id or tm_uid in blocked_ids:
+                    continue
+                t_sup = me_active_sup_by_emp.get(tm_uid) or tm_sup_by_uid.get(tm_uid) or ""
+                if _is_valid_sup(t_sup):
+                    team_sup_votes[t_sup] += 1
+            if team_sup_votes:
+                top_items = team_sup_votes.most_common(2)
+                top_sup, top_cnt = top_items[0]
+                total_votes = sum(team_sup_votes.values())
+                is_unique_majority = (
+                    (len(top_items) == 1 or top_cnt > top_items[1][1])
+                    and top_cnt * 2 > total_votes
+                )
+                if is_unique_majority:
+                    sup_id = top_sup
+                    source = f"Inferred (Team majority supervisor: {top_cnt}/{total_votes} members)"
+                    confidence = "Medium"
+
         if not source:
             source = "Not found (enter manually)"
 
-        emp_meta = tm_info_by_uid.get(emp_id) or me_info_by_uid.get(emp_id) or {}
-        sup_meta = tm_info_by_uid.get(sup_id) or me_info_by_uid.get(sup_id) or {}
+        emp_meta = _meta_for(emp_id)
+        sup_meta = _meta_for(sup_id) if sup_id else {}
         candidates.append(
             {
                 "employee_user_id": emp_id,
@@ -2595,12 +2818,14 @@ def find_missing_supervisor_candidates(
                 "supervisor_club": sup_meta.get("club", ""),
                 "supervisor_team": sup_meta.get("team", ""),
                 "source": source,
+                "confidence": confidence,
                 "year": str(default_year).strip(),
                 "round": str(default_round).strip(),
             }
         )
 
     matched_count = sum(1 for c in candidates if c["supervisor_user_id"])
+    combined_user_info = {**collected_info_by_uid, **me_info_by_uid, **global_info_by_uid, **tm_info_by_uid}
     return {
         "spreadsheet_id": spreadsheet_id,
         "tab_name": tab_name,
@@ -2610,6 +2835,7 @@ def find_missing_supervisor_candidates(
         "total_count": len(candidates),
         "tm_info_by_uid": tm_info_by_uid,
         "me_info_by_uid": me_info_by_uid,
+        "user_info_by_uid": combined_user_info,
         "fingerprint": compute_roster_preview_fingerprint(candidates),
     }
 
@@ -2629,6 +2855,10 @@ def add_missing_supervisor_rows(
     retry_forever: bool = False,
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
+    global_direct_reports: dict[str, list[str] | set[str]] | None = None,
+    global_users_df: pd.DataFrame | None = None,
+    collected_evals_df: pd.DataFrame | None = None,
+    not_working_ids: set[str] | None = None,
 ) -> dict:
     """Append missing Supervisor evaluation rows to master_evaluations after stale-preview validation."""
     if not str(spreadsheet_id).strip():
@@ -2669,6 +2899,10 @@ def add_missing_supervisor_rows(
         retry_forever=retry_forever,
         initial_wait=initial_wait,
         max_wait=max_wait,
+        global_direct_reports=global_direct_reports,
+        global_users_df=global_users_df,
+        collected_evals_df=collected_evals_df,
+        not_working_ids=not_working_ids,
     )
     if current_preview["fingerprint"] != expected_fingerprint:
         raise ValueError(
@@ -2677,6 +2911,7 @@ def add_missing_supervisor_rows(
         )
 
     headers = current_preview["headers"]
+    user_info = current_preview.get("user_info_by_uid") or {}
     tm_info = current_preview["tm_info_by_uid"]
     me_info = current_preview["me_info_by_uid"]
 
@@ -2684,8 +2919,8 @@ def add_missing_supervisor_rows(
     for item in clean_items:
         emp_id = item["employee_user_id"]
         sup_id = item["supervisor_user_id"]
-        emp_meta = tm_info.get(emp_id) or me_info.get(emp_id) or {}
-        sup_meta = tm_info.get(sup_id) or me_info.get(sup_id) or {}
+        emp_meta = user_info.get(emp_id) or tm_info.get(emp_id) or me_info.get(emp_id) or {}
+        sup_meta = user_info.get(sup_id) or tm_info.get(sup_id) or me_info.get(sup_id) or {}
         row_dict = {
             "employee_user_id": emp_id,
             "employee_name": emp_meta.get("name", ""),

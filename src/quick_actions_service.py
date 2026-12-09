@@ -684,6 +684,8 @@ def load_missing_supervisor_preview(
     spreadsheet_id: str = "",
     gc=None,
     *,
+    global_users_df: pd.DataFrame | None = None,
+    collected_evals_df: pd.DataFrame | None = None,
     client_fn: Callable[[], Any] | None = None,
 ) -> dict:
     """Admin-gated read-only lookup of missing Supervisor evaluators for MISSING_SUPERVISOR."""
@@ -696,6 +698,10 @@ def load_missing_supervisor_preview(
         employee_ids=employee_ids,
         default_year=str(snapshot.get("evaluation_year") or ""),
         default_round=str(snapshot.get("evaluation_round") or ""),
+        global_direct_reports=snapshot.get("global_direct_reports"),
+        global_users_df=global_users_df,
+        collected_evals_df=collected_evals_df,
+        not_working_ids=extract_snapshot_not_working_ids(snapshot),
     )
 
 
@@ -709,6 +715,8 @@ def execute_missing_supervisor_resolution(
     spreadsheet_id: str = "",
     gc=None,
     *,
+    global_users_df: pd.DataFrame | None = None,
+    collected_evals_df: pd.DataFrame | None = None,
     client_fn: Callable[[], Any] | None = None,
     rescan_fn: Callable[..., dict] | None = None,
 ) -> dict:
@@ -724,6 +732,10 @@ def execute_missing_supervisor_resolution(
         employee_ids=employee_ids,
         default_year=str(snapshot.get("evaluation_year") or ""),
         default_round=str(snapshot.get("evaluation_round") or ""),
+        global_direct_reports=snapshot.get("global_direct_reports"),
+        global_users_df=global_users_df,
+        collected_evals_df=collected_evals_df,
+        not_working_ids=extract_snapshot_not_working_ids(snapshot),
     )
     return _refresh_after_mutation(
         snapshot=snapshot,

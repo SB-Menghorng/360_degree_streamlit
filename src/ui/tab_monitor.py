@@ -360,6 +360,18 @@ def _resolve_session_global_users_df(global_users_df: pd.DataFrame | None = None
     return None
 
 
+def _resolve_session_collected_evals_df(collected_evals_df: pd.DataFrame | None = None) -> pd.DataFrame | None:
+    if isinstance(collected_evals_df, pd.DataFrame):
+        return collected_evals_df
+    try:
+        cand = st.session_state.get("tab2_df_collected")
+        if isinstance(cand, pd.DataFrame) and not cand.empty:
+            return cand
+    except Exception:
+        pass
+    return None
+
+
 def load_duplicate_roster_preview(role, snapshot, team_name, employee_id, spreadsheet_id="", gc=None) -> dict:
     return _qa_svc.load_duplicate_roster_preview(
         role, snapshot, team_name, employee_id, spreadsheet_id, gc=gc,
@@ -543,9 +555,12 @@ def execute_duplicate_relationship_resolution(
 
 def load_missing_supervisor_preview(
     role, snapshot, team_name, employee_ids=None, spreadsheet_id="", gc=None,
+    global_users_df=None, collected_evals_df=None,
 ) -> dict:
     return _qa_svc.load_missing_supervisor_preview(
         role, snapshot, team_name, employee_ids, spreadsheet_id, gc=gc,
+        global_users_df=_resolve_session_global_users_df(global_users_df),
+        collected_evals_df=_resolve_session_collected_evals_df(collected_evals_df),
         client_fn=lambda: get_authenticated_gspread_client(),
     )
 
@@ -553,10 +568,13 @@ def load_missing_supervisor_preview(
 def execute_missing_supervisor_resolution(
     role, snapshot, team_name, rows_to_add, expected_fingerprint,
     employee_ids=None, spreadsheet_id="", gc=None,
+    global_users_df=None, collected_evals_df=None,
 ) -> dict:
     return _qa_svc.execute_missing_supervisor_resolution(
         role, snapshot, team_name, rows_to_add, expected_fingerprint,
         employee_ids, spreadsheet_id, gc=gc,
+        global_users_df=_resolve_session_global_users_df(global_users_df),
+        collected_evals_df=_resolve_session_collected_evals_df(collected_evals_df),
         client_fn=lambda: get_authenticated_gspread_client(),
         rescan_fn=rescan_single_team_into_snapshot,
     )
@@ -3532,9 +3550,10 @@ def _render_missing_supervisor_resolution_panel(
         expanded=(len(teams) == 1),
     ):
         st.caption(
-            "Looks up each employee's supervisor from `team_member.user_supervisor_id` "
-            "(or reverse `Subordinate` rows in `master_evaluations`), lets you review/edit `Supervisor ID`, "
-            "and appends the missing `Supervisor` row(s) to `master_evaluations`."
+            "Looks up each employee's supervisor via direct sources (`team_member.user_supervisor_id`, "
+            "reverse `Subordinate` rows, snapshot `global_direct_reports`, and baseline/collected data) "
+            "and analytical fallback (peer-supervisor consensus & team majority supervisor). "
+            "Review or edit `Supervisor ID` below before appending to `master_evaluations`."
         )
         c1, c2 = st.columns([1.4, 1.4])
         target_team = c1.selectbox("Team", options=teams, key="missing_sup_team_sel")
@@ -3602,6 +3621,7 @@ def _render_missing_supervisor_resolution_panel(
                 "Employee Name": r.get("employee_name", ""),
                 "Supervisor ID": r.get("supervisor_user_id", ""),
                 "Supervisor Name": r.get("supervisor_name", ""),
+                "Confidence": r.get("confidence", ""),
                 "Source": r.get("source", ""),
                 "Year": r.get("year", ""),
                 "Round": r.get("round", ""),
