@@ -4732,6 +4732,8 @@ def find_duplicate_evaluator_pair_rows(
     employee_id: str | None = None,
     default_year: str = "",
     default_round: str = "",
+    expected_names_by_id: dict[str, str] | None = None,
+    expected_teams_by_id: dict[str, str] | None = None,
     tab_name: str = "master_evaluations",
     max_header_scan_rows: int = 25,
     max_retries: int | None = 5,
@@ -4739,7 +4741,7 @@ def find_duplicate_evaluator_pair_rows(
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
 ) -> dict:
-    """Inspect master_evaluations for (year, round, employee, evaluator) pairs appearing under multiple roles."""
+    """Inspect master_evaluations for (year, round, employee, evaluator) pairs under multiple roles, with team_member supervisor proof."""
     sid = str(spreadsheet_id).strip()
     if not sid:
         raise ValueError("spreadsheet_id must be non-empty.")
@@ -4748,19 +4750,72 @@ def find_duplicate_evaluator_pair_rows(
     if employee_id is not None and str(employee_id).strip():
         target_emp = _normalize_roster_user_id(employee_id)
 
-    range_name = f"'{tab_name}'!A:ZZ"
+    roster_names: dict[str, str] = {
+        _normalize_roster_user_id(k): normalize_person_name(v)
+        for k, v in (expected_names_by_id or {}).items()
+        if _normalize_roster_user_id(k) and normalize_person_name(v) and not is_broken_formula_text(v)
+    }
+    roster_teams: dict[str, str] = {
+        _normalize_roster_user_id(k): str(v or "").strip()
+        for k, v in (expected_teams_by_id or {}).items()
+        if _normalize_roster_user_id(k) and str(v or "").strip()
+    }
+    roster_supervisors: dict[str, str] = {}
+
+    ranges_query = "&".join(
+        f"ranges={quote(r, safe='')}"
+        for r in ("'team_member'!A:ZZ", f"'{tab_name}'!A:ZZ")
+    )
     resp = call_with_429_retry(
         gc.http_client.request,
         "get",
-        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{range_name}",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchGet?{ranges_query}",
         max_retries=max_retries,
         retry_forever=retry_forever,
         initial_wait=initial_wait,
         max_wait=max_wait,
-        context=f"read '{tab_name}' for duplicate evaluator pair preview ({sid})",
+        context=f"read team_member & '{tab_name}' for duplicate evaluator pair preview ({sid})",
     )
     resp.raise_for_status()
-    values = resp.json().get("values", [])
+    value_ranges = resp.json().get("valueRanges", [])
+    tm_values = value_ranges[0].get("values", []) if len(value_ranges) > 0 else []
+    values = value_ranges[1].get("values", []) if len(value_ranges) > 1 else []
+
+    if tm_values:
+        try:
+            tm_hdr_idx, tm_headers = _detect_worksheet_header(
+                tm_values,
+                required_headers=("user_id",),
+                max_header_scan_rows=max_header_scan_rows,
+                tab_label="team_member",
+            )
+            tm_col_map = {str(h).strip().lower(): idx for idx, h in enumerate(tm_headers) if h}
+            uid_i = tm_col_map.get("user_id")
+            name_i = tm_col_map.get("user_eng_name")
+            team_i = tm_col_map.get("team")
+            sup_i = tm_col_map.get("user_supervisor_id")
+            if uid_i is not None:
+                for raw_row in tm_values[tm_hdr_idx + 1 :]:
+                    raw_uid = str(raw_row[uid_i] if uid_i < len(raw_row) else "").strip()
+                    if not raw_uid:
+                        continue
+                    norm_uid = _normalize_roster_user_id(raw_uid)
+                    if not norm_uid:
+                        continue
+                    if name_i is not None and name_i < len(raw_row):
+                        nm = normalize_person_name(raw_row[name_i])
+                        if nm and not is_broken_formula_text(nm):
+                            roster_names[norm_uid] = nm
+                    if team_i is not None and team_i < len(raw_row):
+                        tm = str(raw_row[team_i] or "").strip()
+                        if tm:
+                            roster_teams[norm_uid] = tm
+                    if sup_i is not None and sup_i < len(raw_row):
+                        sup = _normalize_roster_user_id(raw_row[sup_i])
+                        if sup:
+                            roster_supervisors[norm_uid] = sup
+        except ValueError:
+            pass
 
     header_idx, headers = _detect_worksheet_header(
         values,
@@ -4797,11 +4852,35 @@ def find_duplicate_evaluator_pair_rows(
         pair_key = (row_year, row_round, norm_emp, norm_eval)
         sheet_row_num = header_idx + 2 + offset
 
+        tm_sup_id = roster_supervisors.get(norm_emp, "")
+        is_sup_proof = bool(tm_sup_id and tm_sup_id == norm_eval)
+        if is_sup_proof:
+            proof_label = f"Supervisor match ({tm_sup_id})"
+            rec_delete = canon_rel != "Supervisor"
+        else:
+            proof_label = f"Not supervisor (roster sup: {tm_sup_id})" if tm_sup_id else "No supervisor_id in team_member"
+            rec_delete = canon_rel == "Supervisor"
+
         record: dict[str, object] = {"sheet_row_number": sheet_row_num}
         for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
             record[field] = row_map.get(field, "")
         record["employee_user_id"] = norm_emp
+        record["employee_name"] = (
+            row_map.get("employee_name") or roster_names.get(norm_emp, "")
+        )
+        record["employee_team"] = (
+            row_map.get("employee_team") or roster_teams.get(norm_emp, "")
+        )
         record["evaluator_user_id"] = norm_eval
+        record["evaluator_name"] = (
+            row_map.get("evaluator_name") or roster_names.get(norm_eval, "")
+        )
+        record["evaluator_team"] = (
+            row_map.get("evaluator_team") or roster_teams.get(norm_eval, "")
+        )
+        record["team_member_supervisor_id"] = tm_sup_id
+        record["supervisor_proof"] = proof_label
+        record["recommended_delete"] = rec_delete
         record["relationship_type"] = canon_rel
         record["year"] = row_year
         record["round"] = row_round
@@ -4837,6 +4916,8 @@ def delete_duplicate_evaluator_pair_rows(
     employee_id: str | None = None,
     default_year: str = "",
     default_round: str = "",
+    expected_names_by_id: dict[str, str] | None = None,
+    expected_teams_by_id: dict[str, str] | None = None,
     tab_name: str = "master_evaluations",
     max_header_scan_rows: int = 25,
     max_retries: int | None = 5,
@@ -4864,6 +4945,8 @@ def delete_duplicate_evaluator_pair_rows(
         employee_id=employee_id,
         default_year=default_year,
         default_round=default_round,
+        expected_names_by_id=expected_names_by_id,
+        expected_teams_by_id=expected_teams_by_id,
         tab_name=tab_name,
         max_header_scan_rows=max_header_scan_rows,
         max_retries=max_retries,
@@ -4954,6 +5037,88 @@ def delete_duplicate_evaluator_pair_rows(
         "deleted_count": len(sorted_delete_rows),
         "deleted_row_numbers": sorted_delete_rows,
         "deletion_mode": deletion_mode,
+    }
+
+
+def change_duplicate_evaluator_pair_to_peer(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    expected_names_by_id: dict[str, str] | None = None,
+    expected_teams_by_id: dict[str, str] | None = None,
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely change selected conflicting rows' relationship_type to 'Peer' in master_evaluations."""
+    sid = str(spreadsheet_id).strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(sid)
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = sorted({int(r) for r in row_numbers})
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+
+    current_preview = find_duplicate_evaluator_pair_rows(
+        gc=gc,
+        spreadsheet_id=sid,
+        employee_id=employee_id,
+        default_year=default_year,
+        default_round=default_round,
+        expected_names_by_id=expected_names_by_id,
+        expected_teams_by_id=expected_teams_by_id,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload duplicate evaluator pair rows before updating."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not set(target_rows).issubset(current_row_numbers):
+        raise ValueError(
+            f"row_numbers {target_rows} must be a subset of previewed rows {sorted(current_row_numbers)}."
+        )
+
+    headers = current_preview.get("headers") or []
+    rel_col_letter = _col_index_to_letter(headers.index("relationship_type"))
+    batch_data = [
+        {"range": f"'{tab_name}'!{rel_col_letter}{rn}", "values": [["Peer"]]}
+        for rn in target_rows
+    ]
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "post",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+        json={"valueInputOption": "RAW", "data": batch_data},
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"change {len(target_rows)} relationship_type cell(s) to Peer in '{tab_name}' ({sid})",
+    )
+    resp.raise_for_status()
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "updated_count": len(target_rows),
+        "updated_row_numbers": target_rows,
     }
 
 

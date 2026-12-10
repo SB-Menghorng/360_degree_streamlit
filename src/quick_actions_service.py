@@ -20,6 +20,7 @@ from src.registry import load_spreadsheet_registry, save_spreadsheet_registry
 from src.sheets_client import (
     add_missing_supervisor_rows,
     add_no_relationships_rows,
+    change_duplicate_evaluator_pair_to_peer,
     delete_duplicate_evaluator_pair_rows,
     delete_duplicate_relationship_rows,
     delete_duplicate_team_member_rows,
@@ -1101,6 +1102,20 @@ def execute_name_issues_resolution(
     )
 
 
+def _extract_expected_teams_from_snapshot(snapshot: dict | None) -> dict[str, str]:
+    """Build {employee_id: team_name} from snapshot member_progress."""
+    teams: dict[str, str] = {}
+    df_members = ((snapshot or {}).get("reports") or {}).get("member_progress")
+    if isinstance(df_members, pd.DataFrame) and not df_members.empty:
+        if {"Employee ID", "Team"}.issubset(df_members.columns):
+            for row in df_members[["Employee ID", "Team"]].to_dict("records"):
+                eid = str(row.get("Employee ID", "")).strip().upper()
+                tname = str(row.get("Team", "")).strip()
+                if eid and tname:
+                    teams[eid] = tname
+    return teams
+
+
 def load_duplicate_evaluator_pair_preview(
     role: str | None,
     snapshot: dict,
@@ -1116,12 +1131,16 @@ def load_duplicate_evaluator_pair_preview(
     resolved_sid, client = _prepare_action(
         role, snapshot, "Preview Duplicate Evaluator Pairs", team_name, spreadsheet_id, gc, client_fn=client_fn
     )
+    resolved_names = _extract_expected_names_from_snapshot(snapshot)
+    resolved_teams = _extract_expected_teams_from_snapshot(snapshot)
     preview = (finder_fn or find_duplicate_evaluator_pair_rows)(
         gc=client,
         spreadsheet_id=resolved_sid,
         employee_id=employee_id,
         default_year=str(snapshot.get("evaluation_year") or ""),
         default_round=str(snapshot.get("evaluation_round") or ""),
+        expected_names_by_id=resolved_names,
+        expected_teams_by_id=resolved_teams,
     )
     return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
 
@@ -1132,6 +1151,7 @@ def execute_duplicate_evaluator_pair_resolution(
     team_name: str,
     row_numbers: list[int] | tuple[int, ...],
     expected_fingerprint: str,
+    action: str = "delete",
     employee_id: str | None = None,
     spreadsheet_id: str = "",
     gc=None,
@@ -1139,10 +1159,41 @@ def execute_duplicate_evaluator_pair_resolution(
     client_fn: Callable[[], Any] | None = None,
     rescan_fn: Callable[..., dict] | None = None,
 ) -> dict:
-    """Execute Admin-authorized deletion of selected conflicting evaluator-pair rows and refresh snapshot."""
-    resolved_sid, client = _prepare_action(
-        role, snapshot, "Delete Duplicate Evaluator Pair Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    """Execute Admin-authorized deletion or conversion to Peer for conflicting evaluator-pair rows."""
+    action_label = (
+        "Change Duplicate Evaluator Pair to Peer"
+        if action == "change_to_peer"
+        else "Delete Duplicate Evaluator Pair Rows"
     )
+    resolved_sid, client = _prepare_action(
+        role, snapshot, action_label, team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    resolved_names = _extract_expected_names_from_snapshot(snapshot)
+    resolved_teams = _extract_expected_teams_from_snapshot(snapshot)
+    if action == "change_to_peer":
+        upd_result = change_duplicate_evaluator_pair_to_peer(
+            gc=client,
+            spreadsheet_id=resolved_sid,
+            row_numbers=row_numbers,
+            expected_fingerprint=expected_fingerprint,
+            employee_id=employee_id,
+            default_year=str(snapshot.get("evaluation_year") or ""),
+            default_round=str(snapshot.get("evaluation_round") or ""),
+            expected_names_by_id=resolved_names,
+            expected_teams_by_id=resolved_teams,
+        )
+        return _refresh_after_mutation(
+            snapshot=snapshot,
+            team_name=team_name,
+            resolved_sid=resolved_sid,
+            client=client,
+            mutation_key="update",
+            mutation_result=upd_result,
+            success_status="updated",
+            failure_prefix="updated",
+            rescan_fn=rescan_fn,
+        )
+
     del_result = delete_duplicate_evaluator_pair_rows(
         gc=client,
         spreadsheet_id=resolved_sid,
@@ -1151,6 +1202,8 @@ def execute_duplicate_evaluator_pair_resolution(
         employee_id=employee_id,
         default_year=str(snapshot.get("evaluation_year") or ""),
         default_round=str(snapshot.get("evaluation_round") or ""),
+        expected_names_by_id=resolved_names,
+        expected_teams_by_id=resolved_teams,
     )
     return _refresh_after_mutation(
         snapshot=snapshot,

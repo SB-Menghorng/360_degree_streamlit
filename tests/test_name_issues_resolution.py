@@ -8,6 +8,7 @@ import pandas as pd
 
 from src.config import FINAL_MASTER_SPREADSHEET_ID, REPORT_SPREADSHEET_ID
 from src.sheets_client import (
+    change_duplicate_evaluator_pair_to_peer,
     delete_duplicate_evaluator_pair_rows,
     find_duplicate_evaluator_pair_rows,
     find_name_issue_cells,
@@ -251,20 +252,44 @@ class TestNameIssuesQuickAction(unittest.TestCase):
 
 
 class _FakePairSheetsBackend:
-    """In-memory fake Sheets HTTP client for DUPLICATE_EVALUATOR_PAIR preview + delete/clear."""
+    """In-memory fake Sheets HTTP client for DUPLICATE_EVALUATOR_PAIR preview, delete/clear, and Peer update."""
 
-    def __init__(self, me_rows: list[list[str]], block_delete_dimension: bool = False):
+    def __init__(
+        self,
+        me_rows: list[list[str]],
+        tm_rows: list[list[str]] | None = None,
+        block_delete_dimension: bool = False,
+    ):
         self.me_rows = [list(r) for r in me_rows]
+        self.tm_rows = [list(r) for r in (tm_rows or [["user_id", "user_eng_name", "team", "user_supervisor_id"]])]
         self.block_delete_dimension = block_delete_dimension
         self.http_client = MagicMock()
         self.http_client.request.side_effect = self._handle_request
 
     def _handle_request(self, method: str, url: str, **kwargs):
         m = method.lower()
+        if m == "get" and "/values:batchGet" in url:
+            return _FakeResponse(
+                200,
+                {
+                    "valueRanges": [
+                        {"values": [list(r) for r in self.tm_rows]},
+                        {"values": [list(r) for r in self.me_rows]},
+                    ]
+                },
+            )
         if m == "get" and "/values/" in url:
             return _FakeResponse(200, {"values": [list(r) for r in self.me_rows]})
         if m == "get" and "fields=sheets.properties" in url:
             return _FakeResponse(200, {"sheets": [{"properties": {"title": "master_evaluations", "sheetId": 42}}]})
+        if m == "post" and "/values:batchUpdate" in url:
+            for entry in (kwargs.get("json") or {}).get("data") or []:
+                _, coord = entry["range"].split("!", 1)
+                col_letters = "".join(c for c in coord if c.isalpha())
+                row_num = int("".join(c for c in coord if c.isdigit()))
+                col_idx = sum((ord(c.upper()) - ord("A") + 1) * (26**i) for i, c in enumerate(reversed(col_letters))) - 1
+                self.me_rows[row_num - 1][col_idx] = entry["values"][0][0]
+            return _FakeResponse(200, {"totalUpdatedCells": 1})
         if m == "post" and ":batchUpdate" in url:
             if self.block_delete_dimension:
                 return _FakeResponse(
@@ -291,30 +316,59 @@ class _FakePairSheetsBackend:
 
 class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
     def setUp(self):
+        self.tm_rows = [
+            ["user_id", "user_eng_name", "team", "user_supervisor_id"],
+            ["G4A-308", "TANG CHANTHA", "Accounting & Finance", "SUP-999"],
+        ]
         self.me_rows = [
             ["employee_user_id", "employee_name", "evaluator_user_id", "evaluator_name", "relationship_type", "status", "year"],
-            ["E1", "Emp One", "P1", "Peer One", "Peer", "ACTIVE", "2026"],
-            ["E1", "Emp One", "P1", "Peer One", "Supervisor", "ACTIVE", "2026"],
-            ["E1", "Emp One", "P2", "Peer Two", "Peer", "ACTIVE", "2026"],
+            ["G4A-308", "TANG CHANTHA", "P1", "", "Peer", "ACTIVE", "2026"],
+            ["G4A-308", "TANG CHANTHA", "P1", "", "Supervisor", "ACTIVE", "2026"],
+            ["G4A-308", "TANG CHANTHA", "P2", "Peer Two", "Peer", "ACTIVE", "2026"],
         ]
 
-    def test_preview_delete_and_rescan(self):
-        backend = _FakePairSheetsBackend(self.me_rows)
+    def test_preview_shows_names_teams_supervisor_proof_and_supports_delete_or_peer_change(self):
+        backend = _FakePairSheetsBackend(self.me_rows, self.tm_rows)
         snap = _sample_snapshot()
         loaded = load_duplicate_evaluator_pair_preview(role="admin", snapshot=snap, team_name="OHS", gc=backend)
         preview = loaded["preview"]
         self.assertEqual(preview["conflict_group_count"], 1)
         self.assertEqual(preview["match_count"], 2)
         self.assertEqual([r["sheet_row_number"] for r in preview["rows"]], [2, 3])
+        # Verify evaluator_name, employee_team, evaluator_team, and supervisor proof are populated
+        self.assertEqual(preview["rows"][0]["evaluator_name"], "PEER ONE")
+        self.assertEqual(preview["rows"][0]["employee_team"], "Accounting & Finance")
+        self.assertEqual(preview["rows"][0]["evaluator_team"], "Beta")
+        self.assertIn("Not supervisor (roster sup: SUP-999)", preview["rows"][0]["supervisor_proof"])
+        self.assertFalse(preview["rows"][0]["recommended_delete"])
+        self.assertTrue(preview["rows"][1]["recommended_delete"])
 
         mock_rescan = MagicMock(return_value={"snapshot": snap})
-        from src.quick_actions_service import execute_duplicate_evaluator_pair_resolution as svc_del
-        res = svc_del(
+        from src.quick_actions_service import execute_duplicate_evaluator_pair_resolution as svc_exec
+        # Test changing Supervisor row (row 3) to Peer
+        upd = svc_exec(
             role="admin",
             snapshot=snap,
             team_name="OHS",
             row_numbers=[3],
             expected_fingerprint=preview["fingerprint"],
+            action="change_to_peer",
+            gc=backend,
+            rescan_fn=mock_rescan,
+        )
+        self.assertEqual(upd["status"], "updated")
+        self.assertEqual(backend.me_rows[2][4], "Peer")
+
+        # Reset row 3 to Supervisor and test deleting it
+        backend.me_rows[2][4] = "Supervisor"
+        loaded2 = load_duplicate_evaluator_pair_preview(role="admin", snapshot=snap, team_name="OHS", gc=backend)
+        res = svc_exec(
+            role="admin",
+            snapshot=snap,
+            team_name="OHS",
+            row_numbers=[3],
+            expected_fingerprint=loaded2["preview"]["fingerprint"],
+            action="delete",
             gc=backend,
             rescan_fn=mock_rescan,
         )
@@ -322,10 +376,9 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
         self.assertEqual(res["deletion"]["deleted_count"], 1)
         self.assertEqual(res["deletion"]["deletion_mode"], "deleteDimension")
         self.assertEqual(len(backend.me_rows), 3)
-        mock_rescan.assert_called_once()
 
     def test_stale_rbac_protected_sheet_and_batchclear_fallback(self):
-        backend = _FakePairSheetsBackend(self.me_rows, block_delete_dimension=True)
+        backend = _FakePairSheetsBackend(self.me_rows, self.tm_rows, block_delete_dimension=True)
         snap = _sample_snapshot()
 
         with self.assertRaises(PermissionError):
@@ -340,10 +393,18 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
                     delete_duplicate_evaluator_pair_rows(
                         backend, sys_sid, row_numbers=[3], expected_fingerprint="x"
                     )
+                with self.assertRaises(PermissionError):
+                    change_duplicate_evaluator_pair_to_peer(
+                        backend, sys_sid, row_numbers=[3], expected_fingerprint="x"
+                    )
 
         preview = find_duplicate_evaluator_pair_rows(backend, "sid_ohs_test")
         with self.assertRaises(ValueError):
             delete_duplicate_evaluator_pair_rows(
+                backend, "sid_ohs_test", row_numbers=[3], expected_fingerprint="stale"
+            )
+        with self.assertRaises(ValueError):
+            change_duplicate_evaluator_pair_to_peer(
                 backend, "sid_ohs_test", row_numbers=[3], expected_fingerprint="stale"
             )
 

@@ -707,6 +707,7 @@ def execute_duplicate_evaluator_pair_resolution(
     team_name,
     row_numbers,
     expected_fingerprint,
+    action="delete",
     employee_id=None,
     spreadsheet_id="",
     gc=None,
@@ -717,6 +718,7 @@ def execute_duplicate_evaluator_pair_resolution(
         team_name,
         row_numbers=row_numbers,
         expected_fingerprint=expected_fingerprint,
+        action=action,
         employee_id=employee_id,
         spreadsheet_id=spreadsheet_id,
         gc=gc,
@@ -4704,17 +4706,20 @@ def _render_duplicate_evaluator_pair_resolution_panel(
 
         st.caption(
             f"Found **{preview.get('conflict_group_count', 0)}** conflicting pair(s) across **{len(rows)}** row(s). "
-            "Check **Delete** on the row(s) you want to remove."
+            "Rows without `team_member.user_supervisor_id` proof are pre-selected—delete the extra conflicting row(s) or change selected to **Peer**."
         )
         editor_df = pd.DataFrame([
             {
-                "Delete": False,
+                "Select": bool(r.get("recommended_delete", False)),
                 "Sheet Row": int(r["sheet_row_number"]),
                 "employee_user_id": r.get("employee_user_id", ""),
                 "employee_name": r.get("employee_name", ""),
+                "employee_team": r.get("employee_team", ""),
                 "evaluator_user_id": r.get("evaluator_user_id", ""),
                 "evaluator_name": r.get("evaluator_name", ""),
+                "evaluator_team": r.get("evaluator_team", ""),
                 "relationship_type": r.get("relationship_type", ""),
+                "team_member.supervisor_id Proof": r.get("supervisor_proof", ""),
                 "year": r.get("year", ""),
             }
             for r in rows
@@ -4723,33 +4728,46 @@ def _render_duplicate_evaluator_pair_resolution_panel(
             editor_df,
             width="stretch",
             hide_index=True,
-            disabled=["Sheet Row", "employee_user_id", "employee_name", "evaluator_user_id", "evaluator_name", "relationship_type", "year"],
+            disabled=[
+                "Sheet Row",
+                "employee_user_id",
+                "employee_name",
+                "employee_team",
+                "evaluator_user_id",
+                "evaluator_name",
+                "evaluator_team",
+                "relationship_type",
+                "team_member.supervisor_id Proof",
+                "year",
+            ],
             key=f"dup_pair_editor_{preview['fingerprint'][:12]}",
         )
-        rows_to_delete = [
+        selected_rows = [
             int(r["Sheet Row"])
             for r in edited_df.to_dict("records")
-            if bool(r.get("Delete"))
+            if bool(r.get("Select"))
         ]
         confirm = st.checkbox(
-            f"Confirm deleting {len(rows_to_delete)} selected conflicting row(s) in '{target_team}'",
+            f"Confirm action on {len(selected_rows)} selected conflicting row(s) in '{target_team}'",
             value=False,
             key="dup_pair_confirm_chk",
         )
-        if st.button(
+        btn_c1, btn_c2 = st.columns(2)
+        if btn_c1.button(
             "Delete Selected Rows & Re-scan Team",
             type="primary",
-            disabled=(not confirm or not rows_to_delete),
+            disabled=(not confirm or not selected_rows),
             key="dup_pair_apply_btn",
         ):
             try:
-                with st.spinner(f"Deleting {len(rows_to_delete)} row(s) in '{target_team}'..."):
+                with st.spinner(f"Deleting {len(selected_rows)} row(s) in '{target_team}'..."):
                     outcome = execute_duplicate_evaluator_pair_resolution(
                         role=role,
                         snapshot=snapshot,
                         team_name=target_team,
-                        row_numbers=rows_to_delete,
+                        row_numbers=selected_rows,
                         expected_fingerprint=preview["fingerprint"],
+                        action="delete",
                         employee_id=filter_emp,
                         spreadsheet_id=preview["spreadsheet_id"],
                     )
@@ -4776,6 +4794,50 @@ def _render_duplicate_evaluator_pair_resolution_panel(
             else:
                 st.session_state["dup_pair_warning"] = (
                     f"Deleted {dres['deleted_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+        if btn_c2.button(
+            "Change Selected to Peer & Re-scan Team",
+            disabled=(not confirm or not selected_rows),
+            key="dup_pair_to_peer_btn",
+        ):
+            try:
+                with st.spinner(f"Changing {len(selected_rows)} row(s) to Peer in '{target_team}'..."):
+                    outcome = execute_duplicate_evaluator_pair_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        row_numbers=selected_rows,
+                        expected_fingerprint=preview["fingerprint"],
+                        action="change_to_peer",
+                        employee_id=filter_emp,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["dup_pair_error"] = f"Update failed ({type(error).__name__}): {error}"
+                _render_quick_action_error(
+                    st.session_state["dup_pair_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("dup_pair_preview_state", None)
+            st.session_state.pop("dup_pair_error", None)
+            ures = outcome["update"]
+            if outcome["status"] == "updated":
+                st.session_state["dup_pair_feedback"] = (
+                    f"Changed {ures['updated_count']} row(s) to Peer in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["dup_pair_warning"] = (
+                    f"Updated {ures['updated_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
                 st.rerun()
