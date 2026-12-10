@@ -1507,6 +1507,32 @@ def remove_team_from_registry_and_snapshot(
             if removed_registry_keys:
                 save_spreadsheet_registry(new_reg, reg_file)
 
+    cycles_file = (
+        SPREADSHEET_CYCLES_FILE
+        if reg_file == REGISTRY_JSON_FILE
+        else reg_file.parent / "spreadsheet_cycles.json"
+    )
+    if cycles_file.exists():
+        try:
+            cycles_data = json.loads(cycles_file.read_text(encoding="utf-8"))
+            if isinstance(cycles_data, dict):
+                filtered_cycles = {
+                    sid_key: cval
+                    for sid_key, cval in cycles_data.items()
+                    if sid_key != target_sid
+                    and not (
+                        isinstance(cval, dict)
+                        and str(cval.get("team_name", "")).strip() == target_team
+                    )
+                }
+                if len(filtered_cycles) != len(cycles_data):
+                    cycles_file.write_text(
+                        json.dumps(filtered_cycles, indent=4, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+        except Exception:
+            pass
+
     orig_reports = snapshot["reports"]
     orig_tracker = orig_reports.get("project_tracker", pd.DataFrame(columns=PROJECT_TRACKER_COLUMNS)).copy()
     kept_tracker = _filter_out_target_team_rows(

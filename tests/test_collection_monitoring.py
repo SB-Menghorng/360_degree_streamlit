@@ -513,7 +513,7 @@ def _make_tm_row(uid, sup_id="", team="Alpha"):
 class TestCollectionMonitoring(unittest.TestCase):
     def test_spreadsheet_cycles_file_verified_round_2(self):
         cycles = load_spreadsheet_cycles(SPREADSHEET_CYCLES_FILE)
-        self.assertEqual(len(cycles), 67)
+        self.assertEqual(len(cycles), 66)
         self.assertNotIn("1Bdpgc12fzsR1KYwjkRHsOSk5aVIcn49OG9SnWyGnrkQ", cycles)
         self.assertNotIn("1Xg0vy1RijBfNQ8Gcsed-bUWzJcszs_L-MzvnhhePPvM", cycles)
         self.assertNotIn("1QClzKwukFMv_FWymS6FhXZF1Smh0fjBWUbK_Kz8Biy4", cycles)
@@ -1014,7 +1014,7 @@ class TestCollectionMonitoring(unittest.TestCase):
 
     def test_team_registry_includes_three_newly_added_teams(self):
         registry = load_spreadsheet_registry()
-        self.assertEqual(len(registry), 67)
+        self.assertEqual(len(registry), 66)
         for team in ("Construction Engineering", "Ingredients", "Fresh Mango"):
             self.assertIn(team, registry)
 
