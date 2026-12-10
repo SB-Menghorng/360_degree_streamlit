@@ -1433,6 +1433,74 @@ class TestNameAlignmentAndDuplicates(unittest.TestCase):
         self.assertGreaterEqual(len(filter_issue_details(df_issues, search_query="#REF!")), 2)
         self.assertGreaterEqual(len(filter_issue_details(df_issues, search_query="Official E2 Name")), 1)
 
+    def test_trimmed_supervisor_header_and_missing_supervisor_column_diagnostics(self):
+        working_ids = {"E1", "P1", "P2", "P3", "P4", "P5", "S1"}
+        tm_trimmed = pd.DataFrame([_make_tm_row("E1", "S1", "Alpha")]).rename(
+            columns={"user_supervisor_id": "user_supervisor_id "}
+        )
+        me_clean = pd.DataFrame([
+            _make_eval_row("E1", p, "Peer") for p in ("P1", "P2", "P3", "P4", "P5")
+        ] + [_make_eval_row("E1", "S1", "Supervisor")])
+
+        teams_trimmed = [{
+            "team_name": "Alpha",
+            "spreadsheet_id": "s_alpha",
+            "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_alpha",
+            "discovery_status": "REGISTERED",
+            "access_status": "OK",
+            "worksheet_status": "OK",
+            "team_member_status": "OK",
+            "master_evaluations_status": "OK",
+            "df_team_member": tm_trimmed,
+            "df_master_evaluations": me_clean,
+        }]
+        res_ok = run_collection_monitoring(
+            teams_data=teams_trimmed,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            auto_derive_subordinates=True,
+            now=datetime(2026, 12, 10, 10, 10, 0),
+        )
+        self.assertTrue(res_ok["global_roster_complete"])
+        self.assertEqual(res_ok["reports"]["project_tracker"].iloc[0]["Team Progress Status"], "COMPLETED")
+        self.assertNotIn(
+            "UNRESOLVED_SUBORDINATE_APPLICABILITY",
+            set(res_ok["reports"]["issue_details"]["Issue Type"]),
+        )
+
+        # Missing user_supervisor_id on BrokenTeam must emit INVALID_HEADER and name BrokenTeam in UNRESOLVED_SUBORDINATE_APPLICABILITY
+        tm_missing_sup = pd.DataFrame([_make_tm_row("S1", "", "BrokenTeam")]).drop(columns=["user_supervisor_id"])
+        teams_with_broken = teams_trimmed + [{
+            "team_name": "BrokenTeam",
+            "spreadsheet_id": "s_broken",
+            "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_broken",
+            "discovery_status": "REGISTERED",
+            "access_status": "OK",
+            "worksheet_status": "OK",
+            "team_member_status": "OK",
+            "master_evaluations_status": "OK",
+            "df_team_member": tm_missing_sup,
+            "df_master_evaluations": pd.DataFrame(columns=list(me_clean.columns)),
+        }]
+        res_broken = run_collection_monitoring(
+            teams_data=teams_with_broken,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            auto_derive_subordinates=True,
+            now=datetime(2026, 12, 10, 10, 10, 0),
+        )
+        self.assertFalse(res_broken["global_roster_complete"])
+        issues_df = res_broken["reports"]["issue_details"]
+        inv_hdr = issues_df[(issues_df["Team"] == "BrokenTeam") & (issues_df["Issue Type"] == "INVALID_HEADER")]
+        self.assertEqual(len(inv_hdr), 1)
+        self.assertIn("user_supervisor_id", inv_hdr.iloc[0]["Description"])
+
+        unres = issues_df[issues_df["Issue Type"] == "UNRESOLVED_SUBORDINATE_APPLICABILITY"]
+        self.assertGreaterEqual(len(unres), 1)
+        self.assertIn("BrokenTeam (missing user_supervisor_id)", unres.iloc[0]["Description"])
+
 
 if __name__ == "__main__":
     unittest.main()

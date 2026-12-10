@@ -342,6 +342,35 @@ def resolve_row_evaluation_round(
     return None, "MISSING_EVALUATION_ROUND"
 
 
+def _find_team_member_supervisor_columns(df_tm: pd.DataFrame | None) -> tuple[str | None, str | None]:
+    """Return actual column labels matching user_id and user_supervisor_id (trimmed, case-insensitive)."""
+    if df_tm is None or not isinstance(df_tm, pd.DataFrame):
+        return None, None
+    col_map = {str(c).strip().lower(): c for c in df_tm.columns}
+    return col_map.get("user_id"), col_map.get("user_supervisor_id")
+
+
+def _diagnose_incomplete_roster_teams(teams_data: list[dict]) -> list[str]:
+    """Return human-readable reasons for any team_member sheet preventing global_roster_complete."""
+    reasons: list[str] = []
+    for team in teams_data:
+        tname = str(team.get("team_name", "")).strip() or "(unnamed team)"
+        access_st = team.get("access_status")
+        tm_st = team.get("team_member_status")
+        if access_st != "OK" or tm_st != "OK":
+            reasons.append(f"{tname} (access={access_st}, team_member={tm_st})")
+            continue
+        uid_col, sup_col = _find_team_member_supervisor_columns(team.get("df_team_member"))
+        missing_cols: list[str] = []
+        if uid_col is None:
+            missing_cols.append("user_id")
+        if sup_col is None:
+            missing_cols.append("user_supervisor_id")
+        if missing_cols:
+            reasons.append(f"{tname} (missing {', '.join(missing_cols)})")
+    return reasons
+
+
 def compute_global_direct_reports(
     teams_data: list[dict],
     working_ids: set[str] | None = None,
@@ -356,16 +385,17 @@ def compute_global_direct_reports(
             continue
 
         df_tm = team.get("df_team_member")
-        if df_tm is None or "user_id" not in df_tm.columns or "user_supervisor_id" not in df_tm.columns:
+        uid_col, sup_col = _find_team_member_supervisor_columns(df_tm)
+        if df_tm is None or uid_col is None or sup_col is None:
             all_accessible_and_valid = False
             continue
 
         for row in df_tm.to_dict("records"):
-            raw_uid = str(row.get("user_id", "")).strip()
+            raw_uid = str(row.get(uid_col, "")).strip()
             if not raw_uid:
                 continue
             member_id, m_issue = validate_employee_id(raw_uid)
-            raw_sup = str(row.get("user_supervisor_id", "")).strip()
+            raw_sup = str(row.get(sup_col, "")).strip()
             if not raw_sup or member_id is None or m_issue is not None:
                 continue
             if working_ids is not None and classify_employment_status(member_id, working_ids) != "WORKING":
@@ -633,6 +663,14 @@ def run_collection_monitoring(
         teams_data,
         working_ids=working_ids,
     )
+    incomplete_roster_reasons = _diagnose_incomplete_roster_teams(teams_data)
+    if incomplete_roster_reasons:
+        preview_reasons = ", ".join(incomplete_roster_reasons[:5])
+        if len(incomplete_roster_reasons) > 5:
+            preview_reasons += f" (+{len(incomplete_roster_reasons) - 5} more)"
+        incomplete_roster_summary = f"Affected team_member sheet(s): {preview_reasons}."
+    else:
+        incomplete_roster_summary = ""
     clean_fallback_names: dict[str, str] = {}
     if isinstance(fallback_names, dict):
         for raw_id, raw_name in fallback_names.items():
@@ -808,6 +846,17 @@ def run_collection_monitoring(
                     evaluation_year, evaluation_round, issue_counter, team_name, "",
                     "INVALID_HEADER", "", "Standard team_member headers", hdr_issue,
                     hdr_issue, "Restore missing team_member header columns before syncing.",
+                )
+            )
+        _, tm_sup_col = _find_team_member_supervisor_columns(df_tm)
+        if team.get("team_member_status") == "OK" and tm_sup_col is None:
+            issue_rows.append(
+                _build_issue(
+                    evaluation_year, evaluation_round, issue_counter, team_name, "",
+                    "INVALID_HEADER", "", "user_supervisor_id column in team_member",
+                    "Missing user_supervisor_id",
+                    f"team_member worksheet for '{team_name}' is missing the 'user_supervisor_id' column, preventing global subordinate verification.",
+                    "Add or restore the 'user_supervisor_id' header column in team_member.",
                 )
             )
 
@@ -1346,12 +1395,32 @@ def run_collection_monitoring(
                         else:
                             sub_req = "UNRESOLVED"
                             member_issues.append("UNRESOLVED_SUBORDINATE_APPLICABILITY")
+                            if not global_roster_complete and incomplete_roster_summary:
+                                unres_desc = (
+                                    "Cannot confirm zero subordinates because some team_member sheets "
+                                    f"failed inspection or have missing headers. {incomplete_roster_summary}"
+                                )
+                            elif team["_tm_missing_headers"]:
+                                unres_desc = (
+                                    f"Cannot confirm zero subordinates because '{team_name}' team_member "
+                                    f"is missing headers: {team['_tm_missing_headers']}."
+                                )
+                            elif has_sup_conflict:
+                                unres_desc = (
+                                    "Cannot confirm zero subordinates because this employee has an "
+                                    "unresolved SUPERVISOR_CONFLICT."
+                                )
+                            else:
+                                unres_desc = (
+                                    "Cannot confirm zero subordinates because some team_member sheets "
+                                    "failed inspection or have missing headers."
+                                )
                             issue_rows.append(
                                 _build_issue(
                                     evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
                                     "UNRESOLVED_SUBORDINATE_APPLICABILITY", "Subordinate",
                                     "Complete global team_member supervisor data", "Incomplete",
-                                    "Cannot confirm zero subordinates because some team_member sheets failed inspection or have missing headers.",
+                                    unres_desc,
                                     "Fix inaccessible/invalid team_member headers to verify subordinates.",
                                 )
                             )
@@ -1375,12 +1444,32 @@ def run_collection_monitoring(
                     else:
                         sub_req = "UNRESOLVED"
                         member_issues.append("UNRESOLVED_SUBORDINATE_APPLICABILITY")
+                        if not global_roster_complete and incomplete_roster_summary:
+                            unres_desc = (
+                                "Cannot confirm zero direct reports because some team_member sheets "
+                                f"failed inspection or have missing headers. {incomplete_roster_summary}"
+                            )
+                        elif team["_tm_missing_headers"]:
+                            unres_desc = (
+                                f"Cannot confirm zero direct reports because '{team_name}' team_member "
+                                f"is missing headers: {team['_tm_missing_headers']}."
+                            )
+                        elif has_sup_conflict:
+                            unres_desc = (
+                                "Cannot confirm zero direct reports because this employee has an "
+                                "unresolved SUPERVISOR_CONFLICT."
+                            )
+                        else:
+                            unres_desc = (
+                                "Cannot confirm zero direct reports because some team_member sheets "
+                                "failed inspection or have missing headers."
+                            )
                         issue_rows.append(
                             _build_issue(
                                 evaluation_year, evaluation_round, issue_counter, team_name, emp_id,
                                 "UNRESOLVED_SUBORDINATE_APPLICABILITY", "Subordinate",
                                 "Complete global team_member supervisor data", "Incomplete",
-                                "Cannot confirm zero direct reports because some team_member sheets failed inspection or have missing headers.",
+                                unres_desc,
                                 "Fix inaccessible/invalid team_member headers to verify direct reports.",
                             )
                         )
