@@ -22,6 +22,7 @@ from src.formalize_dashboard import (
     assert_admin_role,
     collect_selected_teams_and_merge,
     consolidate_unique_master_evaluations,
+    extract_working_users_from_collected_relationships,
     load_checkpoints_from_local,
     load_checkpoints_from_sheets,
     load_checkpoints_from_uploads,
@@ -494,25 +495,36 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 value=True,
                 key="collect_baseline_working_only",
                 help=(
-                    "Filters out non-working/resigned users and restricts Baseline Users to active working "
-                    "members from the 4A Overview snapshot when loaded."
+                    "Combines all collected team relationships, takes unique employee_user_id values, "
+                    "and keeps only those confirmed as working in Accounting."
                 ),
             )
-            overview_working_ids, overview_not_working_ids = _extract_overview_employment_sets(snapshot)
             overview_direct_reports = (
                 snapshot.get("global_direct_reports")
                 if isinstance(snapshot, dict) and isinstance(snapshot.get("global_direct_reports"), dict)
                 else None
             )
             acc_records = _resolve_accounting_records()
+            acc_working_ids = {
+                str(uid).strip().upper()
+                for uid in (st.session_state.get("tab2_accounting_working_ids") or set())
+                if str(uid).strip()
+            } or set(acc_records.keys())
             acc_detected_cols = list(st.session_state.get("tab2_accounting_detected_columns") or [])
+
+            rel_emp_res = extract_working_users_from_collected_relationships(
+                df_staged,
+                accounting_working_ids=acc_working_ids or None,
+            )
+            rel_working_ids = rel_emp_res["working_ids"]
+            rel_not_working_ids = rel_emp_res["not_working_ids"]
 
             user_preview = update_baseline_users_from_collected(
                 df_base_u,
                 df_staged,
                 working_only=working_only,
-                working_ids=overview_working_ids or None,
-                not_working_ids=overview_not_working_ids or None,
+                working_ids=rel_working_ids if working_only else None,
+                not_working_ids=rel_not_working_ids if working_only else None,
                 accounting_records=acc_records or None,
                 global_direct_reports=overview_direct_reports,
             )
@@ -533,7 +545,15 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
 
             enr = user_preview.get("enrichment_summary") or {}
             st.caption(
-                f"Supervisor ID resolution: **{enr.get('supervisor_from_relationship', 0)}** from `Supervisor`/`Subordinate` relationships • "
+                f"Working users (Combined Relationships -> Unique `employee_user_id` -> Accounting): "
+                f"**{len(rel_emp_res['unique_employee_ids'])}** unique `employee_user_id`(s) -> "
+                f"**{len(rel_working_ids)}** working in Accounting"
+                + (
+                    f" (**{len(rel_not_working_ids)}** not found in Accounting)."
+                    if rel_emp_res["accounting_checked"]
+                    else " (Accounting not loaded yet)."
+                )
+                + f" | Supervisor ID resolution: **{enr.get('supervisor_from_relationship', 0)}** from `Supervisor`/`Subordinate` relationships • "
                 f"**{enr.get('supervisor_from_team_member', 0)}** from `team_member` (`global_direct_reports`) • "
                 f"**{enr.get('supervisor_from_accounting', 0)}** from Accounting • "
                 f"**{enr.get('supervisor_still_missing', 0)}** without supervisor (e.g. CEO/top-level). "

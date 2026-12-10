@@ -2230,6 +2230,48 @@ def consolidate_unique_master_evaluations(
     }
 
 
+def extract_working_users_from_collected_relationships(
+    df_collected: pd.DataFrame | None,
+    accounting_working_ids: set[str] | None = None,
+) -> dict[str, object]:
+    """Derive working and non-working user IDs from unique employee_user_id in combined relationships vs Accounting."""
+    from src.account_data import validate_employee_id
+
+    if df_collected is None or df_collected.empty or "employee_user_id" not in df_collected.columns:
+        return {
+            "unique_employee_ids": set(),
+            "working_ids": set(),
+            "not_working_ids": set(),
+            "accounting_checked": bool(accounting_working_ids),
+        }
+
+    unique_emp_ids: set[str] = set()
+    for raw_val in df_collected["employee_user_id"].tolist():
+        raw_text = str(raw_val or "").strip()
+        if not raw_text:
+            continue
+        norm_id, id_issue = validate_employee_id(raw_text)
+        if id_issue is None and norm_id:
+            unique_emp_ids.add(norm_id.upper())
+
+    norm_acc = {str(x).strip().upper() for x in (accounting_working_ids or set()) if str(x).strip()}
+    if norm_acc:
+        working_ids = unique_emp_ids & norm_acc
+        not_working_ids = unique_emp_ids - norm_acc
+        accounting_checked = True
+    else:
+        working_ids = set(unique_emp_ids)
+        not_working_ids = set()
+        accounting_checked = False
+
+    return {
+        "unique_employee_ids": unique_emp_ids,
+        "working_ids": working_ids,
+        "not_working_ids": not_working_ids,
+        "accounting_checked": accounting_checked,
+    }
+
+
 def update_baseline_users_from_collected(
     df_baseline_users: pd.DataFrame | None,
     df_collected: pd.DataFrame,

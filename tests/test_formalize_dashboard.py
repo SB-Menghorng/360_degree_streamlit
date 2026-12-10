@@ -2031,6 +2031,67 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertIn("Position", written_df.columns)
         self.assertIn("Supervisor ID", written_df.columns)
 
+    def test_extract_working_users_from_collected_relationships_vs_accounting(self):
+        from src.formalize_dashboard import (
+            extract_working_users_from_collected_relationships,
+            update_baseline_users_from_collected,
+        )
+
+        # Combined relationships across teams:
+        # - G4A-001 appears twice as employee_user_id (must be deduplicated) and is in Accounting
+        # - G4A-002 appears as employee_user_id and is in Accounting
+        # - G4A-999 appears as employee_user_id but is NOT in Accounting (resigned/not working)
+        # - EVAL-ONLY appears ONLY as evaluator_user_id (not employee_user_id)
+        df_collected = pd.DataFrame([
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "EVAL-ONLY", "evaluator_name": "Boss",
+                "evaluator_club": "Exec", "evaluator_team": "Exec",
+                "relationship_type": "Supervisor", "status": "ACTIVE", "year": "2026",
+            },
+            {
+                "employee_user_id": "g4a-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "G4A-002", "evaluator_name": "Emp Two",
+                "evaluator_club": "IT", "evaluator_team": "Team B",
+                "relationship_type": "Peer", "status": "ACTIVE", "year": "2026",
+            },
+            {
+                "employee_user_id": "G4A-002", "employee_name": "Emp Two",
+                "employee_club": "IT", "employee_team": "Team B",
+                "evaluator_user_id": "G4A-001", "evaluator_name": "Emp One",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "status": "ACTIVE", "year": "2026",
+            },
+            {
+                "employee_user_id": "G4A-999", "employee_name": "Resigned",
+                "employee_club": "IT", "employee_team": "Team B",
+                "evaluator_user_id": "G4A-001", "evaluator_name": "Emp One",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "status": "ACTIVE", "year": "2026",
+            },
+        ])
+        acc_working_ids = {"G4A-001", "G4A-002", "EVAL-ONLY"}
+
+        rel_res = extract_working_users_from_collected_relationships(
+            df_collected, accounting_working_ids=acc_working_ids
+        )
+        self.assertTrue(rel_res["accounting_checked"])
+        self.assertEqual(rel_res["unique_employee_ids"], {"G4A-001", "G4A-002", "G4A-999"})
+        self.assertEqual(rel_res["working_ids"], {"G4A-001", "G4A-002"})
+        self.assertEqual(rel_res["not_working_ids"], {"G4A-999"})
+
+        ures = update_baseline_users_from_collected(
+            None,
+            df_collected,
+            working_only=True,
+            working_ids=rel_res["working_ids"],
+            not_working_ids=rel_res["not_working_ids"],
+        )
+        self.assertEqual(set(ures["df_updated_users"]["user_id"]), {"G4A-001", "G4A-002"})
+        self.assertEqual(ures["updated_user_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
