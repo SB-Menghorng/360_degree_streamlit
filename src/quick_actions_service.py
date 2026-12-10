@@ -987,12 +987,34 @@ def execute_delete_empty_team_resolution(
     }
 
 
+def _load_account_fallback_names(gc=None) -> dict[str, str]:
+    """Best-effort load of Accounting official names for cross-team evaluators missing from member_progress."""
+    try:
+        from src.account_data import load_account_employees, load_account_employees_from_sheet
+        from src.config import ACCOUNT_DATA_DIR, ACCOUNT_SPREADSHEET_ID, ACCOUNT_WORKSHEET_NAME
+        from src.monitoring_dashboard import _build_fallback_names
+
+        account_sheet_id = str(ACCOUNT_SPREADSHEET_ID or "").strip()
+        if account_sheet_id and gc is not None:
+            info = load_account_employees_from_sheet(
+                gc,
+                account_sheet_id,
+                target_worksheet=str(ACCOUNT_WORKSHEET_NAME or "").strip() or None,
+            )
+        else:
+            info = load_account_employees(account_dir=ACCOUNT_DATA_DIR)
+        return _build_fallback_names(info, None)
+    except Exception:
+        return {}
+
+
 def _extract_expected_names_from_snapshot(
     snapshot: dict | None,
     explicit_names: dict[str, str] | None = None,
+    gc=None,
 ) -> dict[str, str]:
-    """Build {employee_id: official_name} from snapshot member_progress, issue_details, and explicit overrides."""
-    names: dict[str, str] = {}
+    """Build {employee_id: official_name} from Accounting fallback, snapshot member_progress, issue_details, and explicit overrides."""
+    names: dict[str, str] = _load_account_fallback_names(gc)
     reports = (snapshot or {}).get("reports") or {}
 
     df_members = reports.get("member_progress")
@@ -1052,7 +1074,7 @@ def load_name_issues_preview(
     resolved_sid, client = _prepare_action(
         role, snapshot, "Preview Name Issues", team_name, spreadsheet_id, gc, client_fn=client_fn
     )
-    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id)
+    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id, gc=client)
     preview = (finder_fn or find_name_issue_cells)(
         gc=client,
         spreadsheet_id=resolved_sid,
@@ -1081,7 +1103,7 @@ def execute_name_issues_resolution(
     resolved_sid, client = _prepare_action(
         role, snapshot, "Repair Name Issues", team_name, spreadsheet_id, gc, client_fn=client_fn
     )
-    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id)
+    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id, gc=client)
     update_result = repair_name_issue_cells(
         gc=client,
         spreadsheet_id=resolved_sid,
