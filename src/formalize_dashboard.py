@@ -23,6 +23,7 @@ from src.config import (
     CHECKPOINTS_DIR,
     COLLECTED_CACHE_SPREADSHEET_ID,
     COLLECTED_CACHE_WORKSHEET_NAME,
+    DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
     DEFAULT_RELATIONSHIP_STRENGTH,
     EVALUATION_COLUMNS,
@@ -2119,10 +2120,89 @@ def _resolve_maintain_teams(
     return baseline_team_by_uid, maintain_team_by_uid, pd.DataFrame(comp_rows)
 
 
+def filter_collected_active_cycle(
+    df_collected: pd.DataFrame | None,
+    target_year: str = DEFAULT_EVALUATION_YEAR,
+    target_round: int | str = DEFAULT_EVALUATION_ROUND,
+    exclude_inactive: bool = True,
+) -> dict[str, object]:
+    """Filter collected master_evaluations to the active evaluation year/round and non-INACTIVE rows.
+
+    Keeps rows whose `year` matches `target_year` (or is blank so incomplete rows still reach validation),
+    excludes `INACTIVE` status rows when `exclude_inactive=True`, and excludes rows explicitly tagged
+    for a different `evaluation_round` / `round`. Returns filtered DataFrame plus a breakdown by year/status.
+    """
+    if df_collected is None or df_collected.empty:
+        return {
+            "df_filtered": pd.DataFrame(
+                columns=list(df_collected.columns) if df_collected is not None else list(EVALUATION_COLUMNS)
+            ),
+            "input_rows": 0,
+            "kept_rows": 0,
+            "excluded_rows": 0,
+            "excluded_other_year": 0,
+            "excluded_other_round": 0,
+            "excluded_inactive": 0,
+            "breakdown_df": pd.DataFrame(columns=["Year", "Status", "Rows", "Action"]),
+        }
+
+    df = _normalize_dataframe_strings(df_collected)
+    yr_target = str(target_year or "").strip()
+    rnd_target = str(target_round or "").strip()
+    has_round_col = "evaluation_round" in df.columns or "round" in df.columns
+
+    keep_mask: list[bool] = []
+    excluded_other_year = 0
+    excluded_other_round = 0
+    excluded_inactive = 0
+    breakdown_counts: dict[tuple[str, str, str], int] = {}
+
+    for _, row in df.iterrows():
+        yr_val = str(row.get("year", "")).strip() if "year" in df.columns else ""
+        st_val = str(row.get("status", "")).strip() if "status" in df.columns else ""
+        st_upper = st_val.upper()
+        rnd_val = ""
+        if has_round_col:
+            rnd_val = str(row.get("evaluation_round", row.get("round", ""))).strip()
+
+        keep = True
+        if yr_target and yr_val and yr_val != yr_target:
+            keep = False
+            excluded_other_year += 1
+        elif exclude_inactive and st_upper == "INACTIVE":
+            keep = False
+            excluded_inactive += 1
+        elif rnd_target and rnd_val and rnd_val != rnd_target:
+            keep = False
+            excluded_other_round += 1
+
+        keep_mask.append(keep)
+        b_key = (yr_val or "(blank)", st_val or "(blank)", "KEEP" if keep else "EXCLUDE")
+        breakdown_counts[b_key] = breakdown_counts.get(b_key, 0) + 1
+
+    df_filtered = df.loc[keep_mask].reset_index(drop=True)
+    breakdown_rows = [
+        {"Year": y, "Status": s, "Rows": cnt, "Action": act}
+        for (y, s, act), cnt in sorted(breakdown_counts.items(), key=lambda item: (-item[1], item[0][0]))
+    ]
+    return {
+        "df_filtered": df_filtered,
+        "input_rows": len(df),
+        "kept_rows": len(df_filtered),
+        "excluded_rows": len(df) - len(df_filtered),
+        "excluded_other_year": excluded_other_year,
+        "excluded_other_round": excluded_other_round,
+        "excluded_inactive": excluded_inactive,
+        "breakdown_df": pd.DataFrame(breakdown_rows),
+    }
+
+
 def consolidate_unique_master_evaluations(
     df_collected: pd.DataFrame,
     default_year: str = DEFAULT_EVALUATION_YEAR,
     df_baseline_users: pd.DataFrame | None = None,
+    active_year_only: bool = False,
+    target_round: int | str = DEFAULT_EVALUATION_ROUND,
 ) -> dict:
     """Deduplicate and consolidate collected team master_evaluations into a single unique dataset.
 
@@ -2139,10 +2219,26 @@ def consolidate_unique_master_evaluations(
             "duplicates_removed": 0,
             "cross_team_duplicates": 0,
             "teams_covered": 0,
+            "excluded_non_cycle_rows": 0,
+            "cycle_breakdown_df": pd.DataFrame(),
             "duplicate_preview_df": pd.DataFrame(),
         }
 
-    df = _normalize_dataframe_strings(df_collected)
+    excluded_non_cycle_rows = 0
+    cycle_breakdown_df = pd.DataFrame()
+    if active_year_only:
+        cycle_res = filter_collected_active_cycle(
+            df_collected,
+            target_year=default_year,
+            target_round=target_round,
+            exclude_inactive=True,
+        )
+        df = _normalize_dataframe_strings(cycle_res["df_filtered"])
+        excluded_non_cycle_rows = int(cycle_res["excluded_rows"])
+        cycle_breakdown_df = cycle_res["breakdown_df"]
+    else:
+        df = _normalize_dataframe_strings(df_collected)
+
     for col in EVALUATION_COLUMNS:
         if col not in df.columns:
             df[col] = ""
@@ -2221,11 +2317,13 @@ def consolidate_unique_master_evaluations(
 
     return {
         "df_consolidated": df_out,
-        "input_rows": len(df),
+        "input_rows": len(df_collected) if df_collected is not None else len(df),
         "unique_rows": len(df_out),
         "duplicates_removed": duplicates_removed,
         "cross_team_duplicates": cross_team_duplicates,
         "teams_covered": teams_covered,
+        "excluded_non_cycle_rows": excluded_non_cycle_rows,
+        "cycle_breakdown_df": cycle_breakdown_df,
         "duplicate_preview_df": pd.DataFrame(dup_preview_rows),
     }
 

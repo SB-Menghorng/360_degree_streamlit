@@ -16,6 +16,8 @@ from src.config import (
     CHECKPOINTS_DIR,
     COLLECTED_CACHE_SPREADSHEET_ID,
     COLLECTED_CACHE_WORKSHEET_NAME,
+    DEFAULT_EVALUATION_ROUND,
+    DEFAULT_EVALUATION_YEAR,
     now_phnom_penh,
 )
 from src.formalize_dashboard import (
@@ -23,6 +25,7 @@ from src.formalize_dashboard import (
     collect_selected_teams_and_merge,
     consolidate_unique_master_evaluations,
     extract_working_users_from_collected_relationships,
+    filter_collected_active_cycle,
     load_checkpoints_from_local,
     load_checkpoints_from_sheets,
     load_checkpoints_from_uploads,
@@ -490,15 +493,45 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 "`master_evaluations` rows across teams before Stage 3 review."
             )
             df_base_u = st.session_state.get("tab2_df_users")
-            working_only = st.checkbox(
-                "Only keep working users in Baseline",
-                value=True,
-                key="collect_baseline_working_only",
-                help=(
-                    "Combines all collected team relationships, takes unique employee_user_id values, "
-                    "and keeps only those confirmed as working in Accounting."
-                ),
+            opt_c1, opt_c2 = st.columns(2)
+            with opt_c1:
+                working_only = st.checkbox(
+                    "Only keep working users in Baseline",
+                    value=True,
+                    key="collect_baseline_working_only",
+                    help=(
+                        "Combines all collected team relationships, takes unique employee_user_id values, "
+                        "and keeps only those confirmed as working in Accounting."
+                    ),
+                )
+            with opt_c2:
+                active_cycle_only = st.checkbox(
+                    f"Only keep active {DEFAULT_EVALUATION_YEAR} cycle rows (exclude historical years & INACTIVE)",
+                    value=True,
+                    key="collect_active_cycle_only",
+                    help=(
+                        f"Excludes historical evaluation years (e.g. != {DEFAULT_EVALUATION_YEAR}), "
+                        f"other rounds (when specified), and INACTIVE rows so Unique Master Rows matches Overview."
+                    ),
+                )
+
+            cycle_res = (
+                filter_collected_active_cycle(
+                    df_staged,
+                    target_year=DEFAULT_EVALUATION_YEAR,
+                    target_round=DEFAULT_EVALUATION_ROUND,
+                    exclude_inactive=True,
+                )
+                if active_cycle_only
+                else {
+                    "df_filtered": df_staged,
+                    "excluded_rows": 0,
+                    "breakdown_df": pd.DataFrame(),
+                }
             )
+            df_staged_for_33 = cycle_res["df_filtered"]
+            excluded_non_cycle_rows = int(cycle_res["excluded_rows"])
+
             overview_direct_reports = (
                 snapshot.get("global_direct_reports")
                 if isinstance(snapshot, dict) and isinstance(snapshot.get("global_direct_reports"), dict)
@@ -513,7 +546,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
             acc_detected_cols = list(st.session_state.get("tab2_accounting_detected_columns") or [])
 
             rel_emp_res = extract_working_users_from_collected_relationships(
-                df_staged,
+                df_staged_for_33,
                 accounting_working_ids=acc_working_ids or None,
             )
             rel_working_ids = rel_emp_res["working_ids"]
@@ -521,7 +554,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
 
             user_preview = update_baseline_users_from_collected(
                 df_base_u,
-                df_staged,
+                df_staged_for_33,
                 working_only=working_only,
                 working_ids=rel_working_ids if working_only else None,
                 not_working_ids=rel_not_working_ids if working_only else None,
@@ -530,7 +563,10 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
             )
             master_preview = consolidate_unique_master_evaluations(
                 df_staged,
+                default_year=DEFAULT_EVALUATION_YEAR,
                 df_baseline_users=df_base_u,
+                active_year_only=active_cycle_only,
+                target_round=DEFAULT_EVALUATION_ROUND,
             )
 
             render_kpi_strip([
@@ -540,8 +576,17 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 {"label": "Fields Enriched", "value": user_preview["filled_fields_count"]},
                 {"label": "Team Updates (Maintain)", "value": user_preview["team_updates_count"]},
                 {"label": "Unique Master Rows", "value": master_preview["unique_rows"]},
+                {"label": "Excluded (Old Year/Inactive)", "value": excluded_non_cycle_rows},
                 {"label": "Duplicates Removed", "value": master_preview["duplicates_removed"]},
             ])
+
+            if excluded_non_cycle_rows > 0 and not cycle_res["breakdown_df"].empty:
+                with st.expander(
+                    f"Cycle Filter Breakdown ({excluded_non_cycle_rows:,} historical/inactive row(s) excluded -> "
+                    f"{len(df_staged_for_33):,} active {DEFAULT_EVALUATION_YEAR} row(s) kept)",
+                    expanded=False,
+                ):
+                    st.dataframe(cycle_res["breakdown_df"], width="stretch", hide_index=True)
 
             enr = user_preview.get("enrichment_summary") or {}
             st.caption(
@@ -728,6 +773,7 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                     or user_preview["filled_fields_count"] > 0
                     or user_preview["team_updates_count"] > 0
                     or user_preview.get("non_working_removed_count", 0) > 0
+                    or excluded_non_cycle_rows > 0
                     or master_preview["duplicates_removed"] > 0
                 )
                 if st.button(

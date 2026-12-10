@@ -2092,6 +2092,71 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(set(ures["df_updated_users"]["user_id"]), {"G4A-001", "G4A-002"})
         self.assertEqual(ures["updated_user_count"], 2)
 
+    def test_active_cycle_filter_excludes_historical_years_rounds_and_inactive_rows(self):
+        from src.formalize_dashboard import (
+            consolidate_unique_master_evaluations,
+            filter_collected_active_cycle,
+        )
+
+        df_collected = pd.DataFrame([
+            # Active 2026 Round 2 row -> KEEP
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "G4A-002", "evaluator_name": "Emp Two",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE",
+                "year": "2026", "evaluation_round": "2",
+            },
+            # Historical 2025 row -> EXCLUDE
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "G4A-003", "evaluator_name": "Emp Three",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE",
+                "year": "2025", "evaluation_round": "2",
+            },
+            # Round 1 2026 row -> EXCLUDE
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "G4A-004", "evaluator_name": "Emp Four",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE",
+                "year": "2026", "evaluation_round": "1",
+            },
+            # INACTIVE 2026 row -> EXCLUDE
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Emp One",
+                "employee_club": "Ops", "employee_team": "Team A",
+                "evaluator_user_id": "G4A-005", "evaluator_name": "Emp Five",
+                "evaluator_club": "Ops", "evaluator_team": "Team A",
+                "relationship_type": "Peer", "strength": "1", "status": "INACTIVE",
+                "year": "2026", "evaluation_round": "2",
+            },
+        ])
+
+        f_res = filter_collected_active_cycle(
+            df_collected, target_year="2026", target_round=2, exclude_inactive=True
+        )
+        self.assertEqual(f_res["input_rows"], 4)
+        self.assertEqual(f_res["kept_rows"], 1)
+        self.assertEqual(f_res["excluded_rows"], 3)
+        self.assertEqual(f_res["excluded_other_year"], 1)
+        self.assertEqual(f_res["excluded_other_round"], 1)
+        self.assertEqual(f_res["excluded_inactive"], 1)
+
+        c_res = consolidate_unique_master_evaluations(
+            df_collected,
+            default_year="2026",
+            active_year_only=True,
+            target_round=2,
+        )
+        self.assertEqual(c_res["unique_rows"], 1)
+        self.assertEqual(c_res["excluded_non_cycle_rows"], 3)
+        self.assertEqual(c_res["df_consolidated"].iloc[0]["evaluator_user_id"], "G4A-002")
+
 
 if __name__ == "__main__":
     unittest.main()
