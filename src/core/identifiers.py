@@ -15,6 +15,11 @@ _EXCEL_ERROR_TOKENS = {
     "#NUM!",
     "#NULL!",
     "#GETTING_DATA",
+    "#ERROR!",
+    "#SPILL!",
+    "#CALC!",
+    "#BLOCKED!",
+    "#UNKNOWN!",
 }
 
 _CANONICAL_REL_TYPES = {"Peer", "Supervisor", "Subordinate"}
@@ -96,6 +101,55 @@ def classify_employment_status(
     if issue_code is not None or normalized_id is None:
         return "UNKNOWN"
     return "WORKING" if normalized_id in working_ids else "NOT_WORKING"
+
+
+def is_broken_formula_text(raw_value: object) -> bool:
+    """Return True when a cell value is a spreadsheet formula error token (#REF!, #N/A, etc.)."""
+    if raw_value is None or (isinstance(raw_value, float) and math.isnan(raw_value)):
+        return False
+    cleaned = str(raw_value).strip().upper()
+    return cleaned in _EXCEL_ERROR_TOKENS
+
+
+def normalize_person_name(raw_value: object) -> str:
+    """Normalize a person name by stripping and collapsing internal whitespace."""
+    if raw_value is None or (isinstance(raw_value, float) and math.isnan(raw_value)):
+        return ""
+    text = str(raw_value).strip()
+    if text.lower() in ("nan", "none", "<na>") or text == "Invalid ID":
+        return ""
+    return " ".join(text.split())
+
+
+def validate_name_against_roster(
+    actual_name: object,
+    expected_name: object = "",
+) -> tuple[str | None, str, str]:
+    """Validate an employee or evaluator name against an official roster name.
+
+    Returns (issue_code, normalized_actual, normalized_expected) where issue_code is
+    one of: "BROKEN_NAME", "BLANK_NAME", "NAME_MISMATCH", or None when valid.
+    Comparison normalizes whitespace and compares case-insensitively.
+    """
+    raw_actual = (
+        ""
+        if actual_name is None or (isinstance(actual_name, float) and math.isnan(actual_name))
+        else str(actual_name).strip()
+    )
+    norm_expected = "" if is_broken_formula_text(expected_name) else normalize_person_name(expected_name)
+
+    if is_broken_formula_text(raw_actual):
+        token = raw_actual.upper() if raw_actual.upper() in _EXCEL_ERROR_TOKENS else raw_actual
+        return "BROKEN_NAME", token, norm_expected
+
+    norm_actual = normalize_person_name(raw_actual)
+    if not norm_actual:
+        return "BLANK_NAME", "", norm_expected
+
+    if norm_expected and norm_actual.casefold() != norm_expected.casefold():
+        return "NAME_MISMATCH", norm_actual, norm_expected
+
+    return None, norm_actual, norm_expected
 
 
 def normalize_relationship_type(raw_value: object) -> tuple[str | None, bool, str]:

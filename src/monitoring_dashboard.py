@@ -47,6 +47,11 @@ from src.config import (
     TEAM_SPREADSHEET_PREFIX,
     now_phnom_penh,
 )
+from src.core.identifiers import (
+    is_broken_formula_text,
+    normalize_person_name,
+    validate_employee_id,
+)
 from src.registry import load_spreadsheet_registry
 from src.sheets_client import (
     discover_team_spreadsheets,
@@ -533,7 +538,17 @@ def filter_issue_details(
     if query:
         id_match = filtered["Employee ID"].astype(str).str.lower().str.contains(query, regex=False)
         desc_match = filtered["Description"].astype(str).str.lower().str.contains(query, regex=False)
-        filtered = filtered[id_match | desc_match]
+        exp_match = (
+            filtered["Expected Value"].astype(str).str.lower().str.contains(query, regex=False)
+            if "Expected Value" in filtered.columns
+            else pd.Series(False, index=filtered.index)
+        )
+        act_match = (
+            filtered["Actual Value"].astype(str).str.lower().str.contains(query, regex=False)
+            if "Actual Value" in filtered.columns
+            else pd.Series(False, index=filtered.index)
+        )
+        filtered = filtered[id_match | desc_match | exp_match | act_match]
     return filtered.reset_index(drop=True)
 
 
@@ -552,6 +567,39 @@ def _merge_direct_reports(*sources: dict | None) -> dict[str, set[str]]:
                 if clean_sub and clean_sub != clean_sup:
                     bucket.add(clean_sub)
     return merged
+
+
+def _build_fallback_names(
+    account_info: dict | None,
+    snapshot: dict | None = None,
+) -> dict[str, str]:
+    """Collect non-broken official fallback names from Accounting data and snapshot member_progress."""
+    names: dict[str, str] = {}
+    records_by_id = (account_info or {}).get("records_by_id") or {}
+    if isinstance(records_by_id, dict):
+        for raw_id, rec in records_by_id.items():
+            if not isinstance(rec, dict):
+                continue
+            uid, uid_err = validate_employee_id(str(raw_id or "").strip())
+            key = uid if uid is not None and uid_err is None else str(raw_id or "").strip().upper()
+            raw_name = rec.get("name") or rec.get("name_eng") or ""
+            if key and not is_broken_formula_text(raw_name):
+                clean = normalize_person_name(raw_name)
+                if clean:
+                    names[key] = clean
+
+    prev_members = ((snapshot or {}).get("reports") or {}).get("member_progress")
+    if isinstance(prev_members, pd.DataFrame) and not prev_members.empty:
+        if {"Employee ID", "Employee Name"}.issubset(prev_members.columns):
+            for row in prev_members[["Employee ID", "Employee Name"]].to_dict("records"):
+                uid, uid_err = validate_employee_id(str(row.get("Employee ID", "")).strip())
+                key = uid if uid is not None and uid_err is None else str(row.get("Employee ID", "")).strip().upper()
+                raw_name = row.get("Employee Name", "")
+                if key and not is_broken_formula_text(raw_name):
+                    clean = normalize_person_name(raw_name)
+                    if clean:
+                        names[key] = clean
+    return names
 
 
 def run_live_monitoring_scan(
@@ -718,6 +766,7 @@ def run_live_monitoring_scan(
         auto_derive_subordinates=auto_derive_subordinates,
         no_supervisor_teams=no_supervisor_teams,
         extra_direct_reports=merged_extra_dr or None,
+        fallback_names=_build_fallback_names(account_info, existing_snapshot) or None,
     )
 
     is_partial_scan = (
@@ -1229,6 +1278,7 @@ def rescan_single_team_into_snapshot(
             auto_derive_subordinates=eff_auto_derive,
             no_supervisor_teams=eff_no_sup_teams,
             extra_direct_reports=merged_extra_dr or None,
+            fallback_names=_build_fallback_names(account_info, snapshot) or None,
         )
     except TeamRescanError:
         raise

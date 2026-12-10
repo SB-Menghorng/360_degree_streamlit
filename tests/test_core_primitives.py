@@ -22,10 +22,13 @@ from src.core import (
     assert_not_protected_system_spreadsheet,
     classify_employment_status,
     col_index_to_letter,
+    is_broken_formula_text,
     is_template_or_empty_evaluation_row,
+    normalize_person_name,
     normalize_relationship_type,
     safe_non_overwriting_path,
     validate_employee_id,
+    validate_name_against_roster,
 )
 from src.core.identifiers import _ParsedCell
 
@@ -121,6 +124,33 @@ class TestCoreIdentifiers(unittest.TestCase):
         )
         self.assertFalse(
             is_template_or_empty_evaluation_row({"employee_user_id": "E001", "evaluator_user_id": "E002"})
+        )
+
+    def test_name_validation_and_broken_formula_detection(self):
+        for token in ("#REF!", "#N/A", "#ERROR!", "#VALUE!", "  #ref!  "):
+            self.assertTrue(is_broken_formula_text(token))
+        self.assertFalse(is_broken_formula_text("YIM SAOVIN"))
+        self.assertFalse(is_broken_formula_text(None))
+        self.assertFalse(is_broken_formula_text(float("nan")))
+
+        self.assertEqual(normalize_person_name("  YIM   SAOVIN  "), "YIM SAOVIN")
+        self.assertEqual(normalize_person_name("nan"), "")
+
+        self.assertEqual(
+            validate_name_against_roster("  yim   saovin ", "YIM SAOVIN"),
+            (None, "yim saovin", "YIM SAOVIN"),
+        )
+        self.assertEqual(
+            validate_name_against_roster("#REF!", "YIM SAOVIN"),
+            ("BROKEN_NAME", "#REF!", "YIM SAOVIN"),
+        )
+        self.assertEqual(
+            validate_name_against_roster("   ", "YIM SAOVIN"),
+            ("BLANK_NAME", "", "YIM SAOVIN"),
+        )
+        self.assertEqual(
+            validate_name_against_roster("YIM SOVIN", "YIM SAOVIN"),
+            ("NAME_MISMATCH", "YIM SOVIN", "YIM SAOVIN"),
         )
 
 

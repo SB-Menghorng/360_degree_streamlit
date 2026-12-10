@@ -5,6 +5,7 @@ import json
 import pandas as pd
 
 from src.account_data import classify_employment_status, validate_employee_id
+from src.core.identifiers import is_broken_formula_text, normalize_person_name
 from src.team_collection import is_template_or_empty_evaluation_row
 
 REQUIRED_TEAM_MEMBER_COLUMNS = ("user_id", "user_eng_name", "club", "team")
@@ -68,6 +69,10 @@ def reconcile_team_roster(
     tm_df.columns = [str(c).strip() for c in tm_df.columns]
     roster_records: dict[str, dict[str, str]] = {}
     duplicate_roster_ids: list[str] = []
+    broken_roster_names: list[dict[str, str]] = []
+    blank_roster_names: list[str] = []
+    name_to_ids: dict[str, list[str]] = {}
+    name_display: dict[str, str] = {}
 
     if "user_id" in tm_df.columns:
         for row in tm_df.to_dict("records"):
@@ -82,11 +87,23 @@ def reconcile_team_roster(
                 duplicate_roster_ids.append(key)
                 continue
 
+            raw_eng_name = _clean_field(row.get("user_eng_name", ""))
+            if is_broken_formula_text(raw_eng_name):
+                broken_roster_names.append({"employee_id": key, "actual_value": raw_eng_name})
+            else:
+                norm_eng_name = normalize_person_name(raw_eng_name)
+                if not norm_eng_name:
+                    blank_roster_names.append(key)
+                else:
+                    nk = norm_eng_name.casefold()
+                    name_display.setdefault(nk, norm_eng_name)
+                    name_to_ids.setdefault(nk, []).append(key)
+
             roster_records[key] = {
                 "employee_id": key,
                 "id_issue": id_issue or "",
                 "user_kh_name": _clean_field(row.get("user_kh_name", "")),
-                "user_eng_name": _clean_field(row.get("user_eng_name", "")),
+                "user_eng_name": raw_eng_name,
                 "user_supervisor_id": _clean_field(row.get("user_supervisor_id", "")).upper(),
                 "role": _clean_field(row.get("role", "")),
                 "club": _clean_field(row.get("club", "")),
@@ -94,6 +111,12 @@ def reconcile_team_roster(
                 "unit": _clean_field(row.get("unit", "")),
                 "status": _clean_field(row.get("status", "")),
             }
+
+    duplicate_roster_names = [
+        {"display_name": name_display[nk], "employee_ids": ids}
+        for nk, ids in name_to_ids.items()
+        if len(ids) > 1
+    ]
 
     # 2. Index unique employee_user_id profiles from ALL master_evaluations rows
     # (cycle-independent; never include evaluator_user_id-only IDs)
@@ -273,6 +296,9 @@ def reconcile_team_roster(
         "expected_members": expected_members,
         "sync_candidates_df": sync_df,
         "duplicate_roster_ids": duplicate_roster_ids,
+        "broken_roster_names": broken_roster_names,
+        "blank_roster_names": blank_roster_names,
+        "duplicate_roster_names": duplicate_roster_names,
         "header_issues": header_issues,
         "counts": counts,
     }

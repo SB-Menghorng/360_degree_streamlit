@@ -43,9 +43,12 @@ from src.core.identifiers import (
 )
 from src.core.identifiers import (
     classify_employment_status,
+    is_broken_formula_text,
     is_template_or_empty_evaluation_row,
+    normalize_person_name,
     normalize_relationship_type,
     validate_employee_id,
+    validate_name_against_roster,
 )
 from src.core.sheets_utils import (
     col_index_to_letter as _excel_col_letter,
@@ -374,6 +377,45 @@ def compute_global_direct_reports(
     return direct_reports, all_accessible_and_valid
 
 
+def compute_global_roster_names(
+    teams_data: list[dict],
+    fallback_names: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build {employee_id: official_name} across all accessible team_member tabs with optional fallback."""
+    roster_names: dict[str, str] = {}
+    if isinstance(fallback_names, dict):
+        for raw_id, raw_name in fallback_names.items():
+            norm_id, id_issue = validate_employee_id(str(raw_id or "").strip())
+            key = norm_id if norm_id is not None and id_issue is None else str(raw_id or "").strip().upper()
+            if not key or is_broken_formula_text(raw_name):
+                continue
+            clean_name = normalize_person_name(raw_name)
+            if clean_name:
+                roster_names[key] = clean_name
+
+    for team in teams_data:
+        if team.get("access_status") != "OK" or team.get("team_member_status") != "OK":
+            continue
+        df_tm = team.get("df_team_member")
+        if df_tm is None or "user_id" not in df_tm.columns or "user_eng_name" not in df_tm.columns:
+            continue
+        for row in df_tm.to_dict("records"):
+            raw_uid = str(row.get("user_id", "")).strip()
+            if not raw_uid:
+                continue
+            member_id, m_issue = validate_employee_id(raw_uid)
+            if member_id is None or m_issue is not None:
+                continue
+            raw_name = row.get("user_eng_name", "")
+            if is_broken_formula_text(raw_name):
+                continue
+            clean_name = normalize_person_name(raw_name)
+            if clean_name:
+                roster_names[member_id] = clean_name
+
+    return roster_names
+
+
 def extract_direct_reports_from_users_df(
     df_users: pd.DataFrame | None,
     working_ids: set[str] | None = None,
@@ -539,6 +581,7 @@ def run_collection_monitoring(
     no_supervisor_teams: set[str] | list[str] | tuple[str, ...] | None = None,
     now: datetime | None = None,
     extra_direct_reports: dict[str, set[str] | list[str]] | None = None,
+    fallback_names: dict[str, str] | None = None,
 ) -> dict:
     """Run complete Round/Year collection monitoring and return all 5 report DataFrames."""
     if evaluation_round not in (1, 2):
@@ -589,6 +632,19 @@ def run_collection_monitoring(
     global_direct_reports, global_roster_complete = compute_global_direct_reports(
         teams_data,
         working_ids=working_ids,
+    )
+    clean_fallback_names: dict[str, str] = {}
+    if isinstance(fallback_names, dict):
+        for raw_id, raw_name in fallback_names.items():
+            norm_id, id_issue = validate_employee_id(str(raw_id or "").strip())
+            key = norm_id if norm_id is not None and id_issue is None else str(raw_id or "").strip().upper()
+            if key and not is_broken_formula_text(raw_name):
+                clean_name = normalize_person_name(raw_name)
+                if clean_name:
+                    clean_fallback_names[key] = clean_name
+    global_roster_names = compute_global_roster_names(
+        teams_data,
+        fallback_names=clean_fallback_names or None,
     )
     if isinstance(extra_direct_reports, dict):
         for raw_sup, raw_subs in extra_direct_reports.items():
@@ -707,6 +763,45 @@ def run_collection_monitoring(
                     "Remove duplicate row in team_member.",
                 )
             )
+        roster_issue_codes_by_emp: dict[str, list[str]] = {}
+        for broken_item in sync_res.get("broken_roster_names", []):
+            b_emp_id = broken_item["employee_id"]
+            b_actual = broken_item["actual_value"]
+            b_expected = clean_fallback_names.get(b_emp_id, "") or "Valid employee name"
+            roster_issue_codes_by_emp.setdefault(b_emp_id, []).append("BROKEN_ROSTER_NAME")
+            issue_rows.append(
+                _build_issue(
+                    evaluation_year, evaluation_round, issue_counter, team_name, b_emp_id,
+                    "BROKEN_ROSTER_NAME", "", b_expected, b_actual,
+                    f"Broken formula/error text {b_actual!r} in team_member user_eng_name for '{b_emp_id}'.",
+                    "Restore the employee's official name in team_member.",
+                )
+            )
+        for blank_emp_id in sync_res.get("blank_roster_names", []):
+            b_expected = clean_fallback_names.get(blank_emp_id, "") or "Valid employee name"
+            roster_issue_codes_by_emp.setdefault(blank_emp_id, []).append("BLANK_ROSTER_NAME")
+            issue_rows.append(
+                _build_issue(
+                    evaluation_year, evaluation_round, issue_counter, team_name, blank_emp_id,
+                    "BLANK_ROSTER_NAME", "", b_expected, "(blank)",
+                    f"Blank user_eng_name in team_member for '{blank_emp_id}'.",
+                    "Fill in the employee's official name in team_member.",
+                )
+            )
+        for dup_name_info in sync_res.get("duplicate_roster_names", []):
+            dup_ids = dup_name_info["employee_ids"]
+            disp_name = dup_name_info["display_name"]
+            ids_str = ", ".join(dup_ids)
+            for dup_emp_id in dup_ids:
+                roster_issue_codes_by_emp.setdefault(dup_emp_id, []).append("DUPLICATE_ROSTER_NAME")
+            issue_rows.append(
+                _build_issue(
+                    evaluation_year, evaluation_round, issue_counter, team_name, dup_ids[0],
+                    "DUPLICATE_ROSTER_NAME", "", "Unique person per roster name", f"{disp_name} ({ids_str})",
+                    f"Name '{disp_name}' appears on multiple team_member IDs: {ids_str}.",
+                    "Verify whether these are duplicate entries or distinct employees sharing a name.",
+                )
+            )
         for hdr_issue in sync_res["header_issues"]:
             issue_rows.append(
                 _build_issue(
@@ -751,11 +846,33 @@ def run_collection_monitoring(
                         )
                     )
 
-        # Normalize & filter master_evaluations strictly for (evaluation_year, evaluation_round)
+        # Build local team_member name lookup & normalize master_evaluations strictly for (evaluation_year, evaluation_round)
+        team_local_roster_names: dict[str, str] = {}
+        if "user_id" in df_tm.columns and "user_eng_name" in df_tm.columns:
+            for tm_row in df_tm.to_dict("records"):
+                raw_tm_uid = str(tm_row.get("user_id", "")).strip()
+                if not raw_tm_uid:
+                    continue
+                tm_uid, tm_uid_err = validate_employee_id(raw_tm_uid)
+                if tm_uid is None or tm_uid_err is not None:
+                    continue
+                raw_tm_name = tm_row.get("user_eng_name", "")
+                if not is_broken_formula_text(raw_tm_name):
+                    clean_tm_name = normalize_person_name(raw_tm_name)
+                    if clean_tm_name:
+                        team_local_roster_names[tm_uid] = clean_tm_name
+
         df_me.columns = [str(c).strip() for c in df_me.columns]
         raw_rows_by_emp: dict[str, int] = {}
         valid_rows_by_emp: dict[str, list[dict]] = {}
         invalid_issue_emps: set[str] = set()
+        for b_emp_id, codes in roster_issue_codes_by_emp.items():
+            if any(c in ("BROKEN_ROSTER_NAME", "BLANK_ROSTER_NAME") for c in codes):
+                invalid_issue_emps.add(b_emp_id)
+        member_eval_name_issues: dict[str, set[str]] = {}
+        seen_name_issues: set[tuple[str, str, str, str]] = set()
+        seen_pair_rels: dict[tuple[str, str], str] = {}
+        seen_pair_conflicts: set[tuple[str, str, str]] = set()
         seen_5tuple: set[tuple[str, int, str, str, str]] = set()
         unverified_round_logged = False
 
@@ -876,6 +993,44 @@ def run_collection_monitoring(
                     )
                 )
 
+            # Employee name check against team_member roster
+            expected_emp_name = team_local_roster_names.get(emp_id) or global_roster_names.get(emp_id, "")
+            emp_name_issue, norm_emp_actual, norm_emp_expected = validate_name_against_roster(
+                row.get("employee_name", ""),
+                expected_emp_name,
+            )
+            if emp_name_issue is not None:
+                if emp_name_issue == "BROKEN_NAME":
+                    iss_type = "BROKEN_EMPLOYEE_NAME"
+                    invalid_issue_emps.add(emp_key)
+                    exp_disp = norm_emp_expected or f"Valid name for {emp_id}"
+                    act_disp = norm_emp_actual
+                    desc = f"Broken formula/error text {act_disp!r} in master_evaluations employee_name for '{emp_id}'."
+                    act_msg = "Restore the employee's official name from team_member."
+                elif emp_name_issue == "BLANK_NAME":
+                    iss_type = "BLANK_EMPLOYEE_NAME"
+                    invalid_issue_emps.add(emp_key)
+                    exp_disp = norm_emp_expected or f"Valid name for {emp_id}"
+                    act_disp = "(blank)"
+                    desc = f"Blank employee_name in master_evaluations for '{emp_id}'."
+                    act_msg = "Fill in the employee's official name from team_member."
+                else:
+                    iss_type = "EMPLOYEE_NAME_MISMATCH"
+                    exp_disp = norm_emp_expected
+                    act_disp = norm_emp_actual
+                    desc = f"employee_name {act_disp!r} does not match team_member name {exp_disp!r}."
+                    act_msg = "Update employee_name in master_evaluations to match team_member."
+                member_eval_name_issues.setdefault(emp_key, set()).add(iss_type)
+                dedup_sig = (emp_key, "", iss_type, act_disp)
+                if dedup_sig not in seen_name_issues:
+                    seen_name_issues.add(dedup_sig)
+                    issue_rows.append(
+                        _build_issue(
+                            evaluation_year, evaluation_round, issue_counter, team_name, emp_key,
+                            iss_type, canon_rel, exp_disp, act_disp, desc, act_msg,
+                        )
+                    )
+
             # Evaluator ID check (global Account Excel)
             raw_eval = str(row.get("evaluator_user_id", "")).strip()
             eval_id, eval_issue = validate_employee_id(raw_eval)
@@ -932,6 +1087,66 @@ def run_collection_monitoring(
                 continue
 
             seen_5tuple.add(dup_key)
+
+            # Cross-role duplicate check: same (employee_id, evaluator_id) under multiple relationship types
+            pair_key = (emp_id, eval_id)
+            prev_rel = seen_pair_rels.get(pair_key)
+            if prev_rel is None:
+                seen_pair_rels[pair_key] = canon_rel
+            elif prev_rel != canon_rel:
+                conflict_sig = (emp_id, eval_id, canon_rel)
+                if conflict_sig not in seen_pair_conflicts:
+                    seen_pair_conflicts.add(conflict_sig)
+                    member_eval_name_issues.setdefault(emp_key, set()).add("DUPLICATE_EVALUATOR_PAIR")
+                    issue_rows.append(
+                        _build_issue(
+                            evaluation_year, evaluation_round, issue_counter, team_name, emp_key,
+                            "DUPLICATE_EVALUATOR_PAIR", canon_rel,
+                            f"Single relationship role ({prev_rel})",
+                            f"{emp_id}->{eval_id} ({prev_rel} & {canon_rel})",
+                            f"Evaluator '{eval_id}' appears multiple times for '{emp_id}' under different roles ({prev_rel} and {canon_rel}).",
+                            "Verify evaluator's true relationship role and remove duplicate entry.",
+                        )
+                    )
+
+            # Evaluator name check against global team_member roster
+            expected_eval_name = global_roster_names.get(eval_id, "")
+            eval_name_issue, norm_eval_actual, norm_eval_expected = validate_name_against_roster(
+                row.get("evaluator_name", ""),
+                expected_eval_name,
+            )
+            if eval_name_issue is not None:
+                if eval_name_issue == "BROKEN_NAME":
+                    iss_type = "BROKEN_EVALUATOR_NAME"
+                    invalid_issue_emps.add(emp_key)
+                    exp_disp = norm_eval_expected or f"Valid name for {eval_id}"
+                    act_disp = norm_eval_actual
+                    desc = f"Broken formula/error text {act_disp!r} in evaluator_name for evaluator '{eval_id}'."
+                    act_msg = "Restore the evaluator's official name from team_member."
+                elif eval_name_issue == "BLANK_NAME":
+                    iss_type = "BLANK_EVALUATOR_NAME"
+                    invalid_issue_emps.add(emp_key)
+                    exp_disp = norm_eval_expected or f"Valid name for {eval_id}"
+                    act_disp = "(blank)"
+                    desc = f"Blank evaluator_name in master_evaluations for evaluator '{eval_id}'."
+                    act_msg = "Fill in the evaluator's official name from team_member."
+                else:
+                    iss_type = "EVALUATOR_NAME_MISMATCH"
+                    exp_disp = norm_eval_expected
+                    act_disp = norm_eval_actual
+                    desc = f"evaluator_name {act_disp!r} for '{eval_id}' does not match team_member name {exp_disp!r}."
+                    act_msg = "Update evaluator_name in master_evaluations to match team_member."
+                member_eval_name_issues.setdefault(emp_key, set()).add(iss_type)
+                dedup_sig = (emp_key, eval_id, iss_type, act_disp)
+                if dedup_sig not in seen_name_issues:
+                    seen_name_issues.add(dedup_sig)
+                    issue_rows.append(
+                        _build_issue(
+                            evaluation_year, evaluation_round, issue_counter, team_name, emp_key,
+                            iss_type, canon_rel, exp_disp, act_disp, desc, act_msg,
+                        )
+                    )
+
             valid_rows_by_emp.setdefault(emp_key, []).append({
                 "evaluator_user_id": eval_id,
                 "relationship_type": canon_rel,
@@ -964,7 +1179,10 @@ def run_collection_monitoring(
             sub_eval_ids = [r["evaluator_user_id"] for r in valid_list if r["relationship_type"] == "Subordinate"]
             sub_count = len(sub_eval_ids)
 
-            member_issues: list[str] = []
+            member_issues: list[str] = list(roster_issue_codes_by_emp.get(emp_id, []))
+            for eval_iss in sorted(member_eval_name_issues.get(emp_id, set())):
+                if eval_iss not in member_issues:
+                    member_issues.append(eval_iss)
 
             if emp_status == "NOT_WORKING":
                 team_not_working += 1

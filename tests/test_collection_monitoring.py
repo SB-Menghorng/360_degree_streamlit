@@ -1300,5 +1300,139 @@ class TestRateLimitRetryMechanism(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [5.0, 1.5])
 
 
+class TestNameAlignmentAndDuplicates(unittest.TestCase):
+    def test_broken_and_blank_names_block_completion_while_mismatches_warn_with_expected_actual(self):
+        working_ids = {"E1", "E2", "E3", "P1", "P2", "P3", "P4", "P5", "S1", "X1"}
+
+        # Alpha team_member: E1 valid, E2 has #REF!, E3 has blank name, X1 shares E1's name (duplicate roster name)
+        tm_alpha = pd.DataFrame([
+            _make_tm_row("E1", "S1", "Alpha"),
+            {**_make_tm_row("E2", "S1", "Alpha"), "user_eng_name": "#REF!"},
+            {**_make_tm_row("E3", "S1", "Alpha"), "user_eng_name": ""},
+            {**_make_tm_row("X1", "S1", "Alpha"), "user_eng_name": "  name   e1 "},
+        ])
+        # Beta team_member holds cross-team evaluator P5 and supervisor S1 with official names
+        tm_beta = pd.DataFrame([
+            _make_tm_row("P1", "S1", "Beta"),
+            _make_tm_row("P2", "S1", "Beta"),
+            _make_tm_row("P3", "S1", "Beta"),
+            _make_tm_row("P4", "S1", "Beta"),
+            _make_tm_row("P5", "S1", "Beta"),
+            _make_tm_row("S1", "", "Beta"),
+        ])
+
+        # E1 has 5 Peers + 1 Sup:
+        # - whitespace/casing diff on E1's own name ("  name   e1 ") -> should NOT flag mismatch!
+        # - spelling mismatch on evaluator P2 ("Wrong Name P2") -> EVALUATOR_NAME_MISMATCH (non-blocking)
+        # - cross-team evaluator P5 matches Beta's team_member ("Name P5")
+        # - cross-role duplicate pair: P1 appears as both Peer and Supervisor? No, keep E1 clean on counts,
+        #   put cross-role duplicate on E3 or E1 with extra row.
+        e1_rows = [
+            {**_make_eval_row("E1", "P1", "Peer"), "employee_name": "  name   e1 "},
+            {**_make_eval_row("E1", "P2", "Peer"), "evaluator_name": "Wrong Name P2"},
+            _make_eval_row("E1", "P3", "Peer"),
+            _make_eval_row("E1", "P4", "Peer"),
+            _make_eval_row("E1", "P5", "Peer", eval_team="Beta"),
+            _make_eval_row("E1", "S1", "Supervisor"),
+        ]
+        # E2 has broken employee_name (#REF!) and broken evaluator_name (#ERROR!) -> blocks COMPLETED
+        e2_rows = [
+            {**_make_eval_row("E2", "P1", "Peer"), "employee_name": "#REF!"},
+            {**_make_eval_row("E2", "P2", "Peer"), "evaluator_name": "#ERROR!"},
+            _make_eval_row("E2", "P3", "Peer"),
+            _make_eval_row("E2", "P4", "Peer"),
+            _make_eval_row("E2", "P5", "Peer", eval_team="Beta"),
+            _make_eval_row("E2", "S1", "Supervisor"),
+        ]
+        # E3 has blank evaluator_name on P1, plus P1 also listed as Supervisor (cross-role duplicate pair),
+        # and spelling mismatch on employee_name ("Name E3 Typo")
+        e3_rows = [
+            {**_make_eval_row("E3", "P1", "Peer"), "evaluator_name": "", "employee_name": "Name E3 Typo"},
+            _make_eval_row("E3", "P1", "Supervisor"),
+            _make_eval_row("E3", "P2", "Peer"),
+            _make_eval_row("E3", "P3", "Peer"),
+            _make_eval_row("E3", "P4", "Peer"),
+            _make_eval_row("E3", "P5", "Peer", eval_team="Beta"),
+        ]
+
+        teams_data = [
+            {
+                "team_name": "Alpha",
+                "spreadsheet_id": "s_alpha",
+                "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_alpha",
+                "discovery_status": "REGISTERED",
+                "access_status": "OK",
+                "worksheet_status": "OK",
+                "team_member_status": "OK",
+                "master_evaluations_status": "OK",
+                "df_team_member": tm_alpha,
+                "df_master_evaluations": pd.DataFrame(e1_rows + e2_rows + e3_rows),
+            },
+            {
+                "team_name": "Beta",
+                "spreadsheet_id": "s_beta",
+                "spreadsheet_url": "https://docs.google.com/spreadsheets/d/s_beta",
+                "discovery_status": "REGISTERED",
+                "access_status": "OK",
+                "worksheet_status": "OK",
+                "team_member_status": "OK",
+                "master_evaluations_status": "OK",
+                "df_team_member": tm_beta,
+                "df_master_evaluations": pd.DataFrame(columns=list(e1_rows[0].keys())),
+            },
+        ]
+
+        res = run_collection_monitoring(
+            teams_data=teams_data,
+            working_ids=working_ids,
+            evaluation_year="2026",
+            evaluation_round=2,
+            auto_derive_subordinates=True,
+            fallback_names={"E2": "Official E2 Name", "E3": "Official E3 Name"},
+            now=datetime(2026, 12, 10, 9, 30, 0),
+        )
+        df_members = res["reports"]["member_progress"].set_index("Employee ID")
+        df_issues = res["reports"]["issue_details"]
+
+        # E1: only has EVALUATOR_NAME_MISMATCH (non-blocking) -> remains COMPLETED, whitespace/casing ignored
+        self.assertEqual(df_members.loc["E1", "Collection Status"], "COMPLETED")
+        self.assertIn("EVALUATOR_NAME_MISMATCH", df_members.loc["E1", "Issue Description"])
+        self.assertNotIn("EMPLOYEE_NAME_MISMATCH", df_members.loc["E1", "Issue Description"])
+
+        # E2: BROKEN_ROSTER_NAME, BROKEN_EMPLOYEE_NAME, BROKEN_EVALUATOR_NAME -> blocks COMPLETED
+        self.assertEqual(df_members.loc["E2", "Collection Status"], "IN_PROGRESS")
+        self.assertIn("BROKEN_ROSTER_NAME", df_members.loc["E2", "Issue Description"])
+        self.assertIn("BROKEN_EMPLOYEE_NAME", df_members.loc["E2", "Issue Description"])
+        self.assertIn("BROKEN_EVALUATOR_NAME", df_members.loc["E2", "Issue Description"])
+
+        # E3: BLANK_ROSTER_NAME, BLANK_EVALUATOR_NAME -> blocks COMPLETED
+        self.assertEqual(df_members.loc["E3", "Collection Status"], "IN_PROGRESS")
+        self.assertIn("BLANK_ROSTER_NAME", df_members.loc["E3", "Issue Description"])
+        self.assertIn("BLANK_EVALUATOR_NAME", df_members.loc["E3", "Issue Description"])
+        self.assertIn("DUPLICATE_EVALUATOR_PAIR", df_members.loc["E3", "Issue Description"])
+
+        # Verify Expected Value vs Actual Value on Issue Details
+        e1_mismatch = df_issues[
+            (df_issues["Employee ID"] == "E1") & (df_issues["Issue Type"] == "EVALUATOR_NAME_MISMATCH")
+        ].iloc[0]
+        self.assertEqual(e1_mismatch["Expected Value"], "Name P2")
+        self.assertEqual(e1_mismatch["Actual Value"], "Wrong Name P2")
+
+        e2_broken = df_issues[
+            (df_issues["Employee ID"] == "E2") & (df_issues["Issue Type"] == "BROKEN_ROSTER_NAME")
+        ].iloc[0]
+        self.assertEqual(e2_broken["Expected Value"], "Official E2 Name")
+        self.assertEqual(e2_broken["Actual Value"], "#REF!")
+
+        dup_roster_name = df_issues[df_issues["Issue Type"] == "DUPLICATE_ROSTER_NAME"]
+        self.assertEqual(len(dup_roster_name), 1)
+        self.assertIn("E1, X1", dup_roster_name.iloc[0]["Actual Value"])
+
+        # Verify filter_issue_details finds #REF! and Expected Value
+        from src.monitoring_dashboard import filter_issue_details
+        self.assertGreaterEqual(len(filter_issue_details(df_issues, search_query="#REF!")), 2)
+        self.assertGreaterEqual(len(filter_issue_details(df_issues, search_query="Official E2 Name")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
