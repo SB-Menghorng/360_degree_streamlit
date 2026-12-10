@@ -1,5 +1,6 @@
 """Export page: separate target configuration, read-only Master template, preview & safe export."""
 
+import pandas as pd
 import streamlit as st
 
 from src.config import (
@@ -58,6 +59,128 @@ def _init_export_config_state() -> None:
     st.session_state.setdefault("export_config_reconcile_hash", "")
     st.session_state.setdefault("export_config_result", None)
     st.session_state.setdefault("export_config_error", "")
+
+
+def _render_overview_vs_export_comparison(
+    snapshot: dict | None,
+    val_rec: dict | None,
+    df_export: pd.DataFrame,
+) -> None:
+    """Compare 2. Overview Relationship Unique Rows against 5. Export Rows and list exact differences."""
+    df_members = ((snapshot or {}).get("reports") or {}).get("member_progress")
+    rec = (val_rec or {}).get("reconciliation") or {}
+    df_master = rec.get("df_updated_master")
+    df_rejected = rec.get("df_rejected")
+
+    if not isinstance(df_members, pd.DataFrame) or df_members.empty:
+        return
+    if not isinstance(df_master, pd.DataFrame):
+        return
+
+    def _sum_col(df: pd.DataFrame, col: str) -> int:
+        if col not in df.columns:
+            return 0
+        return int(pd.to_numeric(df[col], errors="coerce").fillna(0).sum())
+
+    ov_peer = _sum_col(df_members, "Peer Count")
+    ov_sub = _sum_col(df_members, "Subordinate Count")
+    ov_sup = _sum_col(df_members, "Supervisor Count")
+    ov_total = ov_peer + ov_sub + ov_sup
+
+    # Export active-only rows from df_updated_master
+    if "status" in df_master.columns:
+        inactive_mask = df_master["status"].fillna("").astype(str).str.strip().str.upper() == "INACTIVE"
+        df_inactive = df_master[inactive_mask].copy()
+        df_active_master = df_master[~inactive_mask].copy()
+    else:
+        df_inactive = pd.DataFrame()
+        df_active_master = df_master.copy()
+
+    rel_series = (
+        df_active_master["relationship_type"].fillna("").astype(str).str.strip()
+        if "relationship_type" in df_active_master.columns
+        else pd.Series(dtype=str)
+    )
+    ex_peer = int((rel_series == "Peer").sum())
+    ex_sub = int((rel_series == "Subordinate").sum())
+    ex_sup = int((rel_series == "Supervisor").sum())
+    ex_total = len(df_export)
+    diff_total = ov_total - ex_total
+
+    with st.expander(
+        f"Overview vs. Export Row Comparison (Overview: {ov_total:,} vs. Export: {ex_total:,} | Diff: {diff_total:+,})",
+        expanded=(diff_total != 0),
+    ):
+        comp_df = pd.DataFrame([
+            {"Relationship Type": "Peer", "2. Overview": ov_peer, "5. Export": ex_peer, "Difference": ov_peer - ex_peer},
+            {"Relationship Type": "Subordinate", "2. Overview": ov_sub, "5. Export": ex_sub, "Difference": ov_sub - ex_sub},
+            {"Relationship Type": "Supervisor", "2. Overview": ov_sup, "5. Export": ex_sup, "Difference": ov_sup - ex_sup},
+            {"Relationship Type": "Total", "2. Overview": ov_total, "5. Export": ex_total, "Difference": diff_total},
+        ])
+        st.dataframe(comp_df, width="stretch", hide_index=True)
+
+        rej_cnt = len(df_rejected) if isinstance(df_rejected, pd.DataFrame) else 0
+        inact_cnt = len(df_inactive)
+
+        # Find virtual org-chart subordinates from Overview global_direct_reports not in physical Export
+        gdr = (snapshot or {}).get("global_direct_reports") or {}
+        export_sub_pairs: set[tuple[str, str]] = set()
+        if {"employee_user_id", "evaluator_user_id", "relationship_type"}.issubset(df_active_master.columns):
+            for r in df_active_master.to_dict("records"):
+                if str(r.get("relationship_type", "")).strip() == "Subordinate":
+                    export_sub_pairs.add((
+                        str(r.get("employee_user_id", "")).strip().upper(),
+                        str(r.get("evaluator_user_id", "")).strip().upper(),
+                    ))
+
+        missing_sub_rows: list[dict[str, str]] = []
+        if isinstance(gdr, dict):
+            for mgr_id, subs in gdr.items():
+                mgr_u = str(mgr_id or "").strip().upper()
+                for sub_id in (subs or []):
+                    sub_u = str(sub_id or "").strip().upper()
+                    if mgr_u and sub_u and (mgr_u, sub_u) not in export_sub_pairs:
+                        missing_sub_rows.append({
+                            "Manager ID": mgr_u,
+                            "Subordinate ID": sub_u,
+                            "Reason": "Virtual org-chart subordinate in Overview (not a physical Subordinate row in Export)",
+                        })
+        df_missing_subs = pd.DataFrame(missing_sub_rows)
+
+        st.markdown(
+            f"**Why they differ:**\n"
+            f"- **Rejected Rows (excluded in Data Processing):** `{rej_cnt:,}`\n"
+            f"- **INACTIVE Rows (excluded by Export active-only filter):** `{inact_cnt:,}`\n"
+            f"- **Virtual Org-Chart Subordinates (counted in Overview, not in physical Export):** `{len(df_missing_subs):,}`"
+        )
+
+        if rej_cnt > 0:
+            with st.expander(f"Inspect Rejected Rows ({rej_cnt:,})", expanded=False):
+                st.dataframe(df_rejected, width="stretch", hide_index=True)
+                render_csv_download(
+                    "Download Rejected Rows CSV",
+                    df_rejected,
+                    file_name="export_diff_rejected_rows.csv",
+                    key="export_diff_dl_rejected",
+                )
+        if inact_cnt > 0:
+            with st.expander(f"Inspect Excluded INACTIVE Rows ({inact_cnt:,})", expanded=False):
+                st.dataframe(df_inactive, width="stretch", hide_index=True)
+                render_csv_download(
+                    "Download Excluded INACTIVE Rows CSV",
+                    df_inactive,
+                    file_name="export_diff_inactive_rows.csv",
+                    key="export_diff_dl_inactive",
+                )
+        if not df_missing_subs.empty:
+            with st.expander(f"Inspect Virtual Org-Chart Subordinates Not in Export ({len(df_missing_subs):,})", expanded=False):
+                st.dataframe(df_missing_subs, width="stretch", hide_index=True)
+                render_csv_download(
+                    "Download Missing Virtual Subordinates CSV",
+                    df_missing_subs,
+                    file_name="export_diff_virtual_subordinates.csv",
+                    key="export_diff_dl_virtual_subs",
+                )
 
 
 def render_export_page(snapshot: dict | None, role: str | None) -> None:
@@ -329,6 +452,8 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                 {"label": "Target Worksheet", "value": prev["worksheet_name"]},
                 {"label": "Grid", "value": f"{prev['grid_rows']} x {prev['grid_cols']}"},
             ])
+
+            _render_overview_vs_export_comparison(snapshot, val_rec, df_export)
 
             df_disp = df_export.copy()
             seen: dict[str, int] = {}
