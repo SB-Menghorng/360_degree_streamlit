@@ -155,6 +155,7 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
                     )
             if confirmed_ready:
                 st.success("Dataset confirmed ready for Configurable Export.")
+            is_confirmed_live = bool(confirmed_ready)
     elif admin:
         with st.container(border=True):
             st.markdown("**Review Sign-Off (Locked Until Validation Passes)**")
