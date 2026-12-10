@@ -42,6 +42,8 @@ from src.workflow_state import (
 def render_processing_page(snapshot: dict | None, role: str | None) -> None:
     """Render Data Processing: validation/reconciliation + Official Accounting Verification."""
     init_formalize_wizard_state()
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("global_direct_reports"), dict):
+        st.session_state["tab2_overview_direct_reports"] = snapshot["global_direct_reports"]
     admin = is_admin_role(role)
     workflow = compute_workflow_stage_statuses(snapshot)
     stage_info = workflow["stages"]["Data Processing"]

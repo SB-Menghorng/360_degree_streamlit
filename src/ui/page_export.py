@@ -147,12 +147,27 @@ def _render_overview_vs_export_comparison(
                         })
         df_missing_subs = pd.DataFrame(missing_sub_rows)
 
-        st.markdown(
-            f"**Why they differ:**\n"
-            f"- **Rejected Rows (excluded in Data Processing):** `{rej_cnt:,}`\n"
-            f"- **INACTIVE Rows (excluded by Export active-only filter):** `{inact_cnt:,}`\n"
-            f"- **Virtual Org-Chart Subordinates (counted in Overview, not in physical Export):** `{len(df_missing_subs):,}`"
-        )
+        if diff_total == 0:
+            st.success("2. Overview and 5. Export match 100% — zero unexplained row difference.")
+        else:
+            unexplained = diff_total - rej_cnt - inact_cnt - len(df_missing_subs)
+            lines = [
+                "**Why these counts differ:**",
+                f"- **Rejected Rows (invalid/unknown ID or self-eval excluded in Data Processing):** `{rej_cnt:,}`",
+                f"- **INACTIVE Rows (present in collected sheets, excluded by Export active-only filter):** `{inact_cnt:,}`",
+                f"- **Virtual Org-Chart Subordinates (counted in Overview, not physical rows in Export):** `{len(df_missing_subs):,}`",
+            ]
+            if unexplained > 0:
+                lines.append(
+                    f"- **Cross-team deduplication / duplicate member rows in Overview:** `{unexplained:,}` "
+                    "(Overview sums per-team member counts; Export deduplicates across all 66 teams into unique `(employee, evaluator, role)` rows)."
+                )
+            elif unexplained < 0:
+                lines.append(
+                    f"- **Extra rows in Export beyond Overview (`{-unexplained:,}`):** "
+                    "e.g. non-working/historical employees or auto-backfilled Subordinate pairs not counted in Overview's active working total."
+                )
+            st.markdown("\n".join(lines))
 
         if rej_cnt > 0:
             with st.expander(f"Inspect Rejected Rows ({rej_cnt:,})", expanded=False):

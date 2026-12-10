@@ -883,6 +883,7 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
             inc_conf = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
             auto_sub = bool(st.session_state.get("tab2_auto_backfill_subordinates", True))
             acc_working_ids = _resolve_accounting_working_ids()
+            ov_direct_reports = st.session_state.get("tab2_overview_direct_reports")
             result = run_formalize_validation_and_reconciliation(
                 df_collected=df_coll,
                 df_master_baseline=df_m,
@@ -891,6 +892,7 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
                 include_conflicted_baseline=inc_conf,
                 auto_backfill_subordinates=auto_sub,
                 accounting_working_ids=acc_working_ids,
+                extra_direct_reports=ov_direct_reports if isinstance(ov_direct_reports, dict) else None,
             )
             st.session_state["tab2_validation_reconcile"] = result
             st.session_state["tab2_reconcile_error"] = ""
@@ -1359,6 +1361,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                     inc_c = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
                     auto_sub = bool(st.session_state.get("tab2_auto_backfill_subordinates", True))
                     acc_working_ids = _resolve_accounting_working_ids()
+                    ov_direct_reports = st.session_state.get("tab2_overview_direct_reports")
                     st.session_state["tab2_validation_reconcile"] = run_formalize_validation_and_reconciliation(
                         df_collected=df_collected,
                         df_master_baseline=df_m_new,
@@ -1367,6 +1370,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                         include_conflicted_baseline=inc_c,
                         auto_backfill_subordinates=auto_sub,
                         accounting_working_ids=acc_working_ids,
+                        extra_direct_reports=ov_direct_reports if isinstance(ov_direct_reports, dict) else None,
                     )
                     st.session_state["tab2_reconcile_input_hash"] = compute_reconcile_input_hash(
                         df_u_curr2, df_m_new, df_collected, inc_u, inc_c

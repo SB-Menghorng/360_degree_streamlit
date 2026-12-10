@@ -73,26 +73,50 @@ def auto_backfill_subordinate_rows(
     df_updated_master: pd.DataFrame,
     df_standardized_users: pd.DataFrame,
     year: str = DEFAULT_EVALUATION_YEAR,
+    accounting_working_ids: set[str] | None = None,
+    extra_direct_reports: dict[str, set[str] | list[str]] | None = None,
 ) -> tuple[pd.DataFrame, list[dict[str, str]]]:
-    """Automatically backfill missing Subordinate evaluation rows from roster & Supervisor links."""
+    """Automatically backfill missing Subordinate evaluation rows from roster, Overview hierarchy & Supervisor links."""
     df_master = _normalize_eval_df(df_updated_master)
     df_std = df_standardized_users.copy()
     df_std["user_id"] = df_std["user_id"].map(_clean_cell)
     user_lookup = df_std.drop_duplicates(subset=["user_id"]).set_index("user_id").to_dict("index")
-    valid_user_ids = set(user_lookup.keys())
+    user_lookup_upper = {str(k).strip().upper(): v for k, v in user_lookup.items() if str(k).strip()}
+    valid_user_ids = (
+        {str(uid).strip().upper() for uid in accounting_working_ids if str(uid).strip()}
+        if accounting_working_ids is not None
+        else set(user_lookup_upper.keys())
+    )
+
+    # Also index employee/evaluator metadata already present in df_master as fallback
+    # when a working Accounting user is not yet in df_standardized_users
+    master_meta_by_uid: dict[str, dict[str, str]] = {}
+    for _, row in df_master.iterrows():
+        for prefix in ("employee", "evaluator"):
+            uid_u = _clean_cell(row.get(f"{prefix}_user_id")).upper()
+            if not uid_u:
+                continue
+            meta = master_meta_by_uid.setdefault(uid_u, {"name": "", "club": "", "team": ""})
+            if not meta["name"]:
+                meta["name"] = _clean_cell(row.get(f"{prefix}_name"))
+            if not meta["club"]:
+                meta["club"] = _clean_cell(row.get(f"{prefix}_club"))
+            if not meta["team"]:
+                meta["team"] = _clean_cell(row.get(f"{prefix}_team"))
 
     # Existing employee->evaluator pairs so we never duplicate an existing Subordinate row
     existing_sub_pairs: set[tuple[str, str]] = set()
-    sub_candidates: set[tuple[str, str]] = set()
+    sub_candidates: dict[tuple[str, str], tuple[str, str]] = {}
 
     for _, row in df_master.iterrows():
         emp_id = row["employee_user_id"]
         eval_id = row["evaluator_user_id"]
         rel_type = row["relationship_type"]
         if rel_type == "Subordinate" and emp_id and eval_id:
-            existing_sub_pairs.add((emp_id, eval_id))
-        elif rel_type == "Supervisor" and emp_id and eval_id and emp_id != eval_id:
-            sub_candidates.add((eval_id, emp_id))
+            existing_sub_pairs.add((emp_id.upper(), eval_id.upper()))
+        elif rel_type == "Supervisor" and emp_id and eval_id and emp_id.upper() != eval_id.upper():
+            key = (eval_id.upper(), emp_id.upper())
+            sub_candidates.setdefault(key, (eval_id, emp_id))
 
     if "user_supervisor_id" in df_std.columns:
         for _, urow in df_std.iterrows():
@@ -101,28 +125,45 @@ def auto_backfill_subordinate_rows(
             u_status = _clean_cell(urow.get("status")).lower()
             if u_status == "resigned":
                 continue
-            if sub_id and mgr_id and sub_id != mgr_id and sub_id in valid_user_ids and mgr_id in valid_user_ids:
-                sub_candidates.add((mgr_id, sub_id))
+            sub_u, mgr_u = sub_id.upper(), mgr_id.upper()
+            if sub_u and mgr_u and sub_u != mgr_u and sub_u in valid_user_ids and mgr_u in valid_user_ids:
+                sub_candidates.setdefault((mgr_u, sub_u), (mgr_id, sub_id))
+
+    if isinstance(extra_direct_reports, dict):
+        for raw_mgr, raw_subs in extra_direct_reports.items():
+            mgr_id = _clean_cell(raw_mgr)
+            mgr_u = mgr_id.upper()
+            if not mgr_u or mgr_u not in valid_user_ids:
+                continue
+            for raw_sub in (raw_subs or []):
+                sub_id = _clean_cell(raw_sub)
+                sub_u = sub_id.upper()
+                if sub_u and sub_u != mgr_u and sub_u in valid_user_ids:
+                    sub_candidates.setdefault((mgr_u, sub_u), (mgr_id, sub_id))
 
     appended_rows: list[dict[str, str]] = []
     audit_entries: list[dict[str, str]] = []
-    for mgr_id, sub_id in sorted(sub_candidates):
-        if (mgr_id, sub_id) in existing_sub_pairs:
+    for pair_key in sorted(sub_candidates.keys()):
+        if pair_key in existing_sub_pairs:
             continue
-        mgr_info = user_lookup.get(mgr_id, {})
-        sub_info = user_lookup.get(sub_id, {})
-        mgr_name = _clean_cell(mgr_info.get("user_eng_name") or mgr_info.get("user_kh_name"))
-        sub_name = _clean_cell(sub_info.get("user_eng_name") or sub_info.get("user_kh_name"))
+        mgr_id, sub_id = sub_candidates[pair_key]
+        mgr_u, sub_u = pair_key
+        mgr_info = user_lookup_upper.get(mgr_u, {})
+        sub_info = user_lookup_upper.get(sub_u, {})
+        mgr_fb = master_meta_by_uid.get(mgr_u, {})
+        sub_fb = master_meta_by_uid.get(sub_u, {})
+        mgr_name = _clean_cell(mgr_info.get("user_eng_name") or mgr_info.get("user_kh_name") or mgr_fb.get("name"))
+        sub_name = _clean_cell(sub_info.get("user_eng_name") or sub_info.get("user_kh_name") or sub_fb.get("name"))
         row_dict = {col: "" for col in EVALUATION_COLUMNS}
         row_dict.update({
             "employee_user_id": mgr_id,
             "employee_name": mgr_name,
-            "employee_club": _clean_cell(mgr_info.get("club")),
-            "employee_team": _clean_cell(mgr_info.get("team")),
+            "employee_club": _clean_cell(mgr_info.get("club") or mgr_fb.get("club")),
+            "employee_team": _clean_cell(mgr_info.get("team") or mgr_fb.get("team")),
             "evaluator_user_id": sub_id,
             "evaluator_name": sub_name,
-            "evaluator_club": _clean_cell(sub_info.get("club")),
-            "evaluator_team": _clean_cell(sub_info.get("team")),
+            "evaluator_club": _clean_cell(sub_info.get("club") or sub_fb.get("club")),
+            "evaluator_team": _clean_cell(sub_info.get("team") or sub_fb.get("team")),
             "relationship_type": "Subordinate",
             "strength": DEFAULT_RELATIONSHIP_STRENGTH,
             "status": DEFAULT_RELATIONSHIP_STATUS,
@@ -136,7 +177,7 @@ def auto_backfill_subordinate_rows(
             "relationship_type": "Subordinate",
             "_reconcile_status": "auto_subordinate",
             "_changed_fields": "hierarchy_backfill",
-            "_source_team": _clean_cell(mgr_info.get("team")),
+            "_source_team": _clean_cell(mgr_info.get("team") or mgr_fb.get("team")),
         })
 
     if not appended_rows:
@@ -163,6 +204,7 @@ def reconcile_master_evaluations(
     include_conflicted_baseline: bool = False,
     auto_backfill_subordinates: bool = False,
     accounting_working_ids: set[str] | None = None,
+    extra_direct_reports: dict[str, set[str] | list[str]] | None = None,
 ) -> dict:
     """Reconcile collected team evaluations against the standardized master baseline.
 
@@ -180,7 +222,7 @@ def reconcile_master_evaluations(
     valid_user_ids = (
         {str(uid).strip().upper() for uid in accounting_working_ids if str(uid).strip()}
         if accounting_working_ids is not None
-        else set(user_lookup.keys())
+        else {str(k).strip().upper() for k in user_lookup.keys() if str(k).strip()}
     )
 
     # Index baseline records by exact 3-tuple and also track by 2-tuple pair
@@ -210,15 +252,15 @@ def reconcile_master_evaluations(
         reasons: list[str] = []
         if not emp_id:
             reasons.append("Missing employee_user_id")
-        elif emp_id not in valid_user_ids:
+        elif emp_id.upper() not in valid_user_ids:
             reasons.append(f"Unknown employee_user_id '{emp_id}'")
 
         if not eval_id:
             reasons.append("Missing evaluator_user_id")
-        elif eval_id not in valid_user_ids:
+        elif eval_id.upper() not in valid_user_ids:
             reasons.append(f"Unknown evaluator_user_id '{eval_id}'")
 
-        if emp_id and eval_id and emp_id == eval_id:
+        if emp_id and eval_id and emp_id.upper() == eval_id.upper():
             reasons.append("Self-evaluation (employee_user_id == evaluator_user_id)")
 
         if rel_type and rel_type not in VALID_RELATIONSHIP_TYPES:
@@ -416,6 +458,8 @@ def reconcile_master_evaluations(
             df_updated_master,
             df_standardized_users,
             year=DEFAULT_EVALUATION_YEAR,
+            accounting_working_ids=accounting_working_ids,
+            extra_direct_reports=extra_direct_reports,
         )
         audit_rows.extend(auto_sub_audit)
 

@@ -557,6 +557,7 @@ def run_formalize_validation_and_reconciliation(
     include_conflicted_baseline: bool = False,
     auto_backfill_subordinates: bool = False,
     accounting_working_ids: set[str] | None = None,
+    extra_direct_reports: dict[str, set[str] | list[str]] | None = None,
 ) -> dict:
     """Orchestrate existing validation and reconciliation logic without duplication."""
     validation_report = validate_collected_team_data(
@@ -572,6 +573,7 @@ def run_formalize_validation_and_reconciliation(
         include_conflicted_baseline=include_conflicted_baseline,
         auto_backfill_subordinates=auto_backfill_subordinates,
         accounting_working_ids=accounting_working_ids,
+        extra_direct_reports=extra_direct_reports,
     )
     return {
         "validation": validation_report,

@@ -1764,6 +1764,33 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(res["reconciliation"]["summary"]["added_records"], 1)
         self.assertEqual(len(res["reconciliation"]["df_rejected"]), 1)
 
+        # Case-insensitive ID matching + Overview extra_direct_reports subordinate backfill
+        df_lower = pd.DataFrame([
+            {
+                "employee_user_id": "g4a-180", "employee_name": "YEAB DALIN",
+                "employee_club": "QC", "employee_team": "Quality Control",
+                "evaluator_user_id": "kfp1-058", "evaluator_name": "ROEN USA",
+                "evaluator_club": "FST", "evaluator_team": "Laboratory",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+        ])
+        res_aligned = run_formalize_validation_and_reconciliation(
+            df_collected=df_lower,
+            df_master_baseline=df_master,
+            df_standardized_users=df_std,
+            auto_backfill_subordinates=True,
+            accounting_working_ids={"G4A-180", "KFP1-058"},
+            extra_direct_reports={"KFP1-058": ["G4A-180"]},
+        )
+        self.assertEqual(res_aligned["validation"]["summary"]["unknown_user_ids"], 0)
+        self.assertEqual(len(res_aligned["reconciliation"]["df_rejected"]), 0)
+        df_upd = res_aligned["reconciliation"]["df_updated_master"]
+        sub_rows = df_upd[df_upd["relationship_type"] == "Subordinate"]
+        self.assertEqual(len(sub_rows), 1)
+        self.assertEqual(sub_rows.iloc[0]["employee_user_id"], "KFP1-058")
+        self.assertEqual(sub_rows.iloc[0]["evaluator_user_id"], "G4A-180")
+        self.assertEqual(sub_rows.iloc[0]["employee_name"], "ROEN USA")
+
 
 if __name__ == "__main__":
     unittest.main()
