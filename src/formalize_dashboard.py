@@ -556,9 +556,14 @@ def run_formalize_validation_and_reconciliation(
     include_unreturned: bool = False,
     include_conflicted_baseline: bool = False,
     auto_backfill_subordinates: bool = False,
+    accounting_working_ids: set[str] | None = None,
 ) -> dict:
     """Orchestrate existing validation and reconciliation logic without duplication."""
-    validation_report = validate_collected_team_data(df_collected, df_standardized_users)
+    validation_report = validate_collected_team_data(
+        df_collected,
+        df_standardized_users,
+        accounting_working_ids=accounting_working_ids,
+    )
     reconciliation_result = reconcile_master_evaluations(
         df_master_baseline=df_master_baseline,
         df_collected=df_collected,
@@ -566,6 +571,7 @@ def run_formalize_validation_and_reconciliation(
         include_unreturned=include_unreturned,
         include_conflicted_baseline=include_conflicted_baseline,
         auto_backfill_subordinates=auto_backfill_subordinates,
+        accounting_working_ids=accounting_working_ids,
     )
     return {
         "validation": validation_report,

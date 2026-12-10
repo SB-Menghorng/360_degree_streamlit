@@ -83,7 +83,7 @@ _VALIDATION_ISSUE_SPECS = [
 _VALIDATION_ISSUE_HELP = {
     "missing_employee_id": "**Missing Employee ID (BLOCKING):** `employee_user_id` is blank. Fill in the employee's ID or delete the row.",
     "missing_evaluator_id": "**Missing Evaluator ID (BLOCKING):** `evaluator_user_id` is blank. Fill in the evaluator's ID or delete the row.",
-    "unknown_user_ids": "**Unknown / Invalid User ID (BLOCKING):** `employee_user_id` or `evaluator_user_id` is not in `standardized_users` (or shows `Invalid ID`). Fix the ID or delete the row.",
+    "unknown_user_ids": "**Unknown / Invalid User ID (BLOCKING):** `employee_user_id` or `evaluator_user_id` is not in the authoritative Accounting users list (or shows `Invalid ID`). Fix the ID or delete the row.",
     "self_evaluations": "**Self Evaluation (BLOCKING):** `employee_user_id` equals `evaluator_user_id`. Assign the correct evaluator or delete the row.",
     "invalid_relationships": "**Invalid Relationship Type (BLOCKING):** `relationship_type` must be `Peer`, `Supervisor`, or `Subordinate`. Use the suggested typo fix above or edit manually.",
     "duplicate_records": "**Duplicate Record (WARNING):** Multiple rows share the same `(employee_user_id, evaluator_user_id, relationship_type)`. Use **Resolve Duplicate Records** above to keep 1 canonical row.",
@@ -170,6 +170,44 @@ def invalidate_from_checkpoints() -> None:
     invalidate_from_collection()
 
 
+def _resolve_accounting_working_ids() -> set[str] | None:
+    """Return authoritative Accounting working employee IDs (Google Sheet or local Excel), cached in session."""
+    cached = st.session_state.get("tab2_accounting_working_ids")
+    if isinstance(cached, set) and cached:
+        return cached
+
+    acc_res = st.session_state.get("acc_verification_result")
+    if isinstance(acc_res, dict) and acc_res.get("accounting_ids"):
+        ids = {str(u).strip().upper() for u in acc_res["accounting_ids"] if str(u).strip()}
+        if ids:
+            st.session_state["tab2_accounting_working_ids"] = ids
+            return ids
+
+    try:
+        from src.account_data import load_account_employees_from_sheet
+        from src.config import ACCOUNT_SPREADSHEET_ID, ACCOUNT_WORKSHEET_NAME
+
+        acc_sid = (
+            str(get_dashboard_setting("ACCOUNT_SPREADSHEET_ID") or "").strip()
+            or str(ACCOUNT_SPREADSHEET_ID or "").strip()
+            or "1029jUlRASjW9ouIAsl_lxxGEOtGJaHtqq822uc_ALO0"
+        )
+        acc_ws = (
+            str(get_dashboard_setting("ACCOUNT_WORKSHEET_NAME") or "").strip()
+            or str(ACCOUNT_WORKSHEET_NAME or "").strip()
+            or None
+        )
+        gc = get_authenticated_gspread_client()
+        info = load_account_employees_from_sheet(gc, spreadsheet_id=acc_sid, target_worksheet=acc_ws)
+        ids = {str(u).strip().upper() for u in (info.get("working_ids") or set()) if str(u).strip()}
+        if ids:
+            st.session_state["tab2_accounting_working_ids"] = ids
+            return ids
+    except Exception:
+        pass
+    return None
+
+
 def _sync_reconcile_options_from_widgets() -> None:
     """Persist Step 2 checkbox widget values into durable non-widget state and invalidate."""
     if "tab2_widget_include_unreturned" in st.session_state:
@@ -226,18 +264,19 @@ def _explain_validation_issue_row(
     if issue_key == "missing_evaluator_id":
         return "Evaluator ID is blank. Fill in evaluator_user_id or delete this row."
     if issue_key == "unknown_user_ids":
+        source_label = "Accounting users" if valid_user_ids else "Accounting / standardized users"
         if valid_user_ids:
             emp_ok = emp_id.upper() in valid_user_ids if emp_id else False
             eval_ok = eval_id.upper() in valid_user_ids if eval_id else False
             if not emp_ok and not eval_ok:
-                return f"Both Employee '{emp_id}' and Evaluator '{eval_id}' are missing from standardized_users (likely resigned/non-working)."
+                return f"Both Employee '{emp_id}' and Evaluator '{eval_id}' are missing from {source_label} (likely resigned/non-working)."
             if not emp_ok:
                 who = f"{emp_id} ({emp_name})" if emp_name else emp_id
-                return f"Employee '{who}' is missing from standardized_users (likely resigned/non-working)."
+                return f"Employee '{who}' is missing from {source_label} (likely resigned/non-working)."
             if not eval_ok:
                 who = f"{eval_id} ({eval_name})" if eval_name else eval_id
-                return f"Evaluator '{who}' is missing from standardized_users (likely resigned/non-working)."
-        return f"Employee '{emp_id}' or Evaluator '{eval_id}' is not in standardized_users (likely resigned/non-working or invalid ID)."
+                return f"Evaluator '{who}' is missing from {source_label} (likely resigned/non-working)."
+        return f"Employee '{emp_id}' or Evaluator '{eval_id}' is not in {source_label} (likely resigned/non-working or invalid ID)."
     if issue_key == "self_evaluations":
         return f"Self-evaluation is not allowed: Employee and Evaluator are both '{emp_id}'."
     if issue_key == "invalid_relationships":
@@ -785,7 +824,7 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
             st.markdown(
                 "**1. What Validation Checks**\n"
                 "- Missing `employee_user_id` or `evaluator_user_id`\n"
-                "- Unknown IDs not present in `standardized_users`\n"
+                "- Unknown IDs not present in Accounting users\n"
                 "- Self-evaluations (`employee == evaluator`)\n"
                 "- Invalid `relationship_type` or duplicate rows\n"
                 "- Cross-team ownership mismatches"
@@ -827,12 +866,14 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
         try:
             inc_unret = bool(st.session_state.get("tab2_include_unreturned", False))
             inc_conf = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
+            acc_working_ids = _resolve_accounting_working_ids()
             result = run_formalize_validation_and_reconciliation(
                 df_collected=df_coll,
                 df_master_baseline=df_m,
                 df_standardized_users=df_u,
                 include_unreturned=inc_unret,
                 include_conflicted_baseline=inc_conf,
+                accounting_working_ids=acc_working_ids,
             )
             st.session_state["tab2_validation_reconcile"] = result
             st.session_state["tab2_reconcile_error"] = ""
@@ -1299,12 +1340,14 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                     st.session_state["tab2_df_master"] = df_m_new
                     inc_u = bool(st.session_state.get("tab2_include_unreturned", False))
                     inc_c = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
+                    acc_working_ids = _resolve_accounting_working_ids()
                     st.session_state["tab2_validation_reconcile"] = run_formalize_validation_and_reconciliation(
                         df_collected=df_collected,
                         df_master_baseline=df_m_new,
                         df_standardized_users=df_u_curr2,
                         include_unreturned=inc_u,
                         include_conflicted_baseline=inc_c,
+                        accounting_working_ids=acc_working_ids,
                     )
                     st.session_state["tab2_reconcile_input_hash"] = compute_reconcile_input_hash(
                         df_u_curr2, df_m_new, df_collected, inc_u, inc_c
@@ -1449,9 +1492,12 @@ def _render_step_3_review(role: str | None = None) -> None:
         st.error(st.session_state["tab2_staging_error"])
 
     errors, warnings = split_validation_errors_and_warnings(val_rec)
+    acc_ids_for_explain = st.session_state.get("tab2_accounting_working_ids")
     df_users_for_explain = st.session_state.get("tab2_df_users")
     valid_uids_for_explain: set[str] | None = None
-    if isinstance(df_users_for_explain, pd.DataFrame) and "user_id" in df_users_for_explain.columns:
+    if isinstance(acc_ids_for_explain, set) and acc_ids_for_explain:
+        valid_uids_for_explain = {str(u).strip().upper() for u in acc_ids_for_explain if str(u).strip()}
+    elif isinstance(df_users_for_explain, pd.DataFrame) and "user_id" in df_users_for_explain.columns:
         valid_uids_for_explain = {
             str(u).strip().upper()
             for u in df_users_for_explain["user_id"].tolist()

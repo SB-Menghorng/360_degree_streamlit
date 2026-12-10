@@ -1727,6 +1727,43 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(list(df_teams_search["team"]), ["Finance"])
         self.assertEqual(int(df_teams_search.iloc[0]["rank"]), 2)
 
+    def test_validation_and_reconciliation_verify_against_accounting_working_ids(self):
+        # standardized_users has G4A-180 and STALE_STD, but is missing KFP1-058 (which IS in Accounting)
+        df_std = pd.DataFrame([
+            {"user_id": "G4A-180", "user_eng_name": "YEAB DALIN", "team": "Quality Control"},
+            {"user_id": "STALE_STD", "user_eng_name": "Resigned User", "team": "Quality Control"},
+        ])
+        df_coll = pd.DataFrame([
+            {
+                "employee_user_id": "G4A-180", "employee_name": "YEAB DALIN",
+                "employee_club": "QC", "employee_team": "Quality Control",
+                "evaluator_user_id": "KFP1-058", "evaluator_name": "ROEN USA",
+                "evaluator_club": "FST", "evaluator_team": "Laboratory",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+            {
+                "employee_user_id": "G4A-180", "employee_name": "YEAB DALIN",
+                "employee_club": "QC", "employee_team": "Quality Control",
+                "evaluator_user_id": "STALE_STD", "evaluator_name": "Resigned User",
+                "evaluator_club": "QC", "evaluator_team": "Quality Control",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+        ])
+        df_master = pd.DataFrame(columns=list(df_coll.columns))
+
+        # Accounting working IDs include G4A-180 and KFP1-058, but NOT STALE_STD
+        res = run_formalize_validation_and_reconciliation(
+            df_collected=df_coll,
+            df_master_baseline=df_master,
+            df_standardized_users=df_std,
+            accounting_working_ids={"G4A-180", "KFP1-058"},
+        )
+        unk_df = res["validation"]["unknown_user_ids"]
+        self.assertEqual(len(unk_df), 1)
+        self.assertEqual(unk_df.iloc[0]["evaluator_user_id"], "STALE_STD")
+        self.assertEqual(res["reconciliation"]["summary"]["added_records"], 1)
+        self.assertEqual(len(res["reconciliation"]["df_rejected"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,7 @@ def collect_all_team_evaluations(
 def validate_collected_team_data(
     df_collected: pd.DataFrame,
     df_standardized_users: pd.DataFrame,
+    accounting_working_ids: set[str] | None = None,
 ) -> dict:
     """Validate collected team rows and return summary counts plus offending subsets."""
     expected_cols = set(EVALUATION_COLUMNS + _METADATA_COLUMNS)
@@ -144,12 +145,17 @@ def validate_collected_team_data(
         .set_index("_uid")["_team"]
         .to_dict()
     )
-    valid_ids = set(user_team_map.keys())
+    std_ids = set(user_team_map.keys())
+    valid_ids = (
+        {str(uid).strip().upper() for uid in accounting_working_ids if str(uid).strip()}
+        if accounting_working_ids is not None
+        else std_ids
+    )
 
     missing_emp_mask = df["employee_user_id"] == ""
     missing_eval_mask = df["evaluator_user_id"] == ""
-    unknown_emp = (df["employee_user_id"] != "") & (~df["employee_user_id"].isin(valid_ids))
-    unknown_eval = (df["evaluator_user_id"] != "") & (~df["evaluator_user_id"].isin(valid_ids))
+    unknown_emp = (df["employee_user_id"] != "") & (~df["employee_user_id"].str.upper().isin(valid_ids))
+    unknown_eval = (df["evaluator_user_id"] != "") & (~df["evaluator_user_id"].str.upper().isin(valid_ids))
     invalid_formula = (df["employee_name"] == "Invalid ID") | (df["evaluator_name"] == "Invalid ID")
     unknown_mask = unknown_emp | unknown_eval | invalid_formula
 

@@ -162,6 +162,7 @@ def reconcile_master_evaluations(
     include_unreturned: bool = False,
     include_conflicted_baseline: bool = False,
     auto_backfill_subordinates: bool = False,
+    accounting_working_ids: set[str] | None = None,
 ) -> dict:
     """Reconcile collected team evaluations against the standardized master baseline.
 
@@ -176,7 +177,11 @@ def reconcile_master_evaluations(
     df_std = df_standardized_users.copy()
     df_std["user_id"] = df_std["user_id"].map(_clean_cell)
     user_lookup = df_std.drop_duplicates(subset=["user_id"]).set_index("user_id").to_dict("index")
-    valid_user_ids = set(user_lookup.keys())
+    valid_user_ids = (
+        {str(uid).strip().upper() for uid in accounting_working_ids if str(uid).strip()}
+        if accounting_working_ids is not None
+        else set(user_lookup.keys())
+    )
 
     # Index baseline records by exact 3-tuple and also track by 2-tuple pair
     baseline_records: list[dict[str, str]] = []
