@@ -209,19 +209,71 @@ def check_local_checkpoints_availability(
     }
 
 
-def build_validation_issues_table(validation_report: dict) -> pd.DataFrame:
-    """Combine validation issue DataFrames with explicit issue_category and severity."""
+def _explain_validation_issue_row(
+    issue_key: str,
+    row: dict,
+    valid_user_ids: set[str] | None = None,
+) -> str:
+    """Build a concise, plain-English explanation for a single validation issue row."""
+    emp_id = str(row.get("employee_user_id", "")).strip()
+    emp_name = str(row.get("employee_name", "")).strip()
+    eval_id = str(row.get("evaluator_user_id", "")).strip()
+    eval_name = str(row.get("evaluator_name", "")).strip()
+    rel = str(row.get("relationship_type", "")).strip()
+
+    if issue_key == "missing_employee_id":
+        return "Employee ID is blank. Fill in employee_user_id or delete this row."
+    if issue_key == "missing_evaluator_id":
+        return "Evaluator ID is blank. Fill in evaluator_user_id or delete this row."
+    if issue_key == "unknown_user_ids":
+        if valid_user_ids:
+            emp_ok = emp_id.upper() in valid_user_ids if emp_id else False
+            eval_ok = eval_id.upper() in valid_user_ids if eval_id else False
+            if not emp_ok and not eval_ok:
+                return f"Both Employee '{emp_id}' and Evaluator '{eval_id}' are missing from standardized_users (likely resigned/non-working)."
+            if not emp_ok:
+                who = f"{emp_id} ({emp_name})" if emp_name else emp_id
+                return f"Employee '{who}' is missing from standardized_users (likely resigned/non-working)."
+            if not eval_ok:
+                who = f"{eval_id} ({eval_name})" if eval_name else eval_id
+                return f"Evaluator '{who}' is missing from standardized_users (likely resigned/non-working)."
+        return f"Employee '{emp_id}' or Evaluator '{eval_id}' is not in standardized_users (likely resigned/non-working or invalid ID)."
+    if issue_key == "self_evaluations":
+        return f"Self-evaluation is not allowed: Employee and Evaluator are both '{emp_id}'."
+    if issue_key == "invalid_relationships":
+        return f"Unrecognized relationship_type '{rel or '(blank)'}'; expected Peer, Supervisor, or Subordinate."
+    if issue_key == "duplicate_records":
+        return f"Duplicate row for {emp_id} -> {eval_id} ({rel}). Keep 1 canonical row."
+    if issue_key == "wrong_team_records":
+        src_team = str(row.get("_source_team", "")).strip()
+        exp_team = str(row.get("expected_team", "")).strip()
+        return f"Submitted by team '{src_team}' but standardized_users assigns employee to '{exp_team}'."
+    if issue_key == "incomplete_evaluations":
+        return "Missing relationship_type, status, or year."
+    return ""
+
+
+def build_validation_issues_table(
+    validation_report: dict,
+    valid_user_ids: set[str] | None = None,
+) -> pd.DataFrame:
+    """Combine validation issue DataFrames with explicit issue_category, severity, and problem_explanation."""
     frames: list[pd.DataFrame] = []
     for key, label, severity in _VALIDATION_ISSUE_SPECS:
         df_issue = validation_report.get(key)
         if isinstance(df_issue, pd.DataFrame) and not df_issue.empty:
             part = df_issue.copy()
+            explanations = [
+                _explain_validation_issue_row(key, r, valid_user_ids=valid_user_ids)
+                for r in part.to_dict("records")
+            ]
             part.insert(0, "issue_category", label)
             part.insert(1, "severity", severity)
+            part.insert(2, "problem_explanation", explanations)
             frames.append(part)
 
     if not frames:
-        return pd.DataFrame(columns=["issue_category", "severity"])
+        return pd.DataFrame(columns=["issue_category", "severity", "problem_explanation"])
     return pd.concat(frames, ignore_index=True).fillna("")
 
 
@@ -246,6 +298,7 @@ def build_added_updated_table(reconciliation_result: dict) -> pd.DataFrame:
 def get_review_category_dataframe(
     validation_reconcile: dict,
     category: str,
+    valid_user_ids: set[str] | None = None,
 ) -> tuple[pd.DataFrame, str]:
     """Return (dataframe, classification_note) for the requested Step 3 review category."""
     validation = validation_reconcile.get("validation", {})
@@ -253,8 +306,8 @@ def get_review_category_dataframe(
 
     if category == "Validation Issues":
         return (
-            build_validation_issues_table(validation),
-            "Includes both BLOCKING validation errors and WARNING notices (see 'severity' column).",
+            build_validation_issues_table(validation, valid_user_ids=valid_user_ids),
+            "Includes both BLOCKING validation errors and WARNING notices (see 'Severity' and 'Problem Explanation').",
         )
     if category == "Conflicts":
         df = reconciliation.get("df_conflicts")
@@ -1396,7 +1449,20 @@ def _render_step_3_review(role: str | None = None) -> None:
         st.error(st.session_state["tab2_staging_error"])
 
     errors, warnings = split_validation_errors_and_warnings(val_rec)
-    df_val_issues, _ = get_review_category_dataframe(val_rec, "Validation Issues")
+    df_users_for_explain = st.session_state.get("tab2_df_users")
+    valid_uids_for_explain: set[str] | None = None
+    if isinstance(df_users_for_explain, pd.DataFrame) and "user_id" in df_users_for_explain.columns:
+        valid_uids_for_explain = {
+            str(u).strip().upper()
+            for u in df_users_for_explain["user_id"].tolist()
+            if str(u).strip()
+        }
+
+    df_val_issues, _ = get_review_category_dataframe(
+        val_rec,
+        "Validation Issues",
+        valid_user_ids=valid_uids_for_explain,
+    )
     df_conf_cat, _ = get_review_category_dataframe(val_rec, "Conflicts")
     df_rej_cat, _ = get_review_category_dataframe(val_rec, "Rejected Rows")
     df_add_upd_cat, _ = get_review_category_dataframe(val_rec, "Added / Updated")
@@ -1445,7 +1511,11 @@ def _render_step_3_review(role: str | None = None) -> None:
             key="tab2_review_search",
         )
 
-    df_raw, classification_note = get_review_category_dataframe(val_rec, category)
+    df_raw, classification_note = get_review_category_dataframe(
+        val_rec,
+        category,
+        valid_user_ids=valid_uids_for_explain,
+    )
     df_filtered = filter_review_dataframe(df_raw, search_query)
 
     if classification_note.startswith("BLOCKING"):
@@ -1454,6 +1524,61 @@ def _render_step_3_review(role: str | None = None) -> None:
         st.warning(classification_note)
     else:
         st.info(classification_note)
+
+    # Render active issue guide + Issue View Table AT THE TOP before resolution tools
+    if category == "Validation Issues" and not df_raw.empty:
+        present_keys = [
+            key
+            for key, _lbl, _sev in _VALIDATION_ISSUE_SPECS
+            if isinstance(val_rec.get("validation", {}).get(key), pd.DataFrame)
+            and not val_rec["validation"][key].empty
+        ]
+        if present_keys:
+            with st.expander(f"What These Issues Mean ({len(present_keys)} type(s) found)", expanded=True):
+                for key in present_keys:
+                    help_text = _VALIDATION_ISSUE_HELP.get(key)
+                    if help_text:
+                        st.markdown(f"- {help_text}")
+
+    st.caption(f"Showing **{len(df_filtered):,}** of **{len(df_raw):,}** record(s) in **{category}**.")
+    df_display = df_filtered.copy()
+    column_config = {}
+    if not df_display.empty:
+        if "severity" in df_display.columns:
+            column_config["severity"] = st.column_config.TextColumn("Severity")
+        if "issue_category" in df_display.columns:
+            column_config["issue_category"] = st.column_config.TextColumn("Issue Type")
+        if "problem_explanation" in df_display.columns:
+            column_config["problem_explanation"] = st.column_config.TextColumn(
+                "Problem Explanation",
+                width="large",
+            )
+        if "_source_spreadsheet_id" in df_display.columns:
+            df_display["Source Sheet"] = df_display["_source_spreadsheet_id"].map(
+                lambda sid: f"https://docs.google.com/spreadsheets/d/{str(sid).strip()}"
+                if str(sid).strip()
+                else ""
+            )
+            column_config["Source Sheet"] = st.column_config.LinkColumn(
+                "Source Sheet",
+                display_text="Open Sheet",
+            )
+    if df_display.empty and category in ("Validation Issues", "Conflicts", "Rejected Rows"):
+        st.success(f"Zero records in **{category}** — this check is clean.")
+    st.dataframe(
+        df_display,
+        width="stretch",
+        hide_index=True,
+        column_config=column_config or None,
+    )
+
+    slug = category.lower().replace(" / ", "_").replace(" ", "_")
+    render_csv_download(
+        f"Download {category} CSV",
+        df_filtered,
+        file_name=f"formalize_{slug}.csv",
+        key=f"tab2_download_{slug}",
+    )
 
     if category in ("Validation Issues", "Missing from Teams"):
         _render_step_3_resolution_tools(role, val_rec)
@@ -1498,41 +1623,6 @@ def _render_step_3_review(role: str | None = None) -> None:
     if audit_log:
         with st.expander(f"Staging Modification Audit Log ({len(audit_log)})", expanded=False):
             st.dataframe(pd.DataFrame(audit_log), width="stretch", hide_index=True)
-
-    st.caption(f"Showing **{len(df_filtered):,}** of **{len(df_raw):,}** record(s) in **{category}**.")
-    df_display = df_filtered.copy()
-    column_config = {}
-    if not df_display.empty:
-        if "severity" in df_display.columns:
-            column_config["severity"] = st.column_config.TextColumn("Severity")
-        if "issue_category" in df_display.columns:
-            column_config["issue_category"] = st.column_config.TextColumn("Issue Type")
-        if "_source_spreadsheet_id" in df_display.columns:
-            df_display["Source Sheet"] = df_display["_source_spreadsheet_id"].map(
-                lambda sid: f"https://docs.google.com/spreadsheets/d/{str(sid).strip()}"
-                if str(sid).strip()
-                else ""
-            )
-            column_config["Source Sheet"] = st.column_config.LinkColumn(
-                "Source Sheet",
-                display_text="Open Sheet",
-            )
-    if df_display.empty and category in ("Validation Issues", "Conflicts", "Rejected Rows"):
-        st.success(f"Zero records in **{category}** — this check is clean.")
-    st.dataframe(
-        df_display,
-        width="stretch",
-        hide_index=True,
-        column_config=column_config or None,
-    )
-
-    slug = category.lower().replace(" / ", "_").replace(" ", "_")
-    render_csv_download(
-        f"Download {category} CSV",
-        df_filtered,
-        file_name=f"formalize_{slug}.csv",
-        key=f"tab2_download_{slug}",
-    )
 
     if st.session_state.get("nav_active_section") != "Data Processing":
         col_back, col_next, _ = st.columns([0.3, 0.35, 0.35])
