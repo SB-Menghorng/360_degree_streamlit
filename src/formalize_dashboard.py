@@ -2088,11 +2088,9 @@ def _resolve_maintain_teams(
                 name_by_uid[uid] = ename
 
         for uid, counts in team_counts_by_uid.items():
-            base_team = baseline_team_by_uid.get(uid, "")
-            # Prefer a non-baseline maintaining team when the employee exists in multiple teams
-            non_base = {t: c for t, c in counts.items() if t.lower() != base_team.lower()} if base_team else counts
-            pool = non_base if non_base else counts
-            chosen = sorted(pool.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            # Deterministic selection: highest collected row count, then alphabetical team name.
+            # Never exclude base_team, otherwise applying an update ping-pongs on rerun.
+            chosen = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
             maintain_team_by_uid[uid] = chosen
             if uid not in baseline_name_by_uid and uid in name_by_uid:
                 baseline_name_by_uid[uid] = name_by_uid[uid]

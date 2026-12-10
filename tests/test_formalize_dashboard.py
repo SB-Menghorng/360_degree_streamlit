@@ -1366,6 +1366,11 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(u_by_id.loc["G4A-100", "team"], "IT")
         self.assertEqual(u_by_id.loc["G4A-200", "user_eng_name"], "New Eval")
 
+        # Re-running with the updated baseline and multi-team collected rows must be idempotent (0 team updates, no ping-pong)
+        ures_rerun = update_baseline_users_from_collected(ures["df_updated_users"], df_collected)
+        self.assertEqual(ures_rerun["team_updates_count"], 0)
+        self.assertTrue(ures_rerun["team_comparison_df"].empty)
+
         # 3. Target worksheet listing blocks Master spreadsheet and lists target sheets
         mock_gc = MagicMock()
         ws1, ws2 = MagicMock(), MagicMock()
