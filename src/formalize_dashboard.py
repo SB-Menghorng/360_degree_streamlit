@@ -2236,17 +2236,44 @@ def update_baseline_users_from_collected(
     working_only: bool = False,
     working_ids: set[str] | None = None,
     not_working_ids: set[str] | None = None,
+    accounting_records: dict[str, dict[str, str]] | None = None,
+    team_member_records: dict[str, dict[str, str]] | None = None,
+    global_direct_reports: dict[str, set[str] | list[str]] | None = None,
 ) -> dict:
     """Update baseline standardized users from collected team master_evaluations without losing existing fields.
 
-    - Preserves all existing baseline users and populated metadata (Khmer name, role, unit, status).
-    - Appends valid newly discovered users found in collected master_evaluations.
-    - Compares Baseline Team vs Maintain Team and chooses the Maintain Team when they differ.
-    - Fills blank user_eng_name / club fields on existing baseline users from collected records.
-    - When working_only=True, filters out resigned/non-working users (and restricts to working_ids when provided).
+    Field resolution priority:
+    - `user_eng_name` (and `supervisor_name`): exact Accounting user name when available; otherwise
+      existing baseline -> `team_member` -> collected `employee_name`/`evaluator_name`.
+    - `user_supervisor_id`: (1) collected `relationship_type == "Supervisor"` (or reverse `"Subordinate"`),
+      (2) `team_member` roster / Overview `global_direct_reports`, (3) Accounting `supervisor_id` fallback,
+      (4) existing baseline value.
+    - `user_kh_name`, `role`, `unit`, `club`: existing baseline -> `team_member` / collected -> Accounting fallback.
+    - `team`: Maintain Team when present -> existing baseline -> `team_member` -> collected -> Accounting fallback.
+    - When `working_only=True`, filters out resigned/non-working users (and restricts to `working_ids` when provided).
     """
     from src.account_data import validate_employee_id
     from src.config import STANDARDIZED_USER_COLUMNS
+    from src.core.identifiers import is_broken_formula_text
+
+    def _clean_text(val: object) -> str:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return ""
+        text = str(val).strip()
+        if not text or text.lower() in ("nan", "none", "<na>") or text == "Invalid ID":
+            return ""
+        if is_broken_formula_text(text):
+            return ""
+        return text
+
+    def _valid_uid(val: object) -> str:
+        raw = _clean_text(val)
+        if not raw:
+            return ""
+        norm_id, id_issue = validate_employee_id(raw)
+        if id_issue is not None or not norm_id:
+            return ""
+        return norm_id.upper()
 
     base_cols = list(STANDARDIZED_USER_COLUMNS)
     if df_baseline_users is not None and not df_baseline_users.empty:
@@ -2262,6 +2289,41 @@ def update_baseline_users_from_collected(
 
     norm_working_ids = {str(x).strip().upper() for x in (working_ids or set()) if str(x).strip()}
     norm_not_working_ids = {str(x).strip().upper() for x in (not_working_ids or set()) if str(x).strip()}
+
+    acc_by_uid: dict[str, dict[str, str]] = {}
+    for raw_uid, rec in (accounting_records or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        uid_key = _valid_uid(raw_uid) or str(raw_uid).strip().upper()
+        if uid_key:
+            acc_by_uid[uid_key] = rec
+
+    tm_by_uid: dict[str, dict[str, str]] = {}
+    tm_sup_by_uid: dict[str, str] = {}
+    for raw_uid, rec in (team_member_records or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        uid_key = _valid_uid(raw_uid) or str(raw_uid).strip().upper()
+        if not uid_key:
+            continue
+        tm_by_uid[uid_key] = rec
+        sup_from_tm = _valid_uid(rec.get("user_supervisor_id") or rec.get("supervisor_id"))
+        if sup_from_tm and sup_from_tm != uid_key:
+            tm_sup_by_uid[uid_key] = sup_from_tm
+
+    if isinstance(global_direct_reports, dict):
+        sub_to_mgrs: dict[str, set[str]] = {}
+        for raw_mgr, raw_subs in global_direct_reports.items():
+            mgr_uid = _valid_uid(raw_mgr)
+            if not mgr_uid or not raw_subs:
+                continue
+            for raw_sub in raw_subs:
+                sub_uid = _valid_uid(raw_sub)
+                if sub_uid and sub_uid != mgr_uid:
+                    sub_to_mgrs.setdefault(sub_uid, set()).add(mgr_uid)
+        for sub_uid, mgrs in sub_to_mgrs.items():
+            if sub_uid not in tm_sup_by_uid and mgrs:
+                tm_sup_by_uid[sub_uid] = sorted(mgrs)[0]
 
     def _is_working_user(uid: str, status_val: str = "working") -> bool:
         if not working_only:
@@ -2287,6 +2349,15 @@ def update_baseline_users_from_collected(
         non_working_removed_count = sum(1 for k in keep_mask if not k)
         df_base = df_base.loc[keep_mask].reset_index(drop=True)
 
+    enrichment_summary = {
+        "supervisor_from_relationship": 0,
+        "supervisor_from_team_member": 0,
+        "supervisor_from_accounting": 0,
+        "supervisor_still_missing": 0,
+        "names_from_accounting": 0,
+        "fields_filled_from_accounting": 0,
+    }
+
     if df_collected is None or df_collected.empty:
         return {
             "df_updated_users": df_base,
@@ -2298,37 +2369,79 @@ def update_baseline_users_from_collected(
             "non_working_removed_count": non_working_removed_count,
             "added_users_df": pd.DataFrame(columns=ordered_cols),
             "team_comparison_df": pd.DataFrame(),
+            "enrichment_summary": enrichment_summary,
         }
 
     df_coll = _normalize_dataframe_strings(df_collected)
     _, maintain_team_by_uid, team_comparison_df = _resolve_maintain_teams(df_coll, df_base)
 
-    # Extract unique profiles from collected master_evaluations (employees first, then evaluators)
+    # Extract unique profiles and Supervisor relationships from collected master_evaluations
     collected_profiles: dict[str, dict[str, str]] = {}
+    active_sup_candidates: dict[str, set[str]] = {}
+    any_sup_candidates: dict[str, set[str]] = {}
+    active_sub_rev_candidates: dict[str, set[str]] = {}
+    any_sub_rev_candidates: dict[str, set[str]] = {}
+
     for _, row in df_coll.iterrows():
-        for prefix in ("employee", "evaluator"):
-            raw_id = str(row.get(f"{prefix}_user_id", "")).strip()
-            if not raw_id:
-                continue
-            norm_id, id_issue = validate_employee_id(raw_id)
-            if id_issue is not None or not norm_id:
-                continue
-            uid = norm_id.upper()
-            if not _is_working_user(uid, "working"):
+        emp_uid = _valid_uid(row.get("employee_user_id", ""))
+        eval_uid = _valid_uid(row.get("evaluator_user_id", ""))
+        rel_low = str(row.get("relationship_type", "")).strip().lower()
+        is_active_row = str(row.get("status", "")).strip().upper() != "INACTIVE"
+
+        if emp_uid and eval_uid and emp_uid != eval_uid:
+            if rel_low == "supervisor":
+                any_sup_candidates.setdefault(emp_uid, set()).add(eval_uid)
+                if is_active_row:
+                    active_sup_candidates.setdefault(emp_uid, set()).add(eval_uid)
+            elif rel_low == "subordinate":
+                any_sub_rev_candidates.setdefault(eval_uid, set()).add(emp_uid)
+                if is_active_row:
+                    active_sub_rev_candidates.setdefault(eval_uid, set()).add(emp_uid)
+
+        for prefix, uid in (("employee", emp_uid), ("evaluator", eval_uid)):
+            if not uid or not _is_working_user(uid, "working"):
                 continue
             prof = collected_profiles.setdefault(
                 uid,
                 {"user_id": uid, "user_eng_name": "", "club": "", "team": ""},
             )
-            name_val = str(row.get(f"{prefix}_name", "")).strip()
-            club_val = str(row.get(f"{prefix}_club", "")).strip()
-            team_val = str(row.get(f"{prefix}_team", "")).strip()
+            name_val = _clean_text(row.get(f"{prefix}_name", ""))
+            club_val = _clean_text(row.get(f"{prefix}_club", ""))
+            team_val = _clean_text(row.get(f"{prefix}_team", ""))
             if name_val and not prof["user_eng_name"]:
                 prof["user_eng_name"] = name_val
             if club_val and not prof["club"]:
                 prof["club"] = club_val
             if team_val and not prof["team"]:
                 prof["team"] = team_val
+
+    def _pick_rel_supervisor(uid: str) -> str:
+        for bucket in (
+            active_sup_candidates,
+            any_sup_candidates,
+            active_sub_rev_candidates,
+            any_sub_rev_candidates,
+        ):
+            cands = bucket.get(uid)
+            if cands:
+                return sorted(cands)[0]
+        return ""
+
+    def _resolve_supervisor_id(uid: str, existing_sup: str = "") -> tuple[str, str]:
+        """Resolve supervisor_id in strict priority: Relationship -> team_member -> Accounting -> existing."""
+        rel_sup = _pick_rel_supervisor(uid)
+        if rel_sup:
+            return rel_sup, "relationship"
+        tm_sup = tm_sup_by_uid.get(uid, "")
+        if tm_sup:
+            return tm_sup, "team_member"
+        acc_sup = _valid_uid(acc_by_uid.get(uid, {}).get("supervisor_id", ""))
+        if acc_sup and acc_sup != uid:
+            return acc_sup, "accounting"
+        clean_existing = _valid_uid(existing_sup)
+        if clean_existing and clean_existing != uid:
+            return clean_existing, "existing"
+        return "", "missing"
 
     existing_idx_by_uid: dict[str, int] = {}
     for idx, row in df_base.iterrows():
@@ -2340,29 +2453,167 @@ def update_baseline_users_from_collected(
     team_updates_count = 0
     added_rows: list[dict[str, str]] = []
 
-    for uid in sorted(collected_profiles.keys()):
-        prof = collected_profiles[uid]
-        chosen_team = maintain_team_by_uid.get(uid) or prof["team"]
+    all_uids_ordered = sorted(set(collected_profiles.keys()) | set(existing_idx_by_uid.keys()))
+
+    for uid in all_uids_ordered:
+        prof = collected_profiles.get(
+            uid, {"user_id": uid, "user_eng_name": "", "club": "", "team": ""}
+        )
+        tm_rec = tm_by_uid.get(uid, {})
+        acc_rec = acc_by_uid.get(uid, {})
+
+        acc_eng_name = _clean_text(acc_rec.get("name", ""))
+        acc_kh_name = _clean_text(acc_rec.get("name_kh", ""))
+        acc_role = _clean_text(acc_rec.get("role", ""))
+        acc_club = _clean_text(acc_rec.get("club", ""))
+        acc_team = _clean_text(acc_rec.get("team", ""))
+        acc_unit = _clean_text(acc_rec.get("unit", ""))
+
+        tm_eng_name = _clean_text(tm_rec.get("user_eng_name", "") or tm_rec.get("name", ""))
+        tm_kh_name = _clean_text(tm_rec.get("user_kh_name", ""))
+        tm_role = _clean_text(tm_rec.get("role", "") or tm_rec.get("position", ""))
+        tm_club = _clean_text(tm_rec.get("club", ""))
+        tm_team = _clean_text(tm_rec.get("team", ""))
+        tm_unit = _clean_text(tm_rec.get("unit", ""))
+
+        chosen_team = maintain_team_by_uid.get(uid) or prof["team"] or tm_team or acc_team
+
         if uid in existing_idx_by_uid:
             idx = existing_idx_by_uid[uid]
-            for field in ("user_eng_name", "club"):
-                if not str(df_base.at[idx, field]).strip() and prof[field]:
-                    df_base.at[idx, field] = prof[field]
+            cur_name = _clean_text(df_base.at[idx, "user_eng_name"])
+            if acc_eng_name:
+                enrichment_summary["names_from_accounting"] += 1
+                if cur_name != acc_eng_name:
+                    df_base.at[idx, "user_eng_name"] = acc_eng_name
                     filled_fields_count += 1
-            cur_team = str(df_base.at[idx, "team"]).strip()
+            elif not cur_name:
+                fallback_name = tm_eng_name or prof["user_eng_name"]
+                if fallback_name:
+                    df_base.at[idx, "user_eng_name"] = fallback_name
+                    filled_fields_count += 1
+
+            cur_sup = _clean_text(df_base.at[idx, "user_supervisor_id"])
+            resolved_sup, sup_src = _resolve_supervisor_id(uid, existing_sup=cur_sup)
+            if sup_src == "relationship":
+                enrichment_summary["supervisor_from_relationship"] += 1
+            elif sup_src == "team_member":
+                enrichment_summary["supervisor_from_team_member"] += 1
+            elif sup_src == "accounting":
+                enrichment_summary["supervisor_from_accounting"] += 1
+            elif sup_src == "missing":
+                enrichment_summary["supervisor_still_missing"] += 1
+
+            if resolved_sup and (not cur_sup or (sup_src == "relationship" and cur_sup.upper() != resolved_sup)):
+                df_base.at[idx, "user_supervisor_id"] = resolved_sup
+                filled_fields_count += 1
+
+            # Fill missing metadata fields without overwriting existing baseline values
+            field_candidates = (
+                ("user_kh_name", tm_kh_name, acc_kh_name),
+                ("role", tm_role, acc_role),
+                ("club", prof["club"] or tm_club, acc_club),
+                ("unit", tm_unit, acc_unit),
+            )
+            for field, primary_val, acc_val in field_candidates:
+                if not _clean_text(df_base.at[idx, field]):
+                    chosen_val = primary_val or acc_val
+                    if chosen_val:
+                        df_base.at[idx, field] = chosen_val
+                        filled_fields_count += 1
+                        if not primary_val and acc_val:
+                            enrichment_summary["fields_filled_from_accounting"] += 1
+
+            cur_team = _clean_text(df_base.at[idx, "team"])
             if chosen_team and cur_team.lower() != chosen_team.lower():
                 df_base.at[idx, "team"] = chosen_team
                 team_updates_count += 1
-        else:
+        elif uid in collected_profiles:
+            resolved_name = acc_eng_name or tm_eng_name or prof["user_eng_name"]
+            if acc_eng_name:
+                enrichment_summary["names_from_accounting"] += 1
+
+            resolved_sup, sup_src = _resolve_supervisor_id(uid)
+            if sup_src == "relationship":
+                enrichment_summary["supervisor_from_relationship"] += 1
+            elif sup_src == "team_member":
+                enrichment_summary["supervisor_from_team_member"] += 1
+            elif sup_src == "accounting":
+                enrichment_summary["supervisor_from_accounting"] += 1
+            else:
+                enrichment_summary["supervisor_still_missing"] += 1
+
+            resolved_kh = tm_kh_name or acc_kh_name
+            resolved_role = tm_role or acc_role
+            resolved_club = prof["club"] or tm_club or acc_club
+            resolved_unit = tm_unit or acc_unit
+            for primary_val, acc_val in (
+                (tm_kh_name, acc_kh_name),
+                (tm_role, acc_role),
+                (prof["club"] or tm_club, acc_club),
+                (tm_unit, acc_unit),
+            ):
+                if not primary_val and acc_val:
+                    enrichment_summary["fields_filled_from_accounting"] += 1
+
             new_row = {col: "" for col in ordered_cols}
             new_row.update({
                 "user_id": uid,
-                "user_eng_name": prof["user_eng_name"],
-                "club": prof["club"],
+                "user_kh_name": resolved_kh,
+                "user_eng_name": resolved_name,
+                "user_supervisor_id": resolved_sup,
+                "supervisor_name": "",
+                "role": resolved_role,
+                "club": resolved_club,
                 "team": chosen_team,
+                "unit": resolved_unit,
                 "status": "working",
             })
             added_rows.append(new_row)
+
+    # Build final name lookup so supervisor_name always uses exact Accounting name when available
+    final_name_by_uid: dict[str, str] = {}
+    for _, row in df_base.iterrows():
+        u_key = str(row.get("user_id", "")).strip().upper()
+        u_name = _clean_text(row.get("user_eng_name", ""))
+        if u_key and u_name:
+            final_name_by_uid[u_key] = u_name
+    for row in added_rows:
+        u_key = str(row.get("user_id", "")).strip().upper()
+        u_name = _clean_text(row.get("user_eng_name", ""))
+        if u_key and u_name:
+            final_name_by_uid[u_key] = u_name
+
+    def _resolve_supervisor_name(uid: str, sup_id: str) -> str:
+        if not sup_id:
+            return ""
+        return (
+            _clean_text(acc_by_uid.get(sup_id, {}).get("name", ""))
+            or final_name_by_uid.get(sup_id, "")
+            or _clean_text(tm_by_uid.get(sup_id, {}).get("user_eng_name", ""))
+            or _clean_text(collected_profiles.get(sup_id, {}).get("user_eng_name", ""))
+            or _clean_text(tm_by_uid.get(uid, {}).get("supervisor_name", ""))
+            or _clean_text(acc_by_uid.get(uid, {}).get("supervisor_name", ""))
+        )
+
+    # Populate/sync supervisor_name on existing baseline rows
+    for idx in range(len(df_base)):
+        uid = str(df_base.at[idx, "user_id"]).strip().upper()
+        sup_id = _valid_uid(df_base.at[idx, "user_supervisor_id"])
+        if not sup_id:
+            continue
+        resolved_sup_name = _resolve_supervisor_name(uid, sup_id)
+        cur_sup_name = _clean_text(df_base.at[idx, "supervisor_name"])
+        has_acc_sup_name = bool(_clean_text(acc_by_uid.get(sup_id, {}).get("name", "")))
+        if resolved_sup_name and (not cur_sup_name or (has_acc_sup_name and cur_sup_name != resolved_sup_name)):
+            df_base.at[idx, "supervisor_name"] = resolved_sup_name
+            filled_fields_count += 1
+
+    # Populate supervisor_name on newly added rows
+    for row in added_rows:
+        uid = str(row.get("user_id", "")).strip().upper()
+        sup_id = _valid_uid(row.get("user_supervisor_id", ""))
+        if sup_id:
+            row["supervisor_name"] = _resolve_supervisor_name(uid, sup_id)
 
     added_df = pd.DataFrame(added_rows, columns=ordered_cols) if added_rows else pd.DataFrame(columns=ordered_cols)
     df_out = (
@@ -2381,6 +2632,7 @@ def update_baseline_users_from_collected(
         "non_working_removed_count": non_working_removed_count,
         "added_users_df": added_df,
         "team_comparison_df": team_comparison_df,
+        "enrichment_summary": enrichment_summary,
     }
 
 

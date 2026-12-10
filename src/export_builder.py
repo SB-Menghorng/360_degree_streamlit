@@ -125,6 +125,7 @@ def build_master_export_dataframe(
         sup_name = (
             _clean_str(sup_info.get("user_eng_name"))
             or _clean_str(sup_info.get("user_kh_name"))
+            or _clean_str(emp_info.get("supervisor_name"))
         )
         eval_name = (
             _clean_str(eval_info.get("user_eng_name"))

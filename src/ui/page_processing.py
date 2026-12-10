@@ -251,6 +251,13 @@ def _render_accounting_verification_panel(role: str | None, admin: bool) -> None
                     acc_data = load_account_employees_from_sheet(
                         gc, spreadsheet_id=acc_sid, target_worksheet=acc_ws
                     )
+                    st.session_state["tab2_accounting_records"] = acc_data.get("records_by_id") or {}
+                    st.session_state["tab2_accounting_working_ids"] = {
+                        str(u).strip().upper() for u in (acc_data.get("working_ids") or set())
+                    }
+                    st.session_state["tab2_accounting_detected_columns"] = list(
+                        acc_data.get("detected_columns") or []
+                    )
                     res = check_employees_against_accounting(df_users, acc_data, df_collected=df_collected)
                     st.session_state["acc_verification_result"] = res
                     st.session_state["acc_preview_result"] = None
@@ -271,6 +278,13 @@ def _render_accounting_verification_panel(role: str | None, admin: bool) -> None
                 assert_admin_role(role, "run local Accounting employee check")
                 try:
                     acc_data = load_account_employees()
+                    st.session_state["tab2_accounting_records"] = acc_data.get("records_by_id") or {}
+                    st.session_state["tab2_accounting_working_ids"] = {
+                        str(u).strip().upper() for u in (acc_data.get("working_ids") or set())
+                    }
+                    st.session_state["tab2_accounting_detected_columns"] = list(
+                        acc_data.get("detected_columns") or []
+                    )
                     res = check_employees_against_accounting(df_users, acc_data, df_collected=df_collected)
                     st.session_state["acc_verification_result"] = res
                     st.session_state["acc_preview_result"] = None

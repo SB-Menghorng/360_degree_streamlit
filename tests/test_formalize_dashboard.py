@@ -1791,6 +1791,246 @@ class TestFormalizeDashboardAdapter(unittest.TestCase):
         self.assertEqual(sub_rows.iloc[0]["evaluator_user_id"], "G4A-180")
         self.assertEqual(sub_rows.iloc[0]["employee_name"], "ROEN USA")
 
+    def test_baseline_user_enrichment_priority_and_exact_accounting_names(self):
+        from src.formalize_dashboard import update_baseline_users_from_collected
+
+        # Existing baseline has 1 user with stale spelling and blank metadata; 3 more users are newly discovered
+        df_base_users = pd.DataFrame([
+            {
+                "user_id": "G4A-001",
+                "user_kh_name": "",
+                "user_eng_name": "sokha old",
+                "user_supervisor_id": "",
+                "supervisor_name": "",
+                "role": "",
+                "club": "Ops",
+                "team": "QC",
+                "unit": "",
+                "status": "working",
+            },
+        ])
+        df_collected = pd.DataFrame([
+            # G4A-001 has explicit Supervisor relationship -> SUP-REL (must beat team_member SUP-TM and Account SUP-ACC)
+            {
+                "employee_user_id": "G4A-001", "employee_name": "Sokha Typo",
+                "employee_club": "Ops", "employee_team": "QC",
+                "evaluator_user_id": "SUP-REL", "evaluator_name": "Rel Manager Typo",
+                "evaluator_club": "Ops", "evaluator_team": "QC",
+                "relationship_type": "Supervisor", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+            # G4A-002 has no Supervisor row, only Peer -> must fall back to team_member (global_direct_reports -> SUP-TM)
+            {
+                "employee_user_id": "G4A-002", "employee_name": "Dara Sheet",
+                "employee_club": "Tech", "employee_team": "IT",
+                "evaluator_user_id": "G4A-001", "evaluator_name": "Sokha Typo",
+                "evaluator_club": "Ops", "evaluator_team": "QC",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+            # G4A-003 has neither Supervisor row nor team_member supervisor -> must fall back to Accounting (SUP-ACC)
+            {
+                "employee_user_id": "G4A-003", "employee_name": "Vanna Sheet",
+                "employee_club": "", "employee_team": "Finance",
+                "evaluator_user_id": "G4A-002", "evaluator_name": "Dara Sheet",
+                "evaluator_club": "Tech", "evaluator_team": "IT",
+                "relationship_type": "Peer", "strength": "1", "status": "ACTIVE", "year": "2026",
+            },
+        ])
+        accounting_records = {
+            "G4A-001": {
+                "name": "SOKHA EXACT",
+                "name_kh": "សុខា",
+                "role": "QC Officer",
+                "unit": "Unit A",
+                "club": "Ops",
+                "team": "QC",
+                "supervisor_id": "SUP-ACC",
+            },
+            "G4A-002": {
+                "name": "DARA EXACT",
+                "name_kh": "តារា",
+                "role": "IT Specialist",
+                "unit": "Unit B",
+                "club": "Tech",
+                "team": "IT",
+                "supervisor_id": "SUP-ACC",
+            },
+            "G4A-003": {
+                "name": "VANNA EXACT",
+                "name_kh": "វណ្ណា",
+                "role": "Accountant",
+                "unit": "Unit C",
+                "club": "Corp",
+                "team": "Finance",
+                "supervisor_id": "SUP-ACC",
+            },
+            "SUP-REL": {"name": "REL MANAGER EXACT", "role": "QC Lead", "unit": "Unit A"},
+            "SUP-TM": {"name": "TM MANAGER EXACT", "role": "IT Lead", "unit": "Unit B"},
+            "SUP-ACC": {"name": "ACC MANAGER EXACT", "role": "Finance Lead", "unit": "Unit C"},
+        }
+        global_direct_reports = {
+            "SUP-TM": ["G4A-001", "G4A-002"],
+        }
+
+        res = update_baseline_users_from_collected(
+            df_base_users,
+            df_collected,
+            accounting_records=accounting_records,
+            global_direct_reports=global_direct_reports,
+        )
+        u_by_id = res["df_updated_users"].set_index("user_id")
+
+        # 1. Exact Accounting names enforced for both existing and new users
+        self.assertEqual(u_by_id.loc["G4A-001", "user_eng_name"], "SOKHA EXACT")
+        self.assertEqual(u_by_id.loc["G4A-002", "user_eng_name"], "DARA EXACT")
+        self.assertEqual(u_by_id.loc["G4A-003", "user_eng_name"], "VANNA EXACT")
+        self.assertEqual(u_by_id.loc["SUP-REL", "user_eng_name"], "REL MANAGER EXACT")
+
+        # 2. Supervisor ID priority: Relationship > team_member > Accounting
+        self.assertEqual(u_by_id.loc["G4A-001", "user_supervisor_id"], "SUP-REL")
+        self.assertEqual(u_by_id.loc["G4A-001", "supervisor_name"], "REL MANAGER EXACT")
+        self.assertEqual(u_by_id.loc["G4A-002", "user_supervisor_id"], "SUP-TM")
+        self.assertEqual(u_by_id.loc["G4A-002", "supervisor_name"], "TM MANAGER EXACT")
+        self.assertEqual(u_by_id.loc["G4A-003", "user_supervisor_id"], "SUP-ACC")
+        self.assertEqual(u_by_id.loc["G4A-003", "supervisor_name"], "ACC MANAGER EXACT")
+
+        # 3. Missing metadata (user_kh_name, role, unit, club) populated from Accounting fallback
+        self.assertEqual(u_by_id.loc["G4A-001", "user_kh_name"], "សុខា")
+        self.assertEqual(u_by_id.loc["G4A-001", "role"], "QC Officer")
+        self.assertEqual(u_by_id.loc["G4A-001", "unit"], "Unit A")
+        self.assertEqual(u_by_id.loc["G4A-003", "club"], "Corp")
+        self.assertEqual(u_by_id.loc["G4A-003", "role"], "Accountant")
+        self.assertEqual(u_by_id.loc["G4A-003", "unit"], "Unit C")
+
+        # 4. Enrichment summary counts accurately tracked
+        enr = res["enrichment_summary"]
+        self.assertEqual(enr["supervisor_from_relationship"], 1)
+        self.assertEqual(enr["supervisor_from_team_member"], 1)
+        self.assertEqual(enr["supervisor_from_accounting"], 1)
+
+        # 5. Re-running on updated baseline is idempotent (0 new fills)
+        res_rerun = update_baseline_users_from_collected(
+            res["df_updated_users"],
+            df_collected,
+            accounting_records=accounting_records,
+            global_direct_reports=global_direct_reports,
+        )
+        self.assertEqual(res_rerun["added_users_count"], 0)
+        self.assertEqual(res_rerun["filled_fields_count"], 0)
+
+    def test_account_excel_bytes_enrichment_and_sheet_sync_guards(self):
+        import io
+        from xml.sax.saxutils import escape
+        import zipfile
+
+        from src.account_data import (
+            load_account_employees_from_bytes,
+            sync_account_excel_to_google_sheet,
+        )
+
+        # Build a minimal valid in-memory XLSX with all Accounting columns including leading-zero Code
+        headers = ["Code", "Name (Kh)", "Name (Eng)", "Position", "Unit", "Group", "Team", "Supervisor ID"]
+        rows_data = [
+            headers,
+            ["00123", "សុខា", "SOKHA EXACT", "QC Officer", "Unit A", "Ops", "Quality Control", "KFP1-052"],
+            ["G4A-061", "វឿង ចន្ថា", "VOEUNG CHANTHA", "Analyst", "Unit B", "Ops", "Quality Control", "KFP1-052"],
+        ]
+
+        def _col_name(idx: int) -> str:
+            return chr(ord("A") + idx)
+
+        sheet_rows_xml = []
+        for r_idx, row_vals in enumerate(rows_data, start=1):
+            cells_xml = "".join(
+                f'<c r="{_col_name(c_idx)}{r_idx}" t="inlineStr"><is><t>{escape(val)}</t></is></c>'
+                for c_idx, val in enumerate(row_vals)
+            )
+            sheet_rows_xml.append(f'<row r="{r_idx}">{cells_xml}</row>')
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Employees" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                'Target="worksheets/sheet1.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(sheet_rows_xml)}</sheetData></worksheet>',
+            )
+        xlsx_bytes = buf.getvalue()
+
+        parsed = load_account_employees_from_bytes(xlsx_bytes, filename="EmployeeList-2026.xlsx")
+        self.assertEqual(parsed["working_ids"], {"00123", "G4A-061"})
+        self.assertEqual(parsed["records_by_id"]["00123"]["name"], "SOKHA EXACT")
+        self.assertEqual(parsed["records_by_id"]["00123"]["name_kh"], "សុខា")
+        self.assertEqual(parsed["records_by_id"]["00123"]["role"], "QC Officer")
+        self.assertEqual(parsed["records_by_id"]["00123"]["unit"], "Unit A")
+        self.assertEqual(parsed["records_by_id"]["00123"]["club"], "Ops")
+        self.assertEqual(parsed["records_by_id"]["00123"]["supervisor_id"], "KFP1-052")
+
+        # Guard checks: Viewer blocked, Master blocked, Report blocked
+        mock_gc = MagicMock()
+        with self.assertRaises(PermissionError):
+            sync_account_excel_to_google_sheet(
+                mock_gc, xlsx_bytes, spreadsheet_id="acc_sheet_123", role="viewer"
+            )
+        with self.assertRaises(PermissionError):
+            sync_account_excel_to_google_sheet(
+                mock_gc,
+                xlsx_bytes,
+                spreadsheet_id="master_999",
+                role="admin",
+                master_spreadsheet_id="master_999",
+            )
+        with self.assertRaises(PermissionError):
+            sync_account_excel_to_google_sheet(
+                mock_gc,
+                xlsx_bytes,
+                spreadsheet_id="report_999",
+                role="admin",
+                report_spreadsheet_id="report_999",
+            )
+
+        # Valid Admin sync writes full table to Accounting Google Sheet
+        fake_ws = MagicMock()
+        fake_ws.title = "Sheet1"
+        fake_sh = MagicMock()
+        fake_sh.worksheets.return_value = [fake_ws]
+        mock_gc.open_by_key.return_value = fake_sh
+        with patch(
+            "src.formalize_dashboard.replace_worksheet_snapshot",
+            return_value={"rows_written": 2},
+        ) as mock_replace:
+            sync_res = sync_account_excel_to_google_sheet(
+                mock_gc,
+                xlsx_bytes,
+                spreadsheet_id="acc_sheet_123",
+                role="admin",
+                filename="EmployeeList-2026.xlsx",
+                master_spreadsheet_id="master_999",
+                report_spreadsheet_id="report_999",
+            )
+        self.assertEqual(sync_res["status"], "synced")
+        self.assertEqual(sync_res["worksheet_name"], "Sheet1")
+        self.assertEqual(sync_res["rows_written"], 2)
+        self.assertEqual(sync_res["valid_employee_count"], 2)
+        mock_replace.assert_called_once()
+        written_df = mock_replace.call_args.args[2]
+        self.assertEqual(list(written_df["Code"]), ["00123", "G4A-061"])
+        self.assertIn("Position", written_df.columns)
+        self.assertIn("Supervisor ID", written_df.columns)
+
 
 if __name__ == "__main__":
     unittest.main()

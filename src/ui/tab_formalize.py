@@ -171,19 +171,24 @@ def invalidate_from_checkpoints() -> None:
     invalidate_from_collection()
 
 
-def _resolve_accounting_working_ids() -> set[str] | None:
-    """Return authoritative Accounting working employee IDs (Google Sheet or local Excel), cached in session."""
-    cached = st.session_state.get("tab2_accounting_working_ids")
-    if isinstance(cached, set) and cached:
-        return cached
+def _resolve_accounting_working_ids(force_reload: bool = False) -> set[str] | None:
+    """Return authoritative Accounting working employee IDs from Accounting Google Sheet, cached in session."""
+    if not force_reload:
+        cached = st.session_state.get("tab2_accounting_working_ids")
+        if isinstance(cached, set) and cached:
+            return cached
 
-    acc_res = st.session_state.get("acc_verification_result")
-    if isinstance(acc_res, dict) and acc_res.get("accounting_ids"):
-        ids = {str(u).strip().upper() for u in acc_res["accounting_ids"] if str(u).strip()}
-        if ids:
-            st.session_state["tab2_accounting_working_ids"] = ids
-            return ids
+        acc_res = st.session_state.get("acc_verification_result")
+        if isinstance(acc_res, dict) and acc_res.get("accounting_ids"):
+            ids = {str(u).strip().upper() for u in acc_res["accounting_ids"] if str(u).strip()}
+            if ids:
+                st.session_state["tab2_accounting_working_ids"] = ids
+                return ids
 
+        if st.session_state.get("tab2_accounting_auto_attempted"):
+            return None
+
+    st.session_state["tab2_accounting_auto_attempted"] = True
     try:
         from src.account_data import load_account_employees_from_sheet
         from src.config import ACCOUNT_SPREADSHEET_ID, ACCOUNT_WORKSHEET_NAME
@@ -201,12 +206,36 @@ def _resolve_accounting_working_ids() -> set[str] | None:
         gc = get_authenticated_gspread_client()
         info = load_account_employees_from_sheet(gc, spreadsheet_id=acc_sid, target_worksheet=acc_ws)
         ids = {str(u).strip().upper() for u in (info.get("working_ids") or set()) if str(u).strip()}
+        recs = info.get("records_by_id") or {}
+        if isinstance(recs, dict) and recs:
+            st.session_state["tab2_accounting_records"] = recs
+            st.session_state["tab2_accounting_detected_columns"] = list(
+                info.get("detected_columns") or []
+            )
+            st.session_state["tab2_accounting_source"] = str(info.get("source_file") or "")
         if ids:
             st.session_state["tab2_accounting_working_ids"] = ids
             return ids
     except Exception:
         pass
     return None
+
+
+def _resolve_accounting_records(force_reload: bool = False) -> dict[str, dict[str, str]]:
+    """Return authoritative Accounting records_by_id (cached in session or loaded from Accounting Google Sheet)."""
+    if not force_reload:
+        cached_recs = st.session_state.get("tab2_accounting_records")
+        if isinstance(cached_recs, dict) and cached_recs:
+            return cached_recs
+    else:
+        st.session_state.pop("tab2_accounting_records", None)
+        st.session_state.pop("tab2_accounting_working_ids", None)
+        st.session_state.pop("tab2_accounting_detected_columns", None)
+        st.session_state["tab2_accounting_auto_attempted"] = False
+
+    _resolve_accounting_working_ids(force_reload=force_reload)
+    recs = st.session_state.get("tab2_accounting_records")
+    return recs if isinstance(recs, dict) else {}
 
 
 def _sync_reconcile_options_from_widgets() -> None:

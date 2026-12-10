@@ -3,7 +3,13 @@
 import pandas as pd
 import streamlit as st
 
+from src.account_data import (
+    load_account_employees_from_bytes,
+    sync_account_excel_to_google_sheet,
+)
 from src.config import (
+    ACCOUNT_SPREADSHEET_ID,
+    ACCOUNT_WORKSHEET_NAME,
     CHECKPOINT_MASTER_TAB,
     CHECKPOINT_SPREADSHEET_ID,
     CHECKPOINT_USERS_TAB,
@@ -30,6 +36,7 @@ from src.registry import load_spreadsheet_registry
 from src.sheets_client import get_authenticated_gspread_client
 from src.ui.components import is_admin_role, render_kpi_strip, render_readonly_notice, render_section_header
 from src.ui.tab_formalize import (
+    _resolve_accounting_records,
     init_formalize_wizard_state,
     invalidate_from_checkpoints,
     invalidate_from_collection,
@@ -476,8 +483,10 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
         with st.container(border=True):
             st.subheader("3.3 Update Baseline Users & Consolidate Unique Master Evaluations")
             st.caption(
-                "Merges newly discovered users into the baseline `users` dataset (without overwriting existing fields) "
-                "and removes duplicate `master_evaluations` rows across teams before Stage 3 review."
+                "Enriches baseline `users` with missing fields (`user_supervisor_id` from **Supervisor relationship -> "
+                "`team_member` -> Accounting**, exact `user_eng_name` / `supervisor_name` from **Accounting users**, "
+                "and `user_kh_name` / `role` / `unit` from `team_member` & Accounting) and removes duplicate "
+                "`master_evaluations` rows across teams before Stage 3 review."
             )
             df_base_u = st.session_state.get("tab2_df_users")
             working_only = st.checkbox(
@@ -490,12 +499,22 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 ),
             )
             overview_working_ids, overview_not_working_ids = _extract_overview_employment_sets(snapshot)
+            overview_direct_reports = (
+                snapshot.get("global_direct_reports")
+                if isinstance(snapshot, dict) and isinstance(snapshot.get("global_direct_reports"), dict)
+                else None
+            )
+            acc_records = _resolve_accounting_records()
+            acc_detected_cols = list(st.session_state.get("tab2_accounting_detected_columns") or [])
+
             user_preview = update_baseline_users_from_collected(
                 df_base_u,
                 df_staged,
                 working_only=working_only,
                 working_ids=overview_working_ids or None,
                 not_working_ids=overview_not_working_ids or None,
+                accounting_records=acc_records or None,
+                global_direct_reports=overview_direct_reports,
             )
             master_preview = consolidate_unique_master_evaluations(
                 df_staged,
@@ -506,10 +525,157 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
                 {"label": "Working Baseline Users", "value": user_preview["updated_user_count"]},
                 {"label": "Non-Working Removed", "value": user_preview.get("non_working_removed_count", 0)},
                 {"label": "New Users to Add", "value": user_preview["added_users_count"]},
+                {"label": "Fields Enriched", "value": user_preview["filled_fields_count"]},
                 {"label": "Team Updates (Maintain)", "value": user_preview["team_updates_count"]},
                 {"label": "Unique Master Rows", "value": master_preview["unique_rows"]},
                 {"label": "Duplicates Removed", "value": master_preview["duplicates_removed"]},
             ])
+
+            enr = user_preview.get("enrichment_summary") or {}
+            st.caption(
+                f"Supervisor ID resolution: **{enr.get('supervisor_from_relationship', 0)}** from `Supervisor`/`Subordinate` relationships • "
+                f"**{enr.get('supervisor_from_team_member', 0)}** from `team_member` (`global_direct_reports`) • "
+                f"**{enr.get('supervisor_from_accounting', 0)}** from Accounting • "
+                f"**{enr.get('supervisor_still_missing', 0)}** without supervisor (e.g. CEO/top-level). "
+                f"Exact Accounting names applied: **{enr.get('names_from_accounting', 0)}** user(s)."
+            )
+
+            missing_acc_fields = [
+                f for f in ("name", "name_kh", "role", "unit") if f not in acc_detected_cols
+            ]
+            if not acc_records:
+                st.warning(
+                    "Accounting users are not loaded yet. Upload your local Accounting Excel below (or reload "
+                    "from the Accounting Google Sheet) so exact English names, Khmer names, roles, and units are populated."
+                )
+            elif missing_acc_fields:
+                st.info(
+                    f"Accounting source loaded ({len(acc_records)} employees; detected columns: "
+                    f"`{', '.join(acc_detected_cols) or 'Code only'}`). Missing optional columns in Accounting Google Sheet: "
+                    f"`{', '.join(missing_acc_fields)}`. Upload your local Accounting Excel below to sync these columns "
+                    "to the Accounting Google Sheet."
+                )
+
+            if admin:
+                acc_sid_live = (
+                    str(get_dashboard_setting("ACCOUNT_SPREADSHEET_ID") or "").strip()
+                    or str(ACCOUNT_SPREADSHEET_ID or "").strip()
+                    or "1029jUlRASjW9ouIAsl_lxxGEOtGJaHtqq822uc_ALO0"
+                )
+                acc_ws_live = (
+                    str(get_dashboard_setting("ACCOUNT_WORKSHEET_NAME") or "").strip()
+                    or str(ACCOUNT_WORKSHEET_NAME or "").strip()
+                    or None
+                )
+                with st.expander(
+                    "Upload & Sync Local Accounting Excel → Accounting Google Sheet (Enrich Missing Fields)",
+                    expanded=bool(missing_acc_fields or not acc_records),
+                ):
+                    st.caption(
+                        f"Target Accounting Google Sheet: `{acc_sid_live}` • "
+                        "Upload your local Accounting Excel (`.xlsx`) containing `Code`, `Name (Eng)`, `Name (Kh)`, "
+                        "`Position`/`Role`, `Unit`, `Club`/`Group`, `Team`, and/or `Supervisor ID` to enrich Baseline Users "
+                        "and sync all columns to the Accounting Google Sheet."
+                    )
+                    btn_reload_col, _ = st.columns([0.35, 0.65])
+                    if btn_reload_col.button(
+                        "Reload Accounting Google Sheet",
+                        key="collect_reload_accounting_sheet_btn",
+                        width="stretch",
+                    ):
+                        reloaded = _resolve_accounting_records(force_reload=True)
+                        if reloaded:
+                            st.success(f"Reloaded {len(reloaded)} employees from Accounting Google Sheet.")
+                            st.rerun()
+                        else:
+                            st.warning("Could not load employees from Accounting Google Sheet.")
+
+                    acc_upload = st.file_uploader(
+                        "Upload Local Accounting Excel (.xlsx)",
+                        type=["xlsx"],
+                        key="collect_account_excel_uploader",
+                    )
+                    if acc_upload is not None:
+                        try:
+                            parsed_acc = load_account_employees_from_bytes(
+                                acc_upload.getvalue(),
+                                filename=acc_upload.name,
+                            )
+                            df_acc_preview = parsed_acc.get("df_table")
+                            det_cols = parsed_acc.get("detected_columns") or []
+                            st.success(
+                                f"Parsed **{len(parsed_acc['working_ids'])}** valid employees from `{acc_upload.name}` "
+                                f"(worksheet `{parsed_acc['worksheet_name']}`). Detected enrichment fields: "
+                                f"`{', '.join(det_cols) or 'Code only'}`."
+                            )
+                            if df_acc_preview is not None and not df_acc_preview.empty:
+                                st.dataframe(df_acc_preview.head(10), width="stretch", hide_index=True)
+
+                            act_c1, act_c2 = st.columns(2)
+                            with act_c1:
+                                if st.button(
+                                    "Apply Uploaded Excel to Session Preview",
+                                    key="collect_apply_acc_session_btn",
+                                    width="stretch",
+                                ):
+                                    st.session_state["tab2_accounting_records"] = parsed_acc["records_by_id"]
+                                    st.session_state["tab2_accounting_working_ids"] = {
+                                        str(u).strip().upper() for u in parsed_acc["working_ids"]
+                                    }
+                                    st.session_state["tab2_accounting_detected_columns"] = list(det_cols)
+                                    st.session_state["tab2_accounting_source"] = f"Uploaded Excel: {acc_upload.name}"
+                                    st.rerun()
+                            with act_c2:
+                                confirm_acc_sync = st.checkbox(
+                                    f"Confirm syncing {len(df_acc_preview) if df_acc_preview is not None else 0} row(s) to Accounting Sheet `{acc_sid_live}`",
+                                    key="collect_confirm_acc_sheet_sync_chk",
+                                )
+                                if st.button(
+                                    "Upload & Sync to Accounting Google Sheet",
+                                    key="collect_sync_acc_sheet_btn",
+                                    type="primary",
+                                    disabled=not confirm_acc_sync,
+                                    width="stretch",
+                                ):
+                                    assert_admin_role(role, "sync Accounting Excel to Accounting Google Sheet")
+                                    with st.spinner("Syncing local Accounting Excel to Accounting Google Sheet..."):
+                                        gc = get_authenticated_gspread_client()
+                                        sync_acc_res = sync_account_excel_to_google_sheet(
+                                            gc=gc,
+                                            xlsx_bytes_or_path=acc_upload.getvalue(),
+                                            spreadsheet_id=acc_sid_live,
+                                            target_worksheet=acc_ws_live,
+                                            role=role,
+                                            filename=acc_upload.name,
+                                        )
+                                    acc_info = sync_acc_res["account_info"]
+                                    st.session_state["tab2_accounting_records"] = acc_info["records_by_id"]
+                                    st.session_state["tab2_accounting_working_ids"] = {
+                                        str(u).strip().upper() for u in acc_info["working_ids"]
+                                    }
+                                    st.session_state["tab2_accounting_detected_columns"] = list(
+                                        sync_acc_res["detected_columns"]
+                                    )
+                                    st.session_state["tab2_accounting_source"] = (
+                                        f"Google Sheet ({sync_acc_res['spreadsheet_id']}: {sync_acc_res['worksheet_name']})"
+                                    )
+                                    record_stage_audit_event(
+                                        "accounting_sheet_sync",
+                                        role,
+                                        (
+                                            f"Synced {sync_acc_res['rows_written']} rows "
+                                            f"({sync_acc_res['valid_employee_count']} valid IDs, "
+                                            f"cols={sync_acc_res['detected_columns']}) to "
+                                            f"{sync_acc_res['spreadsheet_id']}/{sync_acc_res['worksheet_name']}"
+                                        ),
+                                    )
+                                    st.success(
+                                        f"Synced {sync_acc_res['rows_written']} row(s) to Accounting Google Sheet "
+                                        f"`{sync_acc_res['worksheet_name']}` and refreshed Baseline preview."
+                                    )
+                                    st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not parse/sync Accounting Excel: {exc}")
 
             if not user_preview["team_comparison_df"].empty:
                 with st.expander(
@@ -521,6 +687,12 @@ def render_collect_page(snapshot: dict | None, role: str | None) -> None:
             if not user_preview["added_users_df"].empty:
                 with st.expander(f"Preview New Baseline Users ({user_preview['added_users_count']})", expanded=False):
                     st.dataframe(user_preview["added_users_df"], width="stretch", hide_index=True)
+            elif not user_preview["df_updated_users"].empty:
+                with st.expander(
+                    f"Preview Enriched Baseline Users ({user_preview['updated_user_count']})",
+                    expanded=False,
+                ):
+                    st.dataframe(user_preview["df_updated_users"], width="stretch", hide_index=True)
 
             if not master_preview["duplicate_preview_df"].empty:
                 with st.expander(

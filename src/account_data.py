@@ -1,10 +1,18 @@
 """Authoritative Account Excel loader, ID integrity validator, and employment classifier."""
 
+import io
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
-from src.config import ACCOUNT_DATA_DIR
+import pandas as pd
+
+from src.config import (
+    ACCOUNT_DATA_DIR,
+    ACCOUNT_SPREADSHEET_ID,
+    FINAL_MASTER_SPREADSHEET_ID,
+    REPORT_SPREADSHEET_ID,
+)
 from src.core.identifiers import (
     _EXCEL_ERROR_TOKENS as _EXCEL_ERROR_TOKENS,
 )
@@ -276,23 +284,79 @@ def select_latest_account_excel(account_dir: Path = ACCOUNT_DATA_DIR) -> Path:
 
 
 def _detect_supporting_columns(headers: list[str]) -> dict[str, int]:
-    """Detect optional supporting Accounting columns (name, team, resign_date) without failing if absent."""
+    """Detect optional supporting Accounting columns without failing if absent."""
     detected: dict[str, int] = {}
     for idx, raw_hdr in enumerate(headers):
-        norm = str(raw_hdr or "").strip().lower().replace("_", " ")
+        norm = " ".join(
+            str(raw_hdr or "").strip().lower().replace("_", " ").replace("-", " ").split()
+        )
         if not norm:
             continue
-        if "name" not in detected and norm in {
+        if "name_kh" not in detected and norm in {
+            "name kh",
+            "khmer name",
+            "user kh name",
+            "name (kh)",
+            "kh name",
+            "full name kh",
+            "fullname kh",
+        }:
+            detected["name_kh"] = idx
+        elif "name" not in detected and norm in {
             "name",
             "name eng",
             "english name",
             "full name",
             "employee name",
             "name (eng)",
+            "user eng name",
+            "eng name",
         }:
             detected["name"] = idx
+        elif "role" not in detected and norm in {
+            "position",
+            "role",
+            "job title",
+            "job position",
+            "title",
+        }:
+            detected["role"] = idx
+        elif "club" not in detected and norm in {
+            "club",
+            "group",
+            "division",
+            "department group",
+        }:
+            detected["club"] = idx
         elif "team" not in detected and norm in {"team", "department", "dept"}:
             detected["team"] = idx
+        elif "unit" not in detected and norm in {
+            "unit",
+            "section",
+            "sub unit",
+            "building",
+        }:
+            detected["unit"] = idx
+        elif "supervisor_id" not in detected and norm in {
+            "user supervisor id",
+            "supervisor id",
+            "id supervisor",
+            "manager id",
+            "report to",
+            "reports to",
+            "direct supervisor id",
+            "line manager id",
+        }:
+            detected["supervisor_id"] = idx
+        elif "supervisor_name" not in detected and norm in {
+            "supervisor name",
+            "supervisor's name",
+            "supervisors name",
+            "manager name",
+            "direct supervisor name",
+            "line manager name",
+        }:
+            detected["supervisor_name"] = idx
         elif "resign_date" not in detected and norm in {
             "resign date",
             "resigned date",
@@ -303,29 +367,17 @@ def _detect_supporting_columns(headers: list[str]) -> dict[str, int]:
     return detected
 
 
-def load_account_employees(
-    account_path: Path | None = None,
-    account_dir: Path = ACCOUNT_DATA_DIR,
+def _parse_account_xlsx_zip(
+    zf: zipfile.ZipFile,
+    source_name: str,
     target_worksheet: str | None = None,
-) -> dict:
-    """Load and validate authoritative working employee IDs from Account Excel (no PII logged)."""
-    source_path = account_path or select_latest_account_excel(account_dir)
-    if source_path.name.startswith("~$"):
-        raise ValueError(f"Refusing to load temporary Excel lock file: {source_path.name}")
-
-    try:
-        zf_ctx = zipfile.ZipFile(source_path, "r")
-    except (zipfile.BadZipFile, OSError) as error:
-        raise ValueError(f"Invalid XLSX file '{source_path.name}': {error}") from error
-
-    with zf_ctx as zf:
-        sheet_name, header_row_idx, code_col_idx, rows = _find_code_worksheet_and_header(
-            zf, target_worksheet=target_worksheet
-        )
-
-    supporting_cols = _detect_supporting_columns(
-        [c.value for c in rows[header_row_idx]] if header_row_idx < len(rows) else []
+) -> tuple[dict, list[str], list[list[_ParsedCell]], int, int]:
+    """Parse an opened Accounting XLSX archive and return (account_info, headers, rows, header_row_idx, code_col_idx)."""
+    sheet_name, header_row_idx, code_col_idx, rows = _find_code_worksheet_and_header(
+        zf, target_worksheet=target_worksheet
     )
+    raw_headers = [c.value for c in rows[header_row_idx]] if header_row_idx < len(rows) else []
+    supporting_cols = _detect_supporting_columns(raw_headers)
     working_ids: set[str] = set()
     records_by_id: dict[str, dict[str, str]] = {}
     issues: list[dict[str, str | int]] = []
@@ -384,16 +436,200 @@ def load_account_employees(
             for field, col_i in supporting_cols.items()
         }
 
-    return {
+    info = {
         "working_ids": working_ids,
         "records_by_id": records_by_id,
         "detected_columns": list(supporting_cols.keys()),
-        "source_file": source_path.name,
+        "source_file": source_name,
         "worksheet_name": sheet_name,
         "header_row_index": header_row_idx,
         "code_column_index": code_col_idx,
         "counts": counts,
         "issues": issues,
+    }
+    return info, raw_headers, rows, header_row_idx, code_col_idx
+
+
+def _build_account_sync_dataframe(
+    raw_headers: list[str],
+    rows: list[list[_ParsedCell]],
+    header_row_idx: int,
+    code_col_idx: int,
+) -> pd.DataFrame:
+    """Build a clean string DataFrame from parsed Account Excel rows preserving leading zeros in Code."""
+    max_width = max(
+        len(raw_headers),
+        max((len(r) for r in rows[header_row_idx + 1 :]), default=0),
+    )
+    if max_width == 0:
+        return pd.DataFrame()
+
+    # Keep only columns that have a non-blank header or non-blank data
+    col_indices: list[int] = []
+    headers: list[str] = []
+    seen_hdrs: dict[str, int] = {}
+    for col_i in range(max_width):
+        hdr_text = str(raw_headers[col_i] if col_i < len(raw_headers) else "").strip()
+        has_data = any(
+            col_i < len(r) and str(r[col_i].value or "").strip() != ""
+            for r in rows[header_row_idx + 1 :]
+        )
+        if not hdr_text and not has_data and col_i != code_col_idx:
+            continue
+        base_hdr = hdr_text or (f"Column_{col_i + 1}" if col_i != code_col_idx else "Code")
+        count = seen_hdrs.get(base_hdr.lower(), 0) + 1
+        seen_hdrs[base_hdr.lower()] = count
+        final_hdr = base_hdr if count == 1 else f"{base_hdr}_{count}"
+        col_indices.append(col_i)
+        headers.append(final_hdr)
+
+    table_rows: list[list[str]] = []
+    for row in rows[header_row_idx + 1 :]:
+        out_row: list[str] = []
+        non_empty = False
+        for col_i in col_indices:
+            cell = row[col_i] if col_i < len(row) else _ParsedCell(value="")
+            val = str(cell.value or "").strip()
+            if col_i == code_col_idx and val:
+                norm_id, issue_code = validate_employee_id(cell)
+                if issue_code is None and norm_id:
+                    val = norm_id
+            if val:
+                non_empty = True
+            out_row.append(val)
+        if non_empty:
+            table_rows.append(out_row)
+
+    return pd.DataFrame(table_rows, columns=headers)
+
+
+def load_account_employees(
+    account_path: Path | None = None,
+    account_dir: Path = ACCOUNT_DATA_DIR,
+    target_worksheet: str | None = None,
+) -> dict:
+    """Load and validate authoritative working employee IDs from Account Excel (no PII logged)."""
+    source_path = account_path or select_latest_account_excel(account_dir)
+    if source_path.name.startswith("~$"):
+        raise ValueError(f"Refusing to load temporary Excel lock file: {source_path.name}")
+
+    try:
+        zf_ctx = zipfile.ZipFile(source_path, "r")
+    except (zipfile.BadZipFile, OSError) as error:
+        raise ValueError(f"Invalid XLSX file '{source_path.name}': {error}") from error
+
+    with zf_ctx as zf:
+        info, _, _, _, _ = _parse_account_xlsx_zip(
+            zf, source_name=source_path.name, target_worksheet=target_worksheet
+        )
+    return info
+
+
+def load_account_employees_from_bytes(
+    xlsx_bytes: bytes,
+    filename: str = "uploaded_account.xlsx",
+    target_worksheet: str | None = None,
+) -> dict:
+    """Load and validate authoritative Accounting employees from in-memory XLSX bytes."""
+    if not xlsx_bytes:
+        raise ValueError("Uploaded Accounting Excel file is empty.")
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(xlsx_bytes), "r")
+    except (zipfile.BadZipFile, OSError) as error:
+        raise ValueError(f"Invalid XLSX file '{filename}': {error}") from error
+
+    with zf_ctx as zf:
+        info, raw_headers, rows, header_row_idx, code_col_idx = _parse_account_xlsx_zip(
+            zf, source_name=str(filename or "uploaded_account.xlsx"), target_worksheet=target_worksheet
+        )
+    info["df_table"] = _build_account_sync_dataframe(
+        raw_headers, rows, header_row_idx, code_col_idx
+    )
+    return info
+
+
+def sync_account_excel_to_google_sheet(
+    gc,
+    xlsx_bytes_or_path: bytes | Path | str,
+    spreadsheet_id: str = ACCOUNT_SPREADSHEET_ID,
+    target_worksheet: str | None = None,
+    role: str | None = "admin",
+    filename: str = "uploaded_account.xlsx",
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    report_spreadsheet_id: str = REPORT_SPREADSHEET_ID,
+) -> dict:
+    """Admin-only sync of a local/uploaded Accounting Excel workbook to the Accounting Google Sheet."""
+    from src.export_builder import assert_not_master_spreadsheet
+    from src.formalize_dashboard import assert_admin_role, replace_worksheet_snapshot
+    from src.sheets_client import call_with_429_retry
+
+    assert_admin_role(role, "sync Accounting Excel to Accounting Google Sheet")
+
+    sid = str(spreadsheet_id or ACCOUNT_SPREADSHEET_ID or "").strip()
+    if not sid:
+        raise ValueError("Accounting Google Sheet ID must be configured before syncing.")
+    assert_not_master_spreadsheet(sid, master_spreadsheet_id=master_spreadsheet_id)
+    if report_spreadsheet_id and sid == str(report_spreadsheet_id).strip():
+        raise PermissionError(
+            "Refusing to overwrite REPORT_SPREADSHEET_ID during Accounting Google Sheet sync."
+        )
+
+    if isinstance(xlsx_bytes_or_path, (bytes, bytearray)):
+        account_info = load_account_employees_from_bytes(
+            bytes(xlsx_bytes_or_path),
+            filename=filename,
+            target_worksheet=target_worksheet,
+        )
+        df_sync = account_info["df_table"]
+    else:
+        source_path = Path(xlsx_bytes_or_path)
+        if source_path.name.startswith("~$"):
+            raise ValueError(f"Refusing to load temporary Excel lock file: {source_path.name}")
+        try:
+            zf_ctx = zipfile.ZipFile(source_path, "r")
+        except (zipfile.BadZipFile, OSError) as error:
+            raise ValueError(f"Invalid XLSX file '{source_path.name}': {error}") from error
+        with zf_ctx as zf:
+            account_info, raw_headers, rows, header_row_idx, code_col_idx = _parse_account_xlsx_zip(
+                zf, source_name=source_path.name, target_worksheet=target_worksheet
+            )
+        df_sync = _build_account_sync_dataframe(
+            raw_headers, rows, header_row_idx, code_col_idx
+        )
+        account_info["df_table"] = df_sync
+
+    if df_sync.empty or not account_info.get("working_ids"):
+        raise ValueError("Accounting Excel contains no valid employee rows with a 'Code' ID.")
+
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        sid,
+        context=f"open Accounting spreadsheet {sid} for sync",
+    )
+    ws_title = str(target_worksheet or "").strip()
+    if not ws_title:
+        try:
+            existing_ws = call_with_429_retry(
+                sh.worksheets,
+                context=f"list worksheets in Accounting spreadsheet {sid}",
+            )
+            if existing_ws:
+                ws_title = str(existing_ws[0].title).strip()
+        except Exception:
+            ws_title = ""
+    if not ws_title:
+        ws_title = str(account_info.get("worksheet_name") or "Sheet1").strip() or "Sheet1"
+
+    rep = replace_worksheet_snapshot(sh, ws_title, df_sync)
+    return {
+        "status": "synced",
+        "spreadsheet_id": sid,
+        "worksheet_name": ws_title,
+        "rows_written": int(rep.get("rows_written", len(df_sync))),
+        "valid_employee_count": len(account_info.get("working_ids") or set()),
+        "columns": list(df_sync.columns),
+        "detected_columns": list(account_info.get("detected_columns") or []),
+        "account_info": account_info,
     }
 
 
