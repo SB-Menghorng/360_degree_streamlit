@@ -23,9 +23,12 @@ from src.core.identifiers import (
     NON_WORKING_STATUS_VALUES as _NON_WORKING_ROSTER_STATUSES,
 )
 from src.core.identifiers import (
+    is_broken_formula_text,
     is_template_or_empty_evaluation_row,
+    normalize_person_name,
     normalize_relationship_type,
     validate_employee_id,
+    validate_name_against_roster,
 )
 from src.core.sheets_utils import (
     assert_not_protected_system_spreadsheet as _assert_not_protected_system_spreadsheet,
@@ -4406,6 +4409,551 @@ def add_no_relationships_rows(
         "tab_name": tab_name,
         "added_count": len(append_values),
         "added_rows": added_items,
+    }
+
+
+def find_name_issue_cells(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    expected_names_by_id: dict[str, str] | None = None,
+    employee_id: str | None = None,
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect live team_member and master_evaluations tabs for broken, blank, or mismatched names."""
+    sid = str(spreadsheet_id).strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    official_names: dict[str, str] = {}
+    if isinstance(expected_names_by_id, dict):
+        for raw_id, raw_name in expected_names_by_id.items():
+            norm_id = _normalize_roster_user_id(raw_id)
+            if norm_id and not is_broken_formula_text(raw_name):
+                clean_name = normalize_person_name(raw_name)
+                if clean_name:
+                    official_names[norm_id] = clean_name
+
+    # Read team_member and master_evaluations in one batchGet request
+    ranges_query = "&".join(
+        f"ranges={quote(r, safe='')}"
+        for r in ("'team_member'!A:ZZ", "'master_evaluations'!A:ZZ")
+    )
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchGet?{ranges_query}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read team_member & master_evaluations for name issues ({sid})",
+    )
+    resp.raise_for_status()
+    value_ranges = resp.json().get("valueRanges", [])
+    tm_values = value_ranges[0].get("values", []) if len(value_ranges) > 0 else []
+    me_values = value_ranges[1].get("values", []) if len(value_ranges) > 1 else []
+
+    issue_rows: list[dict] = []
+
+    # 1. Parse team_member first so valid local roster names take precedence as official_names
+    tm_parsed_rows: list[tuple[int, str, str]] = []
+    tm_name_col_letter = ""
+    if tm_values:
+        tm_hdr_idx, tm_headers = _detect_worksheet_header(
+            tm_values,
+            required_headers=("user_id", "user_eng_name"),
+            max_header_scan_rows=max_header_scan_rows,
+            tab_label="team_member",
+        )
+        tm_uid_idx = tm_headers.index("user_id")
+        tm_name_idx = tm_headers.index("user_eng_name")
+        tm_name_col_letter = _col_index_to_letter(tm_name_idx)
+        for offset, raw_row in enumerate(tm_values[tm_hdr_idx + 1 :]):
+            raw_uid = str(raw_row[tm_uid_idx] if tm_uid_idx < len(raw_row) else "").strip()
+            if not raw_uid:
+                continue
+            norm_uid = _normalize_roster_user_id(raw_uid)
+            raw_name = str(raw_row[tm_name_idx] if tm_name_idx < len(raw_row) else "").strip()
+            row_num = tm_hdr_idx + 2 + offset
+            if not is_broken_formula_text(raw_name):
+                clean_name = normalize_person_name(raw_name)
+                if clean_name:
+                    official_names[norm_uid] = clean_name
+            tm_parsed_rows.append((row_num, norm_uid, raw_name))
+
+        for row_num, norm_uid, raw_name in tm_parsed_rows:
+            if target_emp and norm_uid != target_emp:
+                continue
+            issue_code, norm_actual, norm_expected = validate_name_against_roster(
+                raw_name,
+                official_names.get(norm_uid, ""),
+            )
+            if issue_code in ("BROKEN_NAME", "BLANK_NAME"):
+                issue_type = "BROKEN_ROSTER_NAME" if issue_code == "BROKEN_NAME" else "BLANK_ROSTER_NAME"
+                issue_rows.append({
+                    "tab_name": "team_member",
+                    "sheet_row_number": row_num,
+                    "col_letter": tm_name_col_letter,
+                    "cell_a1": f"'team_member'!{tm_name_col_letter}{row_num}",
+                    "field": "user_eng_name",
+                    "issue_type": issue_type,
+                    "employee_id": norm_uid,
+                    "target_id": norm_uid,
+                    "relationship_type": "",
+                    "actual_value": norm_actual or "(blank)",
+                    "expected_value": norm_expected,
+                    "raw_values": [raw_name],
+                })
+
+    # 2. Parse master_evaluations for employee_name and evaluator_name issues
+    if me_values:
+        me_hdr_idx, me_headers = _detect_worksheet_header(
+            me_values,
+            required_headers=("employee_user_id", "evaluator_user_id"),
+            max_header_scan_rows=max_header_scan_rows,
+            tab_label="master_evaluations",
+        )
+        emp_name_idx = me_headers.index("employee_name") if "employee_name" in me_headers else -1
+        eval_name_idx = me_headers.index("evaluator_name") if "evaluator_name" in me_headers else -1
+        emp_name_col = _col_index_to_letter(emp_name_idx) if emp_name_idx >= 0 else ""
+        eval_name_col = _col_index_to_letter(eval_name_idx) if eval_name_idx >= 0 else ""
+        max_len = len(me_headers)
+
+        for offset, raw_row in enumerate(me_values[me_hdr_idx + 1 :]):
+            padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+            row_map = {
+                me_headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+                for idx in range(max_len)
+                if me_headers[idx]
+            }
+            if is_template_or_empty_evaluation_row(row_map):
+                continue
+            status_val = str(row_map.get("status", "")).strip().upper()
+            if status_val == "INACTIVE":
+                continue
+
+            norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+            if target_emp and norm_emp != target_emp:
+                continue
+
+            norm_eval = _normalize_roster_user_id(row_map.get("evaluator_user_id", ""))
+            rel_type = str(row_map.get("relationship_type", "")).strip()
+            row_num = me_hdr_idx + 2 + offset
+
+            if emp_name_idx >= 0 and norm_emp:
+                raw_emp_name = row_map.get("employee_name", "")
+                emp_iss, norm_emp_act, norm_emp_exp = validate_name_against_roster(
+                    raw_emp_name,
+                    official_names.get(norm_emp, ""),
+                )
+                if emp_iss is not None:
+                    iss_map = {
+                        "BROKEN_NAME": "BROKEN_EMPLOYEE_NAME",
+                        "BLANK_NAME": "BLANK_EMPLOYEE_NAME",
+                        "NAME_MISMATCH": "EMPLOYEE_NAME_MISMATCH",
+                    }
+                    issue_rows.append({
+                        "tab_name": "master_evaluations",
+                        "sheet_row_number": row_num,
+                        "col_letter": emp_name_col,
+                        "cell_a1": f"'master_evaluations'!{emp_name_col}{row_num}",
+                        "field": "employee_name",
+                        "issue_type": iss_map[emp_iss],
+                        "employee_id": norm_emp,
+                        "target_id": norm_emp,
+                        "relationship_type": rel_type,
+                        "actual_value": norm_emp_act or "(blank)",
+                        "expected_value": norm_emp_exp,
+                        "raw_values": [raw_emp_name],
+                    })
+
+            if eval_name_idx >= 0 and norm_eval:
+                raw_eval_name = row_map.get("evaluator_name", "")
+                eval_iss, norm_eval_act, norm_eval_exp = validate_name_against_roster(
+                    raw_eval_name,
+                    official_names.get(norm_eval, ""),
+                )
+                if eval_iss is not None:
+                    iss_map = {
+                        "BROKEN_NAME": "BROKEN_EVALUATOR_NAME",
+                        "BLANK_NAME": "BLANK_EVALUATOR_NAME",
+                        "NAME_MISMATCH": "EVALUATOR_NAME_MISMATCH",
+                    }
+                    issue_rows.append({
+                        "tab_name": "master_evaluations",
+                        "sheet_row_number": row_num,
+                        "col_letter": eval_name_col,
+                        "cell_a1": f"'master_evaluations'!{eval_name_col}{row_num}",
+                        "field": "evaluator_name",
+                        "issue_type": iss_map[eval_iss],
+                        "employee_id": norm_emp,
+                        "target_id": norm_eval,
+                        "relationship_type": rel_type,
+                        "actual_value": norm_eval_act or "(blank)",
+                        "expected_value": norm_eval_exp,
+                        "raw_values": [raw_eval_name],
+                    })
+
+    fixable_count = sum(1 for r in issue_rows if str(r.get("expected_value", "")).strip())
+    return {
+        "spreadsheet_id": sid,
+        "employee_id": target_emp,
+        "rows": issue_rows,
+        "match_count": len(issue_rows),
+        "fixable_count": fixable_count,
+        "fingerprint": compute_roster_preview_fingerprint(issue_rows),
+    }
+
+
+def repair_name_issue_cells(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    updates: list[dict[str, str]] | tuple[dict[str, str], ...],
+    expected_fingerprint: str,
+    expected_names_by_id: dict[str, str] | None = None,
+    employee_id: str | None = None,
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely update broken, blank, or mismatched name cells via values:batchUpdate with fingerprint check."""
+    sid = str(spreadsheet_id).strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(sid)
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    clean_updates: list[dict[str, str]] = []
+    seen_cells: set[str] = set()
+    for item in updates:
+        if not isinstance(item, dict):
+            continue
+        cell_a1 = str(item.get("cell_a1", "")).strip()
+        new_val = normalize_person_name(item.get("new_value", ""))
+        if not cell_a1 or not new_val or is_broken_formula_text(new_val):
+            continue
+        if cell_a1 not in seen_cells:
+            seen_cells.add(cell_a1)
+            clean_updates.append({"cell_a1": cell_a1, "new_value": new_val})
+
+    if not clean_updates:
+        raise ValueError("At least one valid non-blank, non-broken name update is required.")
+
+    current = find_name_issue_cells(
+        gc=gc,
+        spreadsheet_id=sid,
+        expected_names_by_id=expected_names_by_id,
+        employee_id=employee_id,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: team sheet changed since preview was loaded. Reload preview and try again."
+        )
+
+    valid_cells = {str(r["cell_a1"]) for r in current["rows"]}
+    unknown_cells = [u["cell_a1"] for u in clean_updates if u["cell_a1"] not in valid_cells]
+    if unknown_cells:
+        raise ValueError(
+            f"Requested cell(s) are not in the current preview: {unknown_cells[:5]}"
+        )
+
+    batch_data = [{"range": u["cell_a1"], "values": [[u["new_value"]]]} for u in clean_updates]
+    updated_cells: list[str] = []
+    protected_blocked_cells: list[str] = []
+
+    try:
+        resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+            json={"valueInputOption": "RAW", "data": batch_data},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"repair {len(clean_updates)} name cell(s) ({sid})",
+        )
+        resp.raise_for_status()
+        updated_cells = [u["cell_a1"] for u in clean_updates]
+    except gspread.exceptions.APIError as err:
+        if not _is_protected_cell_error(err):
+            raise
+        # Protected formula column fallback: update one cell at a time so editable cells still succeed
+        for entry in batch_data:
+            cell_ref = entry["range"]
+            try:
+                single_resp = call_with_429_retry(
+                    gc.http_client.request,
+                    "post",
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+                    json={"valueInputOption": "RAW", "data": [entry]},
+                    max_retries=max_retries,
+                    retry_forever=retry_forever,
+                    initial_wait=initial_wait,
+                    max_wait=max_wait,
+                    context=f"repair single name cell {cell_ref} ({sid})",
+                )
+                single_resp.raise_for_status()
+                updated_cells.append(cell_ref)
+            except gspread.exceptions.APIError as single_err:
+                if _is_protected_cell_error(single_err):
+                    protected_blocked_cells.append(cell_ref)
+                else:
+                    raise
+
+    return {
+        "spreadsheet_id": sid,
+        "updated_count": len(updated_cells),
+        "updated_cells": updated_cells,
+        "protected_blocked_count": len(protected_blocked_cells),
+        "protected_blocked_cells": protected_blocked_cells,
+    }
+
+
+def find_duplicate_evaluator_pair_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    employee_id: str | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Inspect master_evaluations for (year, round, employee, evaluator) pairs appearing under multiple roles."""
+    sid = str(spreadsheet_id).strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    target_emp = ""
+    if employee_id is not None and str(employee_id).strip():
+        target_emp = _normalize_roster_user_id(employee_id)
+
+    range_name = f"'{tab_name}'!A:ZZ"
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{range_name}",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for duplicate evaluator pair preview ({sid})",
+    )
+    resp.raise_for_status()
+    values = resp.json().get("values", [])
+
+    header_idx, headers = _detect_worksheet_header(
+        values,
+        required_headers=("employee_user_id", "evaluator_user_id", "relationship_type"),
+        max_header_scan_rows=max_header_scan_rows,
+        tab_label=tab_name,
+    )
+    max_len = len(headers)
+    has_status = "status" in headers
+
+    grouped: dict[tuple[str, str, str, str], list[dict]] = {}
+    for offset, raw_row in enumerate(values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        if is_template_or_empty_evaluation_row(row_map):
+            continue
+        if has_status and str(row_map.get("status", "")).strip().upper() != "ACTIVE":
+            continue
+
+        norm_emp = _normalize_roster_user_id(row_map.get("employee_user_id", ""))
+        norm_eval = _normalize_roster_user_id(row_map.get("evaluator_user_id", ""))
+        canon_rel, _, _ = normalize_relationship_type(row_map.get("relationship_type", ""))
+        if not norm_emp or not norm_eval or canon_rel is None:
+            continue
+        if target_emp and norm_emp != target_emp:
+            continue
+
+        row_year = str(row_map.get("year") or row_map.get("evaluation_year") or default_year).strip()
+        row_round = str(row_map.get("round") or row_map.get("evaluation_round") or default_round).strip()
+        pair_key = (row_year, row_round, norm_emp, norm_eval)
+        sheet_row_num = header_idx + 2 + offset
+
+        record: dict[str, object] = {"sheet_row_number": sheet_row_num}
+        for field in _EVALUATION_YEAR_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["employee_user_id"] = norm_emp
+        record["evaluator_user_id"] = norm_eval
+        record["relationship_type"] = canon_rel
+        record["year"] = row_year
+        record["round"] = row_round
+        record["raw_values"] = ["" if cell is None else str(cell).strip() for cell in padded]
+        grouped.setdefault(pair_key, []).append(record)
+
+    matching_rows: list[dict] = []
+    conflict_groups = 0
+    for _pkey, recs in grouped.items():
+        distinct_rels = {str(r["relationship_type"]) for r in recs}
+        if len(distinct_rels) > 1:
+            conflict_groups += 1
+            matching_rows.extend(recs)
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "employee_id": target_emp,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "conflict_group_count": conflict_groups,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def delete_duplicate_evaluator_pair_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    default_year: str = "",
+    default_round: str = "",
+    tab_name: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Safely delete selected conflicting (employee, evaluator) rows in master_evaluations."""
+    sid = str(spreadsheet_id).strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(sid)
+    if not str(expected_fingerprint).strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    target_rows = [int(r) for r in row_numbers]
+    if not target_rows:
+        raise ValueError("row_numbers must be non-empty.")
+    if len(set(target_rows)) != len(target_rows):
+        raise ValueError("row_numbers must not contain duplicate row numbers.")
+
+    current_preview = find_duplicate_evaluator_pair_rows(
+        gc=gc,
+        spreadsheet_id=sid,
+        employee_id=employee_id,
+        default_year=default_year,
+        default_round=default_round,
+        tab_name=tab_name,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: master_evaluations rows changed since preview. "
+            "Reload duplicate evaluator pair rows before deleting."
+        )
+
+    current_row_numbers = {int(r["sheet_row_number"]) for r in current_preview["rows"]}
+    if not current_row_numbers:
+        raise ValueError("No duplicate evaluator pair rows remain to delete.")
+    if not set(target_rows).issubset(current_row_numbers):
+        raise ValueError(
+            f"row_numbers {sorted(target_rows)} must be a subset of previewed rows {sorted(current_row_numbers)}."
+        )
+
+    sheet_id = _get_worksheet_sheet_id(
+        gc=gc,
+        spreadsheet_id=sid,
+        tab_name=tab_name,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    sorted_delete_rows = sorted(target_rows, reverse=True)
+    batch_requests = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": row_num - 1,
+                    "endIndex": row_num,
+                }
+            }
+        }
+        for row_num in sorted_delete_rows
+    ]
+    deletion_mode = "deleteDimension"
+    try:
+        del_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate",
+            json={"requests": batch_requests},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"delete {len(sorted_delete_rows)} duplicate evaluator pair row(s) in '{tab_name}' ({sid})",
+        )
+        del_resp.raise_for_status()
+    except gspread.exceptions.APIError as del_error:
+        if not _is_protected_cell_error(del_error):
+            raise
+        headers = current_preview.get("headers") or []
+        clear_cols = [
+            _col_index_to_letter(headers.index(col))
+            for col in ("employee_user_id", "evaluator_user_id", "relationship_type", "status", "year")
+            if col in headers
+        ]
+        if not clear_cols:
+            raise
+        clear_ranges = [f"'{tab_name}'!{col}{rn}" for rn in sorted_delete_rows for col in clear_cols]
+        clr_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchClear",
+            json={"ranges": clear_ranges},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"clear {len(sorted_delete_rows)} duplicate evaluator pair row(s) in '{tab_name}' ({sid})",
+        )
+        clr_resp.raise_for_status()
+        deletion_mode = "batchClear_fallback"
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "deleted_count": len(sorted_delete_rows),
+        "deleted_row_numbers": sorted_delete_rows,
+        "deletion_mode": deletion_mode,
     }
 
 

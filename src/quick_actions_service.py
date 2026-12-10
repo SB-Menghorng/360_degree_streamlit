@@ -9,6 +9,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from src.core.auth import assert_admin_role as require_admin
+from src.core.identifiers import is_broken_formula_text, normalize_person_name
 from src.monitoring_dashboard import (
     SnapshotPersistenceError,
     TeamRescanError,
@@ -19,6 +20,7 @@ from src.registry import load_spreadsheet_registry, save_spreadsheet_registry
 from src.sheets_client import (
     add_missing_supervisor_rows,
     add_no_relationships_rows,
+    delete_duplicate_evaluator_pair_rows,
     delete_duplicate_relationship_rows,
     delete_duplicate_team_member_rows,
     delete_extra_supervisor_rows,
@@ -28,6 +30,7 @@ from src.sheets_client import (
     fill_missing_evaluation_year_cells,
     fill_missing_relationship_status_cells,
     fill_unknown_relationship_type_cells,
+    find_duplicate_evaluator_pair_rows,
     find_duplicate_relationship_rows,
     find_duplicate_team_member_rows,
     find_extra_supervisor_rows,
@@ -35,12 +38,14 @@ from src.sheets_client import (
     find_missing_evaluation_year_rows,
     find_missing_relationship_status_rows,
     find_missing_supervisor_candidates,
+    find_name_issue_cells,
     find_no_relationships_candidates,
     find_not_working_rows,
     find_supervisor_conflict_rows,
     find_unknown_relationship_type_rows,
     get_authenticated_gspread_client,
     inspect_team_sheet_header_and_records,
+    repair_name_issue_cells,
     repair_team_sheet_headers,
     resolve_supervisor_conflict_cells,
     trash_empty_team_spreadsheet,
@@ -979,3 +984,182 @@ def execute_delete_empty_team_resolution(
         "removal": remove_result,
         "snapshot": remove_result["snapshot"],
     }
+
+
+def _extract_expected_names_from_snapshot(
+    snapshot: dict | None,
+    explicit_names: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build {employee_id: official_name} from snapshot member_progress, issue_details, and explicit overrides."""
+    names: dict[str, str] = {}
+    reports = (snapshot or {}).get("reports") or {}
+
+    df_members = reports.get("member_progress")
+    if isinstance(df_members, pd.DataFrame) and not df_members.empty:
+        if {"Employee ID", "Employee Name"}.issubset(df_members.columns):
+            for row in df_members[["Employee ID", "Employee Name"]].to_dict("records"):
+                eid = str(row.get("Employee ID", "")).strip().upper()
+                ename = row.get("Employee Name", "")
+                if eid and not is_broken_formula_text(ename):
+                    clean = normalize_person_name(ename)
+                    if clean:
+                        names[eid] = clean
+
+    df_issues = reports.get("issue_details")
+    if isinstance(df_issues, pd.DataFrame) and not df_issues.empty:
+        if {"Employee ID", "Issue Type", "Expected Value"}.issubset(df_issues.columns):
+            for row in df_issues[["Employee ID", "Issue Type", "Expected Value"]].to_dict("records"):
+                itype = str(row.get("Issue Type", "")).strip()
+                if itype not in {"BROKEN_ROSTER_NAME", "BLANK_ROSTER_NAME", "BROKEN_EMPLOYEE_NAME", "BLANK_EMPLOYEE_NAME", "EMPLOYEE_NAME_MISMATCH"}:
+                    continue
+                eid = str(row.get("Employee ID", "")).strip().upper()
+                exp_val = str(row.get("Expected Value", "")).strip()
+                if (
+                    eid
+                    and exp_val
+                    and not exp_val.startswith("Valid ")
+                    and not is_broken_formula_text(exp_val)
+                    and eid not in names
+                ):
+                    clean = normalize_person_name(exp_val)
+                    if clean:
+                        names[eid] = clean
+
+    if isinstance(explicit_names, dict):
+        for raw_id, raw_name in explicit_names.items():
+            eid = str(raw_id or "").strip().upper()
+            if eid and not is_broken_formula_text(raw_name):
+                clean = normalize_person_name(raw_name)
+                if clean:
+                    names[eid] = clean
+    return names
+
+
+def load_name_issues_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    expected_names_by_id: dict[str, str] | None = None,
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    finder_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-authorized preview of broken, blank, and mismatched names in team_member & master_evaluations."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Name Issues", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id)
+    preview = (finder_fn or find_name_issue_cells)(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        expected_names_by_id=resolved_names,
+        employee_id=employee_id,
+    )
+    return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
+
+
+def execute_name_issues_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    updates: list[dict[str, str]] | tuple[dict[str, str], ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    expected_names_by_id: dict[str, str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized batch name repair and single-team snapshot refresh."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Repair Name Issues", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    resolved_names = _extract_expected_names_from_snapshot(snapshot, expected_names_by_id)
+    update_result = repair_name_issue_cells(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        updates=updates,
+        expected_fingerprint=expected_fingerprint,
+        expected_names_by_id=resolved_names,
+        employee_id=employee_id,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="update",
+        mutation_result=update_result,
+        success_status="updated",
+        failure_prefix="updated",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_duplicate_evaluator_pair_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    finder_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-authorized preview of (employee, evaluator) pairs appearing under multiple relationship roles."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Duplicate Evaluator Pairs", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    preview = (finder_fn or find_duplicate_evaluator_pair_rows)(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        employee_id=employee_id,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+    return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
+
+
+def execute_duplicate_evaluator_pair_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    employee_id: str | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized deletion of selected conflicting evaluator-pair rows and refresh snapshot."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Delete Duplicate Evaluator Pair Rows", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    del_result = delete_duplicate_evaluator_pair_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        default_year=str(snapshot.get("evaluation_year") or ""),
+        default_round=str(snapshot.get("evaluation_round") or ""),
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="deletion",
+        mutation_result=del_result,
+        success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )

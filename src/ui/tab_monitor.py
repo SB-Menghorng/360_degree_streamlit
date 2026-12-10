@@ -635,6 +635,96 @@ def execute_delete_empty_team_resolution(
     )
 
 
+def load_name_issues_preview(
+    role,
+    snapshot,
+    team_name,
+    employee_id=None,
+    spreadsheet_id="",
+    expected_names_by_id=None,
+    gc=None,
+) -> dict:
+    return _qa_svc.load_name_issues_preview(
+        role,
+        snapshot,
+        team_name,
+        employee_id=employee_id,
+        spreadsheet_id=spreadsheet_id,
+        expected_names_by_id=expected_names_by_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+    )
+
+
+def execute_name_issues_resolution(
+    role,
+    snapshot,
+    team_name,
+    updates,
+    expected_fingerprint,
+    employee_id=None,
+    expected_names_by_id=None,
+    spreadsheet_id="",
+    gc=None,
+) -> dict:
+    return _qa_svc.execute_name_issues_resolution(
+        role,
+        snapshot,
+        team_name,
+        updates=updates,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        expected_names_by_id=expected_names_by_id,
+        spreadsheet_id=spreadsheet_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        rescan_fn=rescan_single_team_into_snapshot,
+    )
+
+
+def load_duplicate_evaluator_pair_preview(
+    role,
+    snapshot,
+    team_name,
+    employee_id=None,
+    spreadsheet_id="",
+    gc=None,
+) -> dict:
+    return _qa_svc.load_duplicate_evaluator_pair_preview(
+        role,
+        snapshot,
+        team_name,
+        employee_id=employee_id,
+        spreadsheet_id=spreadsheet_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+    )
+
+
+def execute_duplicate_evaluator_pair_resolution(
+    role,
+    snapshot,
+    team_name,
+    row_numbers,
+    expected_fingerprint,
+    employee_id=None,
+    spreadsheet_id="",
+    gc=None,
+) -> dict:
+    return _qa_svc.execute_duplicate_evaluator_pair_resolution(
+        role,
+        snapshot,
+        team_name,
+        row_numbers=row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        employee_id=employee_id,
+        spreadsheet_id=spreadsheet_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        rescan_fn=rescan_single_team_into_snapshot,
+    )
+
+
 @st.dialog("Publish Monitoring Snapshot to Google Sheets", width="large")
 def _open_publish_dialog(
     role: str,
@@ -1310,6 +1400,39 @@ def _render_detail_panel_fragment(
                             role=role,
                             snapshot=snapshot,
                             sheet_hdr_issues=sheet_hdr_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    name_issue_types = {
+                        "BROKEN_ROSTER_NAME",
+                        "BLANK_ROSTER_NAME",
+                        "BROKEN_EMPLOYEE_NAME",
+                        "BLANK_EMPLOYEE_NAME",
+                        "EMPLOYEE_NAME_MISMATCH",
+                        "BROKEN_EVALUATOR_NAME",
+                        "BLANK_EVALUATOR_NAME",
+                        "EVALUATOR_NAME_MISMATCH",
+                    }
+                    name_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip().isin(name_issue_types)
+                    ]
+                    if not name_issues.empty:
+                        _render_name_issues_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            name_issues=name_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    dup_pair_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip()
+                        == "DUPLICATE_EVALUATOR_PAIR"
+                    ]
+                    if not dup_pair_issues.empty:
+                        _render_duplicate_evaluator_pair_resolution_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            dup_pair_issues=dup_pair_issues,
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
@@ -4297,6 +4420,362 @@ def _render_no_relationships_resolution_panel(
             else:
                 st.session_state[warning_key] = (
                     f"Added {ares['added_count']} row(s) in Google Sheets, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_name_issues_resolution_panel(
+    role: str,
+    snapshot: dict,
+    name_issues: pd.DataFrame,
+    selected_sid: str = "",
+    cache_clear_cb: Callable[[], None] = lambda: None,
+) -> None:
+    """Admin-only quick resolution panel for broken, blank, and mismatched names."""
+    teams = sorted({
+        str(t).strip()
+        for t in name_issues["Team"].tolist()
+        if str(t).strip()
+    })
+    if not teams:
+        return
+
+    with st.expander(
+        "Quick Action: Fix Name Issues (Roster & Evaluations)",
+        expanded=(len(teams) == 1),
+    ):
+        feedback_msg = st.session_state.pop("name_issues_feedback", None)
+        if feedback_msg:
+            st.success(feedback_msg)
+        warning_msg = st.session_state.pop("name_issues_warning", None)
+        if warning_msg:
+            st.warning(warning_msg)
+        last_err = st.session_state.get("name_issues_error")
+        if last_err:
+            _render_quick_action_error(last_err, snapshot, teams[0], selected_sid)
+
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox(
+            "Team",
+            options=teams,
+            index=0,
+            key="name_issues_team_select",
+        )
+        team_emps = sorted({
+            str(r.get("Employee ID", "")).strip()
+            for r in name_issues.to_dict("records")
+            if str(r.get("Team", "")).strip() == target_team and str(r.get("Employee ID", "")).strip()
+        })
+        emp_choice = c2.selectbox(
+            "Employee ID Filter (Optional)",
+            options=["All Employees (Team Batch)"] + team_emps,
+            index=0,
+            key="name_issues_emp_select",
+        )
+        filter_emp = None if emp_choice == "All Employees (Team Batch)" else emp_choice
+
+        target_key = (
+            target_team,
+            filter_emp or "",
+            str(selected_sid or "").strip(),
+            str(snapshot.get("run_id", "")),
+        )
+        prev_state = st.session_state.get("name_issues_preview_state")
+        if prev_state and prev_state.get("target_key") != target_key:
+            st.session_state.pop("name_issues_preview_state", None)
+            prev_state = None
+
+        if st.button("Load Name Issues", key="name_issues_load_btn"):
+            try:
+                with st.spinner(f"Loading name issues from '{target_team}' Google Sheet..."):
+                    loaded = load_name_issues_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=filter_emp,
+                        spreadsheet_id=selected_sid,
+                    )
+                st.session_state["name_issues_preview_state"] = {
+                    "target_key": target_key,
+                    "spreadsheet_id": loaded["spreadsheet_id"],
+                    "preview": loaded["preview"],
+                }
+                st.session_state.pop("name_issues_error", None)
+                prev_state = st.session_state["name_issues_preview_state"]
+            except Exception as error:
+                st.session_state.pop("name_issues_preview_state", None)
+                st.session_state["name_issues_error"] = f"Preview failed ({type(error).__name__}): {error}"
+                st.error(st.session_state["name_issues_error"])
+                return
+
+        if prev_state is None:
+            st.caption("Click 'Load Name Issues' to inspect broken, blank, or mismatched name cells.")
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows", [])
+        if not rows:
+            st.info("No live name issues found in `team_member` or `master_evaluations` for this selection.")
+            return
+
+        st.caption(
+            f"Found **{len(rows)}** name cell(s) (**{preview.get('fixable_count', 0)}** with known official names). "
+            "Edit **New Name** or toggle **Include** before applying."
+        )
+        editor_df = pd.DataFrame([
+            {
+                "Include": bool(str(r.get("expected_value", "")).strip()),
+                "Tab": r.get("tab_name", ""),
+                "Row": r.get("sheet_row_number", 0),
+                "Cell": r.get("cell_a1", ""),
+                "Issue Type": r.get("issue_type", ""),
+                "Target ID": r.get("target_id", ""),
+                "Current Value": r.get("actual_value", ""),
+                "New Name": r.get("expected_value", ""),
+            }
+            for r in rows
+        ])
+        edited_df = st.data_editor(
+            editor_df,
+            width="stretch",
+            hide_index=True,
+            disabled=["Tab", "Row", "Cell", "Issue Type", "Target ID", "Current Value"],
+            key=f"name_issues_editor_{preview['fingerprint'][:12]}",
+        )
+
+        selected_updates = [
+            {
+                "cell_a1": str(r["Cell"]).strip(),
+                "new_value": str(r["New Name"] or "").strip(),
+            }
+            for r in edited_df.to_dict("records")
+            if bool(r.get("Include")) and str(r.get("New Name") or "").strip()
+        ]
+        confirm = st.checkbox(
+            f"Confirm updating {len(selected_updates)} selected name cell(s) in '{target_team}'",
+            value=False,
+            key="name_issues_confirm_chk",
+        )
+        if st.button(
+            "Apply Name Fixes & Re-scan Team",
+            type="primary",
+            disabled=(not confirm or not selected_updates),
+            key="name_issues_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Updating {len(selected_updates)} name cell(s) in '{target_team}'..."):
+                    outcome = execute_name_issues_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        updates=selected_updates,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=filter_emp,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["name_issues_error"] = f"Update failed ({type(error).__name__}): {error}"
+                _render_quick_action_error(
+                    st.session_state["name_issues_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("name_issues_preview_state", None)
+            st.session_state.pop("name_issues_error", None)
+            ures = outcome["update"]
+            blocked_cnt = int(ures.get("protected_blocked_count", 0) or 0)
+            blocked_note = (
+                f" ({blocked_cnt} protected formula cell(s) skipped: {', '.join(ures.get('protected_blocked_cells', [])[:5])})"
+                if blocked_cnt
+                else ""
+            )
+            if outcome["status"] == "updated":
+                st.session_state["name_issues_feedback"] = (
+                    f"Updated {ures['updated_count']} name cell(s) in `{target_team}` and refreshed team snapshot.{blocked_note}"
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["name_issues_warning"] = (
+                    f"Updated {ures['updated_count']} cell(s) in Google Sheets{blocked_note}, "
+                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                )
+                st.rerun()
+
+
+def _render_duplicate_evaluator_pair_resolution_panel(
+    role: str,
+    snapshot: dict,
+    dup_pair_issues: pd.DataFrame,
+    selected_sid: str = "",
+    cache_clear_cb: Callable[[], None] = lambda: None,
+) -> None:
+    """Admin-only quick resolution panel for DUPLICATE_EVALUATOR_PAIR issues."""
+    teams = sorted({
+        str(t).strip()
+        for t in dup_pair_issues["Team"].tolist()
+        if str(t).strip()
+    })
+    if not teams:
+        return
+
+    with st.expander(
+        "Quick Action: Resolve Duplicate Evaluator Pairs (Cross-Role)",
+        expanded=(len(teams) == 1),
+    ):
+        feedback_msg = st.session_state.pop("dup_pair_feedback", None)
+        if feedback_msg:
+            st.success(feedback_msg)
+        warning_msg = st.session_state.pop("dup_pair_warning", None)
+        if warning_msg:
+            st.warning(warning_msg)
+        last_err = st.session_state.get("dup_pair_error")
+        if last_err:
+            _render_quick_action_error(last_err, snapshot, teams[0], selected_sid)
+
+        c1, c2 = st.columns([1.4, 1.4])
+        target_team = c1.selectbox(
+            "Team",
+            options=teams,
+            index=0,
+            key="dup_pair_team_select",
+        )
+        team_emps = sorted({
+            str(r.get("Employee ID", "")).strip()
+            for r in dup_pair_issues.to_dict("records")
+            if str(r.get("Team", "")).strip() == target_team and str(r.get("Employee ID", "")).strip()
+        })
+        emp_choice = c2.selectbox(
+            "Employee ID Filter (Optional)",
+            options=["All Employees (Team Batch)"] + team_emps,
+            index=0,
+            key="dup_pair_emp_select",
+        )
+        filter_emp = None if emp_choice == "All Employees (Team Batch)" else emp_choice
+
+        target_key = (
+            target_team,
+            filter_emp or "",
+            str(selected_sid or "").strip(),
+            str(snapshot.get("run_id", "")),
+        )
+        prev_state = st.session_state.get("dup_pair_preview_state")
+        if prev_state and prev_state.get("target_key") != target_key:
+            st.session_state.pop("dup_pair_preview_state", None)
+            prev_state = None
+
+        if st.button("Load Conflicting Evaluator Pairs", key="dup_pair_load_btn"):
+            try:
+                with st.spinner(f"Loading conflicting evaluator pairs from '{target_team}'..."):
+                    loaded = load_duplicate_evaluator_pair_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        employee_id=filter_emp,
+                        spreadsheet_id=selected_sid,
+                    )
+                st.session_state["dup_pair_preview_state"] = {
+                    "target_key": target_key,
+                    "spreadsheet_id": loaded["spreadsheet_id"],
+                    "preview": loaded["preview"],
+                }
+                st.session_state.pop("dup_pair_error", None)
+                prev_state = st.session_state["dup_pair_preview_state"]
+            except Exception as error:
+                st.session_state.pop("dup_pair_preview_state", None)
+                st.session_state["dup_pair_error"] = f"Preview failed ({type(error).__name__}): {error}"
+                st.error(st.session_state["dup_pair_error"])
+                return
+
+        if prev_state is None:
+            st.caption("Click 'Load Conflicting Evaluator Pairs' to review rows where the same evaluator appears under multiple roles.")
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows", [])
+        if not rows:
+            st.info("No conflicting cross-role evaluator pairs found in `master_evaluations` for this selection.")
+            return
+
+        st.caption(
+            f"Found **{preview.get('conflict_group_count', 0)}** conflicting pair(s) across **{len(rows)}** row(s). "
+            "Check **Delete** on the row(s) you want to remove."
+        )
+        editor_df = pd.DataFrame([
+            {
+                "Delete": False,
+                "Sheet Row": int(r["sheet_row_number"]),
+                "employee_user_id": r.get("employee_user_id", ""),
+                "employee_name": r.get("employee_name", ""),
+                "evaluator_user_id": r.get("evaluator_user_id", ""),
+                "evaluator_name": r.get("evaluator_name", ""),
+                "relationship_type": r.get("relationship_type", ""),
+                "year": r.get("year", ""),
+            }
+            for r in rows
+        ])
+        edited_df = st.data_editor(
+            editor_df,
+            width="stretch",
+            hide_index=True,
+            disabled=["Sheet Row", "employee_user_id", "employee_name", "evaluator_user_id", "evaluator_name", "relationship_type", "year"],
+            key=f"dup_pair_editor_{preview['fingerprint'][:12]}",
+        )
+        rows_to_delete = [
+            int(r["Sheet Row"])
+            for r in edited_df.to_dict("records")
+            if bool(r.get("Delete"))
+        ]
+        confirm = st.checkbox(
+            f"Confirm deleting {len(rows_to_delete)} selected conflicting row(s) in '{target_team}'",
+            value=False,
+            key="dup_pair_confirm_chk",
+        )
+        if st.button(
+            "Delete Selected Rows & Re-scan Team",
+            type="primary",
+            disabled=(not confirm or not rows_to_delete),
+            key="dup_pair_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Deleting {len(rows_to_delete)} row(s) in '{target_team}'..."):
+                    outcome = execute_duplicate_evaluator_pair_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        row_numbers=rows_to_delete,
+                        expected_fingerprint=preview["fingerprint"],
+                        employee_id=filter_emp,
+                        spreadsheet_id=preview["spreadsheet_id"],
+                    )
+            except Exception as error:
+                st.session_state["dup_pair_error"] = f"Delete failed ({type(error).__name__}): {error}"
+                _render_quick_action_error(
+                    st.session_state["dup_pair_error"],
+                    snapshot,
+                    target_team,
+                    preview["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("dup_pair_preview_state", None)
+            st.session_state.pop("dup_pair_error", None)
+            dres = outcome["deletion"]
+            if outcome["status"] == "deleted":
+                st.session_state["dup_pair_feedback"] = (
+                    f"Deleted {dres['deleted_count']} conflicting row(s) in `{target_team}` and refreshed team snapshot."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["dup_pair_warning"] = (
+                    f"Deleted {dres['deleted_count']} row(s) in Google Sheets, "
                     f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
                 )
                 st.rerun()
