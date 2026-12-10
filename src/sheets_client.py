@@ -4676,46 +4676,49 @@ def repair_name_issue_cells(
     batch_data = [{"range": u["cell_a1"], "values": [[u["new_value"]]]} for u in clean_updates]
     updated_cells: list[str] = []
     protected_blocked_cells: list[str] = []
+    eff_initial_wait = max(float(initial_wait), 15.0)
 
-    try:
-        resp = call_with_429_retry(
-            gc.http_client.request,
-            "post",
-            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
-            json={"valueInputOption": "RAW", "data": batch_data},
-            max_retries=max_retries,
-            retry_forever=retry_forever,
-            initial_wait=initial_wait,
-            max_wait=max_wait,
-            context=f"repair {len(clean_updates)} name cell(s) ({sid})",
-        )
-        resp.raise_for_status()
-        updated_cells = [u["cell_a1"] for u in clean_updates]
-    except gspread.exceptions.APIError as err:
-        if not _is_protected_cell_error(err):
-            raise
-        # Protected formula column fallback: update one cell at a time so editable cells still succeed
-        for entry in batch_data:
-            cell_ref = entry["range"]
-            try:
-                single_resp = call_with_429_retry(
-                    gc.http_client.request,
-                    "post",
-                    f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
-                    json={"valueInputOption": "RAW", "data": [entry]},
-                    max_retries=max_retries,
-                    retry_forever=retry_forever,
-                    initial_wait=initial_wait,
-                    max_wait=max_wait,
-                    context=f"repair single name cell {cell_ref} ({sid})",
-                )
-                single_resp.raise_for_status()
-                updated_cells.append(cell_ref)
-            except gspread.exceptions.APIError as single_err:
-                if _is_protected_cell_error(single_err):
-                    protected_blocked_cells.append(cell_ref)
-                else:
-                    raise
+    def _cell_group_key(cell_ref: str) -> str:
+        tab_part, coord = cell_ref.split("!", 1) if "!" in cell_ref else ("", cell_ref)
+        col_letters = "".join(ch for ch in coord if ch.isalpha())
+        return f"{tab_part}!{col_letters}"
+
+    def _apply_entries(entries: list[dict], allow_col_split: bool = True) -> None:
+        if not entries:
+            return
+        try:
+            resp = call_with_429_retry(
+                gc.http_client.request,
+                "post",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+                json={"valueInputOption": "RAW", "data": entries},
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=eff_initial_wait,
+                max_wait=max_wait,
+                context=f"repair {len(entries)} name cell(s) ({sid})",
+            )
+            resp.raise_for_status()
+            updated_cells.extend(e["range"] for e in entries)
+        except gspread.exceptions.APIError as err:
+            if not _is_protected_cell_error(err):
+                raise
+            if len(entries) == 1:
+                protected_blocked_cells.append(entries[0]["range"])
+                return
+            if allow_col_split:
+                grouped: dict[str, list[dict]] = {}
+                for e in entries:
+                    grouped.setdefault(_cell_group_key(e["range"]), []).append(e)
+                if len(grouped) > 1:
+                    for grp_entries in grouped.values():
+                        _apply_entries(grp_entries, allow_col_split=False)
+                    return
+            mid = len(entries) // 2
+            _apply_entries(entries[:mid], allow_col_split=False)
+            _apply_entries(entries[mid:], allow_col_split=False)
+
+    _apply_entries(batch_data, allow_col_split=True)
 
     return {
         "spreadsheet_id": sid,

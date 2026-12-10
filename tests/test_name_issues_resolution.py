@@ -250,6 +250,38 @@ class TestNameIssuesQuickAction(unittest.TestCase):
         self.assertEqual(backend.tm_rows[1][1], "CHHENG CHHIENG")
         self.assertEqual(backend.me_rows[1][3], "PEER ONE")
 
+    def test_protected_column_split_avoids_per_cell_write_quota_storm(self):
+        # 10 rows where entire column B (employee_name) is protected and column F (evaluator_name) is editable
+        me_rows = [["employee_user_id", "employee_name", "evaluator_user_id", "evaluator_name", "relationship_type", "status", "year"]]
+        protected = set()
+        for idx in range(2, 12):
+            me_rows.append(["G4A-092", "Wrong Emp", "P1", "Wrong Eval", "Peer", "ACTIVE", "2026"])
+            protected.add(f"'master_evaluations'!B{idx}")
+        backend = _FakeNameSheetsBackend(
+            [["user_id", "user_eng_name", "user_supervisor_id"], ["G4A-092", "THAN BORAMAN", "S1"]],
+            me_rows,
+            protected_cells=protected,
+        )
+        names = {"G4A-092": "THAN BORAMAN", "P1": "SIN CHHEKO"}
+        preview = find_name_issue_cells(backend, "sid_elec_test", expected_names_by_id=names)
+        updates = [{"cell_a1": r["cell_a1"], "new_value": r["expected_value"]} for r in preview["rows"]]
+
+        res = repair_name_issue_cells(
+            backend,
+            "sid_elec_test",
+            updates=updates,
+            expected_fingerprint=preview["fingerprint"],
+            expected_names_by_id=names,
+        )
+        self.assertEqual(res["updated_count"], 10)
+        self.assertEqual(res["protected_blocked_count"], 10)
+        # Column D (evaluator_name) succeeded in 1 batchUpdate without 10 separate per-cell writes
+        post_calls = [
+            c for c in backend.http_client.request.call_args_list
+            if c.args[0].lower() == "post"
+        ]
+        self.assertLess(len(post_calls), 25)
+
 
 class _FakePairSheetsBackend:
     """In-memory fake Sheets HTTP client for DUPLICATE_EVALUATOR_PAIR preview, delete/clear, and Peer update."""
