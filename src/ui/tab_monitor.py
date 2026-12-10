@@ -4590,15 +4590,28 @@ def _render_name_issues_resolution_panel(
             st.session_state.pop("name_issues_error", None)
             ures = outcome["update"]
             blocked_cnt = int(ures.get("protected_blocked_count", 0) or 0)
+            blocked_cells = ures.get("protected_blocked_cells", [])
             blocked_note = (
-                f" ({blocked_cnt} protected formula cell(s) skipped: {', '.join(ures.get('protected_blocked_cells', [])[:5])})"
+                f" ({blocked_cnt} protected formula cell(s) blocked by Google Sheets: {', '.join(blocked_cells[:5])})"
                 if blocked_cnt
                 else ""
             )
-            if outcome["status"] == "updated":
+            if int(ures.get("updated_count", 0) or 0) == 0 and blocked_cnt > 0:
+                st.session_state["name_issues_warning"] = (
+                    f"No cells were updated in `{target_team}` because Google Sheets blocked editing "
+                    f"protected formula cell(s): {', '.join(blocked_cells[:5])}. "
+                    "Please restore the formula or edit those cells directly in the Google Sheet."
+                )
+                st.rerun()
+            elif outcome["status"] == "updated":
                 st.session_state["name_issues_feedback"] = (
                     f"Updated {ures['updated_count']} name cell(s) in `{target_team}` and refreshed team snapshot.{blocked_note}"
                 )
+                if blocked_cnt > 0:
+                    st.session_state["name_issues_warning"] = (
+                        f"Skipped {blocked_cnt} protected formula cell(s): {', '.join(blocked_cells[:5])}. "
+                        "Edit those directly in the Google Sheet."
+                    )
                 st.session_state["_select_latest_snapshot"] = True
                 cache_clear_cb()
                 st.rerun()
