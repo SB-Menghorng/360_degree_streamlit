@@ -127,6 +127,7 @@ def init_formalize_wizard_state() -> None:
     st.session_state.setdefault("tab2_sync_error", "")
     st.session_state.setdefault("tab2_include_unreturned", False)
     st.session_state.setdefault("tab2_include_conflicted_baseline", False)
+    st.session_state.setdefault("tab2_auto_backfill_subordinates", True)
     st.session_state.setdefault("tab2_review_category", REVIEW_CATEGORIES[0])
     st.session_state.setdefault("tab2_review_search", "")
     st.session_state.setdefault("tab2_staging_audit_log", [])
@@ -217,6 +218,10 @@ def _sync_reconcile_options_from_widgets() -> None:
     if "tab2_widget_include_conflicted_baseline" in st.session_state:
         st.session_state["tab2_include_conflicted_baseline"] = bool(
             st.session_state["tab2_widget_include_conflicted_baseline"]
+        )
+    if "tab2_widget_auto_backfill_subordinates" in st.session_state:
+        st.session_state["tab2_auto_backfill_subordinates"] = bool(
+            st.session_state["tab2_widget_auto_backfill_subordinates"]
         )
     invalidate_from_collection()
 
@@ -860,12 +865,23 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
                 "keep the original baseline record instead of excluding it (off by default)."
             ),
         )
+        st.checkbox(
+            "Auto-backfill missing Subordinate rows from org hierarchy (matches Overview)",
+            value=bool(st.session_state.get("tab2_auto_backfill_subordinates", True)),
+            key="tab2_widget_auto_backfill_subordinates",
+            on_change=_sync_reconcile_options_from_widgets,
+            help=(
+                "Derives missing Subordinate rows from Supervisor relationships and user_supervisor_id "
+                "so Data Processing matches Overview's Relationship Unique Rows."
+            ),
+        )
 
     if st.button("Run Validation & Reconciliation", key="tab2_run_reconcile_btn", type="primary"):
         assert_admin_role(role, "run validation and reconciliation")
         try:
             inc_unret = bool(st.session_state.get("tab2_include_unreturned", False))
             inc_conf = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
+            auto_sub = bool(st.session_state.get("tab2_auto_backfill_subordinates", True))
             acc_working_ids = _resolve_accounting_working_ids()
             result = run_formalize_validation_and_reconciliation(
                 df_collected=df_coll,
@@ -873,6 +889,7 @@ def _render_step_2_validate_reconcile(role: str | None) -> None:
                 df_standardized_users=df_u,
                 include_unreturned=inc_unret,
                 include_conflicted_baseline=inc_conf,
+                auto_backfill_subordinates=auto_sub,
                 accounting_working_ids=acc_working_ids,
             )
             st.session_state["tab2_validation_reconcile"] = result
@@ -1340,6 +1357,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                     st.session_state["tab2_df_master"] = df_m_new
                     inc_u = bool(st.session_state.get("tab2_include_unreturned", False))
                     inc_c = bool(st.session_state.get("tab2_include_conflicted_baseline", False))
+                    auto_sub = bool(st.session_state.get("tab2_auto_backfill_subordinates", True))
                     acc_working_ids = _resolve_accounting_working_ids()
                     st.session_state["tab2_validation_reconcile"] = run_formalize_validation_and_reconciliation(
                         df_collected=df_collected,
@@ -1347,6 +1365,7 @@ def _render_step_3_resolution_tools(role: str | None, val_rec: dict) -> None:
                         df_standardized_users=df_u_curr2,
                         include_unreturned=inc_u,
                         include_conflicted_baseline=inc_c,
+                        auto_backfill_subordinates=auto_sub,
                         accounting_working_ids=acc_working_ids,
                     )
                     st.session_state["tab2_reconcile_input_hash"] = compute_reconcile_input_hash(
