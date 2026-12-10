@@ -116,8 +116,16 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
     with tab_acc:
         _render_accounting_verification_panel(role, admin)
 
-    # Explicit User Review & Confirmation Gate before Configurable Export
+    # Re-evaluate workflow state after Step 2/3 interactions in this run so Sign-Off and Next buttons reflect fresh validation results
+    workflow = compute_workflow_stage_statuses(st.session_state)
+    stage_info = workflow["stages"]["Data Processing"]
+    val_rec_live = st.session_state.get("tab2_validation_reconcile") or st.session_state.get("tab2_val_rec")
     current_r_hash = str(st.session_state.get("tab2_reconcile_input_hash") or "")
+    is_confirmed_live = (
+        bool(st.session_state.get("tab2_review_confirmed", False))
+        and bool(current_r_hash)
+        and str(st.session_state.get("tab2_review_confirmed_hash") or "") == current_r_hash
+    )
     processing_completed = (
         stage_info["status"] == "Completed"
         and bool(workflow.get("reconcile_fresh"))
