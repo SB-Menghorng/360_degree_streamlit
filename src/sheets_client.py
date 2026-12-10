@@ -4625,6 +4625,7 @@ def repair_name_issue_cells(
     retry_forever: bool = False,
     initial_wait: float = 5.0,
     max_wait: float = 65.0,
+    progress_callback=None,
 ) -> dict:
     """Safely update broken, blank, or mismatched name cells via values:batchUpdate with fingerprint check."""
     sid = str(spreadsheet_id).strip()
@@ -4650,6 +4651,11 @@ def repair_name_issue_cells(
     if not clean_updates:
         raise ValueError("At least one valid non-blank, non-broken name update is required.")
 
+    def _emit(msg: str) -> None:
+        if callable(progress_callback):
+            progress_callback(msg)
+
+    _emit(f"Verifying live sheet state for {len(clean_updates)} selected cell(s)...")
     current = find_name_issue_cells(
         gc=gc,
         spreadsheet_id=sid,
@@ -4748,6 +4754,7 @@ def repair_name_issue_cells(
     def _apply_entries(entries: list[dict], allow_col_split: bool = True) -> None:
         if not entries:
             return
+        _emit(f"Writing batch of {len(entries)} cell(s) to Google Sheets...")
         try:
             resp = call_with_429_retry(
                 gc.http_client.request,
@@ -4762,14 +4769,17 @@ def repair_name_issue_cells(
             )
             resp.raise_for_status()
             updated_cells.extend(e["range"] for e in entries)
+            _emit(f"Updated {len(entries)} cell(s) successfully.")
         except gspread.exceptions.APIError as err:
             if not _is_protected_cell_error(err):
                 raise
             if len(entries) == 1:
                 protected_blocked_cells.append(entries[0]["range"])
+                _emit(f"Skipped protected cell {entries[0]['range']}.")
                 return
             # Check protectedRanges metadata once (1 read) to skip entire protected columns/ranges instantly
             if not protected_cache:
+                _emit("Protected cell detected; reading sheet protectedRanges metadata...")
                 protected_cache.append(_load_protected_ranges_by_tab())
             pr_map = protected_cache[0]
             if pr_map:
@@ -4777,6 +4787,10 @@ def repair_name_issue_cells(
                 blocked = [e["range"] for e in entries if _is_cell_in_protected_ranges(e["range"], pr_map)]
                 if blocked:
                     protected_blocked_cells.extend(blocked)
+                    _emit(
+                        f"Identified {len(blocked)} protected cell(s) via protectedRanges; "
+                        f"{len(editable)} editable cell(s) remaining."
+                    )
                     if editable:
                         _apply_entries(editable, allow_col_split=True)
                     return
@@ -4785,10 +4799,12 @@ def repair_name_issue_cells(
                 for e in entries:
                     grouped.setdefault(_cell_group_key(e["range"]), []).append(e)
                 if len(grouped) > 1:
+                    _emit(f"Splitting {len(entries)} cell(s) across {len(grouped)} column group(s)...")
                     for grp_entries in grouped.values():
                         _apply_entries(grp_entries, allow_col_split=False)
                     return
             mid = len(entries) // 2
+            _emit(f"Bisecting {len(entries)} cell(s) to isolate protected cells...")
             _apply_entries(entries[:mid], allow_col_split=False)
             _apply_entries(entries[mid:], allow_col_split=False)
 

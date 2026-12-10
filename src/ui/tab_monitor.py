@@ -666,6 +666,7 @@ def execute_name_issues_resolution(
     expected_names_by_id=None,
     spreadsheet_id="",
     gc=None,
+    progress_callback=None,
 ) -> dict:
     return _qa_svc.execute_name_issues_resolution(
         role,
@@ -679,6 +680,7 @@ def execute_name_issues_resolution(
         gc=gc,
         client_fn=lambda: get_authenticated_gspread_client(),
         rescan_fn=rescan_single_team_into_snapshot,
+        progress_callback=progress_callback,
     )
 
 
@@ -4566,7 +4568,10 @@ def _render_name_issues_resolution_panel(
             key="name_issues_apply_btn",
         ):
             try:
-                with st.spinner(f"Updating {len(selected_updates)} name cell(s) in '{target_team}'..."):
+                with st.status(
+                    f"Updating {len(selected_updates)} name cell(s) in '{target_team}'...",
+                    expanded=True,
+                ) as status_box:
                     outcome = execute_name_issues_resolution(
                         role=role,
                         snapshot=snapshot,
@@ -4575,6 +4580,11 @@ def _render_name_issues_resolution_panel(
                         expected_fingerprint=preview["fingerprint"],
                         employee_id=filter_emp,
                         spreadsheet_id=preview["spreadsheet_id"],
+                        progress_callback=status_box.write,
+                    )
+                    status_box.update(
+                        label=f"Finished '{target_team}' name update.",
+                        state="complete",
                     )
             except Exception as error:
                 st.session_state["name_issues_error"] = f"Update failed ({type(error).__name__}): {error}"

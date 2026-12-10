@@ -1075,6 +1075,7 @@ def execute_name_issues_resolution(
     *,
     client_fn: Callable[[], Any] | None = None,
     rescan_fn: Callable[..., dict] | None = None,
+    progress_callback: Callable[[str], None] | None = None,
 ) -> dict:
     """Execute Admin-authorized batch name repair and single-team snapshot refresh."""
     resolved_sid, client = _prepare_action(
@@ -1088,7 +1089,18 @@ def execute_name_issues_resolution(
         expected_fingerprint=expected_fingerprint,
         expected_names_by_id=resolved_names,
         employee_id=employee_id,
+        progress_callback=progress_callback,
     )
+    if int(update_result.get("updated_count", 0) or 0) == 0 and int(
+        update_result.get("protected_blocked_count", 0) or 0
+    ) > 0:
+        return {
+            "status": "blocked_by_protection",
+            "update": update_result,
+            "snapshot": snapshot,
+        }
+    if callable(progress_callback):
+        progress_callback(f"Re-scanning '{str(team_name).strip()}' snapshot...")
     return _refresh_after_mutation(
         snapshot=snapshot,
         team_name=team_name,
