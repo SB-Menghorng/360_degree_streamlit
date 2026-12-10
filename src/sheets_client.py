@@ -4683,6 +4683,68 @@ def repair_name_issue_cells(
         col_letters = "".join(ch for ch in coord if ch.isalpha())
         return f"{tab_part}!{col_letters}"
 
+    def _parse_cell_coords(cell_ref: str) -> tuple[str, int, int] | None:
+        if "!" not in cell_ref:
+            return None
+        tab_part, coord = cell_ref.split("!", 1)
+        tab_name = tab_part.strip("'")
+        col_letters = "".join(ch for ch in coord if ch.isalpha()).upper()
+        row_digits = "".join(ch for ch in coord if ch.isdigit())
+        if not col_letters or not row_digits:
+            return None
+        col_idx = 0
+        for ch in col_letters:
+            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+        return tab_name, int(row_digits) - 1, col_idx - 1
+
+    def _load_protected_ranges_by_tab() -> dict[str, list[dict]] | None:
+        try:
+            meta_resp = call_with_429_retry(
+                gc.http_client.request,
+                "get",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}"
+                "?fields=sheets(properties(sheetId,title),protectedRanges(range,warningOnly))",
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"read protectedRanges ({sid})",
+            )
+            meta_resp.raise_for_status()
+            by_tab: dict[str, list[dict]] = {}
+            for sh in meta_resp.json().get("sheets", []):
+                title = str((sh.get("properties") or {}).get("title", ""))
+                if not title:
+                    continue
+                ranges = [
+                    pr.get("range") or {}
+                    for pr in (sh.get("protectedRanges") or [])
+                    if not bool(pr.get("warningOnly", False))
+                ]
+                if ranges:
+                    by_tab[title] = ranges
+            return by_tab
+        except Exception:
+            return None
+
+    def _is_cell_in_protected_ranges(cell_ref: str, by_tab: dict[str, list[dict]]) -> bool:
+        parsed = _parse_cell_coords(cell_ref)
+        if parsed is None:
+            return False
+        tab_name, r_idx, c_idx = parsed
+        for rng in by_tab.get(tab_name, []):
+            sr = rng.get("startRowIndex")
+            er = rng.get("endRowIndex")
+            sc = rng.get("startColumnIndex")
+            ec = rng.get("endColumnIndex")
+            row_ok = (sr is None or r_idx >= int(sr)) and (er is None or r_idx < int(er))
+            col_ok = (sc is None or c_idx >= int(sc)) and (ec is None or c_idx < int(ec))
+            if row_ok and col_ok:
+                return True
+        return False
+
+    protected_cache: list[dict[str, list[dict]] | None] = []
+
     def _apply_entries(entries: list[dict], allow_col_split: bool = True) -> None:
         if not entries:
             return
@@ -4706,6 +4768,18 @@ def repair_name_issue_cells(
             if len(entries) == 1:
                 protected_blocked_cells.append(entries[0]["range"])
                 return
+            # Check protectedRanges metadata once (1 read) to skip entire protected columns/ranges instantly
+            if not protected_cache:
+                protected_cache.append(_load_protected_ranges_by_tab())
+            pr_map = protected_cache[0]
+            if pr_map:
+                editable = [e for e in entries if not _is_cell_in_protected_ranges(e["range"], pr_map)]
+                blocked = [e["range"] for e in entries if _is_cell_in_protected_ranges(e["range"], pr_map)]
+                if blocked:
+                    protected_blocked_cells.extend(blocked)
+                    if editable:
+                        _apply_entries(editable, allow_col_split=True)
+                    return
             if allow_col_split:
                 grouped: dict[str, list[dict]] = {}
                 for e in entries:

@@ -282,6 +282,57 @@ class TestNameIssuesQuickAction(unittest.TestCase):
         ]
         self.assertLess(len(post_calls), 25)
 
+    def test_protected_ranges_metadata_skips_protected_column_in_two_writes(self):
+        me_rows = [["employee_user_id", "employee_name", "evaluator_user_id", "evaluator_name", "relationship_type", "status", "year"]]
+        protected = set()
+        for idx in range(2, 22):
+            me_rows.append(["G4A-092", "Wrong Emp", "P1", "Wrong Eval", "Peer", "ACTIVE", "2026"])
+            protected.add(f"'master_evaluations'!B{idx}")
+        backend = _FakeNameSheetsBackend(
+            [["user_id", "user_eng_name", "user_supervisor_id"], ["G4A-092", "THAN BORAMAN", "S1"]],
+            me_rows,
+            protected_cells=protected,
+        )
+        orig_side_effect = backend.http_client.request.side_effect
+
+        def _with_protected_ranges(method: str, url: str, **kwargs):
+            if method.lower() == "get" and "protectedRanges" in url:
+                return _FakeResponse(
+                    200,
+                    {
+                        "sheets": [
+                            {
+                                "properties": {"sheetId": 1, "title": "master_evaluations"},
+                                "protectedRanges": [
+                                    {"range": {"startColumnIndex": 1, "endColumnIndex": 2}, "warningOnly": False}
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return orig_side_effect(method, url, **kwargs)
+
+        backend.http_client.request.side_effect = _with_protected_ranges
+        names = {"G4A-092": "THAN BORAMAN", "P1": "SIN CHHEKO"}
+        preview = find_name_issue_cells(backend, "sid_pr_test", expected_names_by_id=names)
+        updates = [{"cell_a1": r["cell_a1"], "new_value": r["expected_value"]} for r in preview["rows"]]
+
+        res = repair_name_issue_cells(
+            backend,
+            "sid_pr_test",
+            updates=updates,
+            expected_fingerprint=preview["fingerprint"],
+            expected_names_by_id=names,
+        )
+        self.assertEqual(res["updated_count"], 20)
+        self.assertEqual(res["protected_blocked_count"], 20)
+        post_calls = [
+            c for c in backend.http_client.request.call_args_list
+            if c.args[0].lower() == "post"
+        ]
+        # Only 2 POSTs total: 1st failed batch + 1 batch for all 20 editable cells!
+        self.assertEqual(len(post_calls), 2)
+
 
 class _FakePairSheetsBackend:
     """In-memory fake Sheets HTTP client for DUPLICATE_EVALUATOR_PAIR preview, delete/clear, and Peer update."""
