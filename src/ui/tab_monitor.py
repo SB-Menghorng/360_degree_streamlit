@@ -30,6 +30,7 @@ from src.monitoring_dashboard import (
     run_live_monitoring_scan,
 )
 from src.sheets_client import (
+    find_duplicate_roster_name_rows,
     find_duplicate_team_member_rows,
     find_missing_evaluation_year_rows,
     get_authenticated_gspread_client,
@@ -389,6 +390,34 @@ def execute_duplicate_roster_resolution(
         spreadsheet_id, gc=gc,
         client_fn=lambda: get_authenticated_gspread_client(),
         rescan_fn=rescan_single_team_into_snapshot,
+    )
+
+
+def load_duplicate_roster_name_preview(
+    role, snapshot, team_name, target_name="", employee_ids=None, spreadsheet_id="", gc=None
+) -> dict:
+    return _qa_svc.load_duplicate_roster_name_preview(
+        role, snapshot, team_name, target_name=target_name, employee_ids=employee_ids,
+        spreadsheet_id=spreadsheet_id, gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        finder_fn=find_duplicate_roster_name_rows,
+    )
+
+
+def execute_duplicate_roster_name_resolution(
+    role, snapshot, team_name, delete_row_numbers, expected_fingerprint,
+    also_delete_me_rows=False, target_name="", employee_ids=None, spreadsheet_id="", gc=None,
+    rescan_fn=None,
+) -> dict:
+    return _qa_svc.execute_duplicate_roster_name_resolution(
+        role, snapshot, team_name, delete_row_numbers, expected_fingerprint,
+        also_delete_me_rows=also_delete_me_rows,
+        target_name=target_name,
+        employee_ids=employee_ids,
+        spreadsheet_id=spreadsheet_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        rescan_fn=rescan_fn or rescan_single_team_into_snapshot,
     )
 
 
@@ -1233,6 +1262,17 @@ def _render_detail_panel_fragment(
                             role=role,
                             snapshot=snapshot,
                             dup_issues=dup_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    dup_name_issues = filtered_issues[
+                        filtered_issues["Issue Type"].astype(str).str.strip() == "DUPLICATE_ROSTER_NAME"
+                    ]
+                    if not dup_name_issues.empty:
+                        _render_duplicate_roster_name_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            dup_name_issues=dup_name_issues,
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
@@ -2333,6 +2373,188 @@ def _render_duplicate_resolution_panel(
                     "Run a live scan or Refresh Data to update the dashboard."
                 )
                 st.session_state.pop("last_dup_resolution_feedback", None)
+                st.rerun()
+
+
+def _parse_dup_name_actual_value(actual_val: str, fallback_emp: str) -> tuple[str, list[str]]:
+    """Parse 'HEM KANHA (G4B-1069, G4A-179)' into ('HEM KANHA', ['G4B-1069', 'G4A-179'])."""
+    raw = str(actual_val or "").strip()
+    if "(" in raw and raw.endswith(")"):
+        name_part, ids_part = raw.rsplit("(", 1)
+        ids = [s.strip() for s in ids_part[:-1].split(",") if s.strip()]
+        return name_part.strip(), ids or ([fallback_emp] if fallback_emp else [])
+    return raw, ([fallback_emp] if fallback_emp else [])
+
+
+def _render_duplicate_roster_name_panel(
+    role: str,
+    snapshot: dict,
+    dup_name_issues: pd.DataFrame,
+    selected_sid: str,
+    cache_clear_cb: Callable[[], None],
+) -> None:
+    """Admin-only quick resolution panel for DUPLICATE_ROSTER_NAME issues."""
+    options: list[tuple[str, str, list[str]]] = []
+    for r in dup_name_issues.to_dict("records"):
+        team = str(r.get("Team", "")).strip()
+        emp = str(r.get("Employee ID", "")).strip()
+        if not team:
+            continue
+        disp_name, emp_ids = _parse_dup_name_actual_value(str(r.get("Actual Value", "")), emp)
+        if disp_name or emp_ids:
+            options.append((team, disp_name, emp_ids))
+    if not options:
+        return
+
+    with st.expander(f"Quick Action: Resolve Duplicate Roster Name ({len(options)})", expanded=(len(options) == 1)):
+        labels = [f"{team} — {name or emp_ids[0]} ({', '.join(emp_ids)})" for team, name, emp_ids in options]
+        selected_label = st.selectbox(
+            "Duplicate Roster Name Issue to Resolve",
+            options=labels,
+            index=0,
+            key="dup_roster_name_issue_select",
+        )
+        sel_idx = labels.index(selected_label)
+        target_team, target_name, target_ids = options[sel_idx]
+        target_key = (
+            target_team,
+            target_name,
+            tuple(target_ids),
+            str(selected_sid or "").strip(),
+            str(snapshot.get("run_id", "")),
+        )
+
+        prev_state = st.session_state.get("dup_roster_name_preview_state")
+        if prev_state and prev_state.get("target_key") != target_key:
+            st.session_state.pop("dup_roster_name_preview_state", None)
+            prev_state = None
+
+        if st.button("Load Matching Name Rows", key="dup_roster_name_load_btn"):
+            try:
+                with st.spinner(f"Loading matching rows for '{target_name}' in '{target_team}'..."):
+                    loaded = load_duplicate_roster_name_preview(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        target_name=target_name,
+                        employee_ids=target_ids,
+                        spreadsheet_id=selected_sid,
+                    )
+                st.session_state["dup_roster_name_preview_state"] = {
+                    "target_key": target_key,
+                    "spreadsheet_id": loaded["spreadsheet_id"],
+                    "preview": loaded["preview"],
+                }
+                prev_state = st.session_state["dup_roster_name_preview_state"]
+            except Exception as error:
+                st.session_state.pop("dup_roster_name_preview_state", None)
+                _render_quick_action_error(
+                    f"Preview failed ({type(error).__name__}): {error}",
+                    snapshot,
+                    target_team,
+                    selected_sid,
+                )
+                return
+
+        if prev_state is None:
+            st.caption("Click 'Load Matching Name Rows' to inspect the live `team_member` rows sharing this name.")
+            return
+
+        preview = prev_state["preview"]
+        rows = preview.get("rows", [])
+        if len(rows) < 2:
+            st.info(f"'{target_name}' currently has {len(rows)} matching row(s) in `team_member`; no duplicate deletion needed.")
+            return
+
+        preview_df = pd.DataFrame([
+            {
+                "Sheet Row": r["sheet_row_number"],
+                "user_id": r.get("user_id", ""),
+                "user_kh_name": r.get("user_kh_name", ""),
+                "user_eng_name": r.get("user_eng_name", ""),
+                "user_supervisor_id": r.get("user_supervisor_id", ""),
+                "role": r.get("role", ""),
+                "status": r.get("status", ""),
+                "Eval Rows": r.get("me_row_count", 0),
+            }
+            for r in rows
+        ])
+        st.dataframe(preview_df, width="stretch", hide_index=True)
+
+        row_choices = [int(r["sheet_row_number"]) for r in rows]
+        keep_row = st.radio(
+            "Select Canonical Row to Keep",
+            options=row_choices,
+            format_func=lambda rn: (
+                f"Row {rn} — "
+                + next(
+                    (
+                        f"{r.get('user_id', '')} | {r.get('user_eng_name', '') or r.get('user_kh_name', '')} "
+                        f"({r.get('status', '')}, Eval Rows={r.get('me_row_count', 0)})"
+                        for r in rows
+                        if int(r["sheet_row_number"]) == rn
+                    ),
+                    "",
+                )
+            ),
+            key="dup_roster_name_keep_radio",
+        )
+        delete_rows = [rn for rn in row_choices if rn != keep_row]
+        also_delete_me = st.checkbox(
+            "Also remove deleted ID(s) from `master_evaluations`",
+            value=True,
+            key=f"dup_roster_name_also_me_{preview['fingerprint'][:8]}",
+        )
+        confirmed = st.checkbox(
+            f"I confirm deleting `team_member` row(s) {delete_rows} for '{target_name}' in '{target_team}'.",
+            key=f"dup_roster_name_confirm_{preview['fingerprint'][:8]}",
+        )
+
+        if st.button(
+            "Delete Duplicate Name Row(s) & Refresh Team",
+            type="primary",
+            disabled=not confirmed,
+            key="dup_roster_name_delete_btn",
+        ):
+            try:
+                with st.spinner(f"Deleting duplicate-name row(s) in '{target_team}' and refreshing team snapshot..."):
+                    outcome = execute_duplicate_roster_name_resolution(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        delete_row_numbers=delete_rows,
+                        expected_fingerprint=preview["fingerprint"],
+                        also_delete_me_rows=bool(also_delete_me),
+                        target_name=target_name,
+                        employee_ids=target_ids,
+                        spreadsheet_id=prev_state["spreadsheet_id"],
+                    )
+            except Exception as error:
+                _render_quick_action_error(
+                    f"Duplicate name deletion failed ({type(error).__name__}): {error}",
+                    snapshot,
+                    target_team,
+                    prev_state["spreadsheet_id"],
+                )
+                return
+
+            st.session_state.pop("dup_roster_name_preview_state", None)
+            del_info = outcome["deletion"]
+            if outcome["status"] == "resolved":
+                st.session_state["last_dup_resolution_feedback"] = (
+                    f"Resolved duplicate name `{target_name}` in `{target_team}`: kept row {keep_row}, "
+                    f"deleted `team_member` row(s) {del_info['deleted_row_numbers']} "
+                    f"(IDs: {del_info['deleted_user_ids']}, `master_evaluations` rows deleted: {len(del_info.get('me_deleted_row_numbers') or [])}), "
+                    "and refreshed team snapshot."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+                st.rerun()
+            else:
+                st.session_state["last_dup_resolution_warning"] = (
+                    f"Deleted row(s) {del_info['deleted_row_numbers']} for `{target_name}` in Google Sheets, "
+                    f"but snapshot refresh had an issue: {outcome['refresh_error']}"
+                )
                 st.rerun()
 
 

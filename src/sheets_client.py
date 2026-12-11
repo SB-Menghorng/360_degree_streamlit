@@ -5215,3 +5215,374 @@ def change_duplicate_evaluator_pair_to_peer(
     }
 
 
+def _parse_duplicate_name_and_ids(
+    target_name: str = "",
+    employee_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> tuple[str, list[str]]:
+    norm_name = normalize_person_name(target_name)
+    norm_ids: list[str] = []
+    seen: set[str] = set()
+    for raw in employee_ids or []:
+        nid = _normalize_roster_user_id(raw)
+        if nid and nid not in seen:
+            seen.add(nid)
+            norm_ids.append(nid)
+    return norm_name, norm_ids
+
+
+def find_duplicate_roster_name_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    target_name: str = "",
+    employee_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    tab_name: str = "team_member",
+    master_evaluations_tab: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Retrieve team_member rows sharing a roster display name (and/or IDs) with preview fingerprint."""
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+
+    norm_target_name, target_ids = _parse_duplicate_name_and_ids(target_name, employee_ids)
+    target_id_set = set(target_ids)
+    if not norm_target_name and not target_id_set:
+        raise ValueError("Provide target_name or employee_ids to inspect DUPLICATE_ROSTER_NAME.")
+
+    tm_resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/'{tab_name}'!A:ZZ",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"read '{tab_name}' for duplicate roster name preview ({sid})",
+    )
+    tm_resp.raise_for_status()
+    tm_values = tm_resp.json().get("values", [])
+
+    header_idx, headers = _detect_team_member_header(
+        tm_values,
+        max_header_scan_rows=max_header_scan_rows,
+    )
+    user_id_col = headers.index("user_id")
+    max_len = len(headers)
+
+    # Read master_evaluations counts per user_id (best-effort) so Admin sees which ID is active
+    me_counts: dict[str, int] = {}
+    try:
+        me_resp = call_with_429_retry(
+            gc.http_client.request,
+            "get",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/'{master_evaluations_tab}'!A:ZZ",
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"read '{master_evaluations_tab}' counts for duplicate roster name ({sid})",
+        )
+        me_resp.raise_for_status()
+        me_values = me_resp.json().get("values", [])
+        if me_values:
+            me_hdr_idx, me_headers = _detect_worksheet_header(
+                me_values,
+                required_headers=("employee_user_id", "evaluator_user_id"),
+                max_header_scan_rows=max_header_scan_rows,
+                tab_label=master_evaluations_tab,
+            )
+            emp_col = me_headers.index("employee_user_id")
+            ev_col = me_headers.index("evaluator_user_id")
+            for raw_me in me_values[me_hdr_idx + 1 :]:
+                e1 = _normalize_roster_user_id(raw_me[emp_col] if emp_col < len(raw_me) else "")
+                e2 = _normalize_roster_user_id(raw_me[ev_col] if ev_col < len(raw_me) else "")
+                if e1:
+                    me_counts[e1] = me_counts.get(e1, 0) + 1
+                if e2 and e2 != e1:
+                    me_counts[e2] = me_counts.get(e2, 0) + 1
+    except Exception:
+        me_counts = {}
+
+    matching_rows: list[dict] = []
+    for offset, raw_row in enumerate(tm_values[header_idx + 1 :]):
+        padded = (list(raw_row) + [""] * (max_len - len(raw_row)))[:max_len]
+        raw_uid = str(padded[user_id_col]).strip()
+        if not raw_uid:
+            continue
+        norm_uid = _normalize_roster_user_id(raw_uid)
+        row_map = {
+            headers[idx]: ("" if padded[idx] is None else str(padded[idx]).strip())
+            for idx in range(max_len)
+            if headers[idx]
+        }
+        eng_name = normalize_person_name(row_map.get("user_eng_name", ""))
+        kh_name = normalize_person_name(row_map.get("user_kh_name", ""))
+        matched_by_id = norm_uid in target_id_set
+        matched_by_name = bool(norm_target_name) and (
+            eng_name == norm_target_name or kh_name == norm_target_name
+        )
+        if not (matched_by_id or matched_by_name):
+            continue
+
+        record: dict[str, object] = {
+            "sheet_row_number": header_idx + 2 + offset,
+            "me_row_count": me_counts.get(norm_uid, 0),
+        }
+        for field in _ROSTER_PREVIEW_FIELDS:
+            record[field] = row_map.get(field, "")
+        record["raw_values"] = [
+            "" if cell is None else str(cell).strip() for cell in padded
+        ]
+        matching_rows.append(record)
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "target_name": norm_target_name,
+        "employee_ids": target_ids,
+        "header_row_number": header_idx + 1,
+        "headers": headers,
+        "rows": matching_rows,
+        "match_count": len(matching_rows),
+        "fingerprint": compute_roster_preview_fingerprint(matching_rows),
+    }
+
+
+def delete_duplicate_roster_name_rows(
+    gc: gspread.Client,
+    spreadsheet_id: str,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    also_delete_me_rows: bool = False,
+    target_name: str = "",
+    employee_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    tab_name: str = "team_member",
+    master_evaluations_tab: str = "master_evaluations",
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+) -> dict:
+    """Delete selected DUPLICATE_ROSTER_NAME rows from team_member (and optionally master_evaluations)."""
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("spreadsheet_id must be non-empty.")
+    _assert_not_protected_system_spreadsheet(sid)
+
+    if not str(expected_fingerprint or "").strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    sorted_delete_rows = sorted({int(rn) for rn in delete_row_numbers}, reverse=True)
+    if not sorted_delete_rows:
+        raise ValueError("delete_row_numbers must contain at least one row number.")
+
+    current_preview = find_duplicate_roster_name_rows(
+        gc=gc,
+        spreadsheet_id=sid,
+        target_name=target_name,
+        employee_ids=employee_ids,
+        tab_name=tab_name,
+        master_evaluations_tab=master_evaluations_tab,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+    )
+    if current_preview["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: team_member changed since preview was loaded. "
+            "Reload the preview before deleting."
+        )
+
+    rows_by_num = {int(r["sheet_row_number"]): r for r in current_preview["rows"]}
+    missing = [rn for rn in sorted_delete_rows if rn not in rows_by_num]
+    if missing:
+        raise ValueError(f"Row(s) {missing} are not part of the current duplicate-name preview.")
+    if len(sorted_delete_rows) >= len(rows_by_num):
+        raise ValueError("At least one row must be kept; cannot delete all matching rows.")
+
+    deleted_user_ids = [
+        _normalize_roster_user_id(rows_by_num[rn].get("user_id", ""))
+        for rn in sorted_delete_rows
+        if _normalize_roster_user_id(rows_by_num[rn].get("user_id", ""))
+    ]
+
+    meta_resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}?fields=sheets.properties",
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        context=f"get sheet metadata for '{tab_name}' ({sid})",
+    )
+    meta_resp.raise_for_status()
+    sheet_id_by_title = {
+        str(s.get("properties", {}).get("title", "")).strip(): s.get("properties", {}).get("sheetId")
+        for s in meta_resp.json().get("sheets", [])
+    }
+    if tab_name not in sheet_id_by_title or sheet_id_by_title[tab_name] is None:
+        raise RuntimeError(f"Worksheet '{tab_name}' not found in spreadsheet '{sid}'.")
+
+    tm_sheet_id = int(sheet_id_by_title[tab_name])
+    tm_reqs = [
+        {
+            "deleteDimension": {
+                "range": {
+                    "sheetId": tm_sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": rn - 1,
+                    "endIndex": rn,
+                }
+            }
+        }
+        for rn in sorted_delete_rows
+    ]
+    resolution_method = "delete_dimension"
+    try:
+        del_resp = call_with_429_retry(
+            gc.http_client.request,
+            "post",
+            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate",
+            json={"requests": tm_reqs},
+            max_retries=max_retries,
+            retry_forever=retry_forever,
+            initial_wait=initial_wait,
+            max_wait=max_wait,
+            context=f"delete duplicate-name rows {sorted_delete_rows} in '{tab_name}' ({sid})",
+        )
+        del_resp.raise_for_status()
+    except Exception as del_error:
+        if not _is_protected_cell_error(del_error):
+            raise
+        user_id_col_letter = _col_index_to_letter(current_preview["headers"].index("user_id"))
+        clear_ranges = [f"'{tab_name}'!{user_id_col_letter}{rn}" for rn in sorted_delete_rows]
+        try:
+            clear_resp = call_with_429_retry(
+                gc.http_client.request,
+                "post",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchClear",
+                json={"ranges": clear_ranges},
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"clear duplicate-name user_id cells {clear_ranges} ({sid})",
+            )
+            clear_resp.raise_for_status()
+            resolution_method = "clear_user_id"
+        except Exception as clear_error:
+            if _is_protected_cell_error(clear_error):
+                raise RuntimeError(
+                    f"Cannot remove duplicate-name row(s) {sorted_delete_rows} in '{tab_name}': "
+                    f"both row deletion and clearing {clear_ranges} are blocked by Google Sheets protection."
+                ) from clear_error
+            raise
+
+    me_deleted_rows: list[int] = []
+    if also_delete_me_rows and deleted_user_ids:
+        kept_ids = {
+            _normalize_roster_user_id(r.get("user_id", ""))
+            for rn, r in rows_by_num.items()
+            if rn not in sorted_delete_rows
+        }
+        ids_to_purge = set(deleted_user_ids) - kept_ids
+        if ids_to_purge:
+            me_resp = call_with_429_retry(
+                gc.http_client.request,
+                "get",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/'{master_evaluations_tab}'!A:ZZ",
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"read '{master_evaluations_tab}' for duplicate-name cleanup ({sid})",
+            )
+            me_resp.raise_for_status()
+            me_values = me_resp.json().get("values", [])
+            if me_values:
+                me_hdr_idx, me_headers = _detect_worksheet_header(
+                    me_values,
+                    required_headers=("employee_user_id", "evaluator_user_id"),
+                    max_header_scan_rows=max_header_scan_rows,
+                    tab_label=master_evaluations_tab,
+                )
+                emp_col = me_headers.index("employee_user_id")
+                ev_col = me_headers.index("evaluator_user_id")
+                me_del_nums = sorted(
+                    [
+                        me_hdr_idx + 2 + off
+                        for off, raw_me in enumerate(me_values[me_hdr_idx + 1 :])
+                        if _normalize_roster_user_id(raw_me[emp_col] if emp_col < len(raw_me) else "") in ids_to_purge
+                        or _normalize_roster_user_id(raw_me[ev_col] if ev_col < len(raw_me) else "") in ids_to_purge
+                    ],
+                    reverse=True,
+                )
+                if me_del_nums and master_evaluations_tab in sheet_id_by_title and sheet_id_by_title[master_evaluations_tab] is not None:
+                    me_sid_int = int(sheet_id_by_title[master_evaluations_tab])
+                    me_reqs = [
+                        {
+                            "deleteDimension": {
+                                "range": {
+                                    "sheetId": me_sid_int,
+                                    "dimension": "ROWS",
+                                    "startIndex": rn - 1,
+                                    "endIndex": rn,
+                                }
+                            }
+                        }
+                        for rn in me_del_nums
+                    ]
+                    try:
+                        me_del_resp = call_with_429_retry(
+                            gc.http_client.request,
+                            "post",
+                            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}:batchUpdate",
+                            json={"requests": me_reqs},
+                            max_retries=max_retries,
+                            retry_forever=retry_forever,
+                            initial_wait=initial_wait,
+                            max_wait=max_wait,
+                            context=f"delete {len(me_del_nums)} master_evaluations rows for duplicate-name ({sid})",
+                        )
+                        me_del_resp.raise_for_status()
+                    except Exception as me_err:
+                        if not _is_protected_cell_error(me_err):
+                            raise
+                        emp_l = _col_index_to_letter(emp_col)
+                        ev_l = _col_index_to_letter(ev_col)
+                        me_clears = []
+                        for rn in me_del_nums:
+                            me_clears.append(f"'{master_evaluations_tab}'!{emp_l}{rn}")
+                            me_clears.append(f"'{master_evaluations_tab}'!{ev_l}{rn}")
+                        me_clr_resp = call_with_429_retry(
+                            gc.http_client.request,
+                            "post",
+                            f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchClear",
+                            json={"ranges": me_clears},
+                            max_retries=max_retries,
+                            retry_forever=retry_forever,
+                            initial_wait=initial_wait,
+                            max_wait=max_wait,
+                            context=f"clear master_evaluations key cells for duplicate-name ({sid})",
+                        )
+                        me_clr_resp.raise_for_status()
+                    me_deleted_rows = me_del_nums
+
+    return {
+        "spreadsheet_id": sid,
+        "tab_name": tab_name,
+        "deleted_row_numbers": sorted_delete_rows,
+        "deleted_user_ids": deleted_user_ids,
+        "resolution_method": resolution_method,
+        "me_deleted_row_numbers": me_deleted_rows,
+    }
+
+

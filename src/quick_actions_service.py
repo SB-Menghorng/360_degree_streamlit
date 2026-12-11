@@ -23,6 +23,7 @@ from src.sheets_client import (
     change_duplicate_evaluator_pair_to_peer,
     delete_duplicate_evaluator_pair_rows,
     delete_duplicate_relationship_rows,
+    delete_duplicate_roster_name_rows,
     delete_duplicate_team_member_rows,
     delete_extra_supervisor_rows,
     delete_invalid_evaluator_rows,
@@ -33,6 +34,7 @@ from src.sheets_client import (
     fill_unknown_relationship_type_cells,
     find_duplicate_evaluator_pair_rows,
     find_duplicate_relationship_rows,
+    find_duplicate_roster_name_rows,
     find_duplicate_team_member_rows,
     find_extra_supervisor_rows,
     find_invalid_evaluator_rows,
@@ -1247,6 +1249,72 @@ def execute_duplicate_evaluator_pair_resolution(
         mutation_key="deletion",
         mutation_result=del_result,
         success_status="deleted",
+        failure_prefix="deleted",
+        rescan_fn=rescan_fn,
+    )
+
+
+def load_duplicate_roster_name_preview(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    target_name: str = "",
+    employee_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    finder_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-authorized preview of team_member rows sharing a display name."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Preview Duplicate Roster Name", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    preview = (finder_fn or find_duplicate_roster_name_rows)(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        target_name=target_name,
+        employee_ids=employee_ids,
+    )
+    return {"team_name": str(team_name).strip(), "spreadsheet_id": resolved_sid, "preview": preview}
+
+
+def execute_duplicate_roster_name_resolution(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    delete_row_numbers: list[int] | tuple[int, ...],
+    expected_fingerprint: str,
+    also_delete_me_rows: bool = False,
+    target_name: str = "",
+    employee_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+    spreadsheet_id: str = "",
+    gc=None,
+    *,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Execute Admin-authorized DUPLICATE_ROSTER_NAME deletion and single-team snapshot refresh."""
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Resolve Duplicate Roster Name", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    del_result = delete_duplicate_roster_name_rows(
+        gc=client,
+        spreadsheet_id=resolved_sid,
+        delete_row_numbers=delete_row_numbers,
+        expected_fingerprint=expected_fingerprint,
+        also_delete_me_rows=also_delete_me_rows,
+        target_name=target_name,
+        employee_ids=employee_ids,
+    )
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=team_name,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="deletion",
+        mutation_result=del_result,
+        success_status="resolved",
         failure_prefix="deleted",
         rescan_fn=rescan_fn,
     )
