@@ -4997,7 +4997,7 @@ def find_duplicate_evaluator_pair_rows(
                         r["supervisor_proof"] = (
                             f"Not subordinate (eval sup: {eval_sup})"
                             if eval_sup
-                            else str(r.get("supervisor_proof", ""))
+                            else f"No supervisor_id for {g_eval} in team_member"
                         )
                         r["recommended_delete"] = rel_t == "Subordinate"
             conflict_groups += 1

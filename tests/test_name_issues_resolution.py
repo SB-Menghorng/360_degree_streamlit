@@ -506,6 +506,7 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
             ["EMP-1", "KH", "Emp One", "SUP-0", "Team A"],
             ["EVAL-A", "KH", "Eval A", "SUP-OTHER", "Team A"],  # Not subordinate of EMP-1
             ["EVAL-B", "KH", "Eval B", "EMP-1", "Team A"],      # Proven subordinate of EMP-1
+            ["EVAL-C", "KH", "Eval C", "", "Team A"],           # Blank supervisor_id
         ]
         me_rows = [
             ["employee_user_id", "employee_name", "employee_team", "evaluator_user_id", "evaluator_name", "evaluator_team", "relationship_type", "status", "year", "round"],
@@ -513,6 +514,8 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
             ["EMP-1", "Emp One", "Team A", "EVAL-A", "Eval A", "Team A", "Subordinate", "Active", "2026", "2"],
             ["EMP-1", "Emp One", "Team A", "EVAL-B", "Eval B", "Team A", "Peer", "Active", "2026", "2"],
             ["EMP-1", "Emp One", "Team A", "EVAL-B", "Eval B", "Team A", "Subordinate", "Active", "2026", "2"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-C", "Eval C", "Team A", "Peer", "Active", "2026", "2"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-C", "Eval C", "Team A", "Subordinate", "Active", "2026", "2"],
         ]
         backend = _FakePairSheetsBackend(me_rows, tm_rows)
         prev = find_duplicate_evaluator_pair_rows(backend, "sid_ohs_test")
@@ -520,9 +523,15 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
         # EVAL-A: not subordinate -> Subordinate (row 3) pre-selected for deletion, Peer (row 2) kept
         self.assertFalse(by_row[2]["recommended_delete"])
         self.assertTrue(by_row[3]["recommended_delete"])
+        self.assertEqual(by_row[3]["supervisor_proof"], "Not subordinate (eval sup: SUP-OTHER)")
         # EVAL-B: proven subordinate -> Peer (row 4) pre-selected for deletion, Subordinate (row 5) kept
         self.assertTrue(by_row[4]["recommended_delete"])
         self.assertFalse(by_row[5]["recommended_delete"])
+        self.assertEqual(by_row[5]["supervisor_proof"], "Subordinate match (eval sup: EMP-1)")
+        # EVAL-C: blank evaluator supervisor_id -> shows evaluator ID (not EMP-1's SUP-0) & pre-selects Subordinate
+        self.assertFalse(by_row[6]["recommended_delete"])
+        self.assertTrue(by_row[7]["recommended_delete"])
+        self.assertEqual(by_row[7]["supervisor_proof"], "No supervisor_id for EVAL-C in team_member")
 
 
 if __name__ == "__main__":
