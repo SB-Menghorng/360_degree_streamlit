@@ -20,9 +20,15 @@ import zipfile
 
 import pandas as pd
 
-from src.account_data import load_account_employees, validate_employee_id
+from src.account_data import (
+    load_account_employees,
+    load_account_employees_from_sheet,
+    validate_employee_id,
+)
 from src.config import (
     ACCOUNT_DATA_DIR,
+    ACCOUNT_SPREADSHEET_ID,
+    ACCOUNT_WORKSHEET_NAME,
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
     TEAM_SPREADSHEET_PREFIX,
@@ -31,6 +37,7 @@ from src.core.auth import assert_admin_role
 from src.monitoring_dashboard import (
     SnapshotPersistenceError,
     TeamRescanError,
+    get_dashboard_setting,
     rescan_single_team_into_snapshot,
 )
 from src.registry import load_spreadsheet_registry
@@ -505,6 +512,33 @@ def read_worksheet_df(sh: Any, tab_name: str) -> pd.DataFrame:
     return pd.DataFrame(vals[1:] if len(vals) > 1 else [], columns=vals[0])
 
 
+def load_authoritative_account_info(
+    gc: Any,
+    *,
+    search_dir: Path = ACCOUNT_DATA_DIR,
+    account_spreadsheet_id: str = "",
+    account_worksheet_name: str = "",
+) -> dict[str, Any]:
+    """Load working employee IDs from Google Sheet Account data when configured, else local Excel."""
+    sheet_id = str(
+        account_spreadsheet_id
+        or get_dashboard_setting("ACCOUNT_SPREADSHEET_ID", ACCOUNT_SPREADSHEET_ID)
+        or ""
+    ).strip()
+    ws_name = str(
+        account_worksheet_name
+        or get_dashboard_setting("ACCOUNT_WORKSHEET_NAME", ACCOUNT_WORKSHEET_NAME)
+        or ""
+    ).strip()
+    if sheet_id:
+        return load_account_employees_from_sheet(
+            gc,
+            sheet_id,
+            target_worksheet=ws_name or None,
+        )
+    return load_account_employees(account_dir=search_dir)
+
+
 def preview_team_excel_sync(
     gc: Any,
     *,
@@ -517,6 +551,8 @@ def preview_team_excel_sync(
     excel_glob: str = "*.xlsx",
     search_dir: Path = ACCOUNT_DATA_DIR,
     account_info: dict | None = None,
+    account_spreadsheet_id: str = "",
+    account_worksheet_name: str = "",
     teams_cache: dict[str, dict] | None = None,
     registry: dict[str, dict] | None = None,
     evaluation_year: str = DEFAULT_EVALUATION_YEAR,
@@ -528,7 +564,12 @@ def preview_team_excel_sync(
     column_overrides: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Read an Excel team tab (from path or uploaded bytes) + live Google Sheet, balance supervisors, and build a full sync preview."""
-    acc = account_info or load_account_employees(account_dir=search_dir)
+    acc = account_info or load_authoritative_account_info(
+        gc,
+        search_dir=search_dir,
+        account_spreadsheet_id=account_spreadsheet_id,
+        account_worksheet_name=account_worksheet_name,
+    )
     working_ids: set[str] = set(acc["working_ids"])
 
     if excel_bytes is not None:

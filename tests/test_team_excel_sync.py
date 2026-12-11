@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from urllib.parse import unquote
 import zipfile
 
 from src.config import FINAL_MASTER_SPREADSHEET_ID, REPORT_SPREADSHEET_ID
@@ -182,9 +183,50 @@ class _FakeSpreadsheet:
                         break
 
 
+class _FakeHttpResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeHttpClient:
+    def __init__(self, spreadsheets: dict[str, _FakeSpreadsheet]):
+        self._spreadsheets = spreadsheets
+
+    def request(self, method: str, url: str, **kwargs) -> _FakeHttpResponse:
+        m = re.search(r"/spreadsheets/([^/?]+)", url)
+        sid = m.group(1) if m else ""
+        sp = self._spreadsheets[sid]
+        if "values:batchGet" in url:
+            ranges = kwargs.get("params", {}).get("ranges") or re.findall(r"ranges=([^&]+)", url)
+            value_ranges = []
+            for rng in ranges:
+                decoded = unquote(rng)
+                tab = decoded.split("!")[0].strip("'")
+                ws = sp.worksheet(tab)
+                value_ranges.append({"range": decoded, "values": ws.get_all_values()})
+            return _FakeHttpResponse({"valueRanges": value_ranges})
+        if "/values/" in url:
+            tab = unquote(url.split("/values/")[-1].split("?")[0]).split("!")[0].strip("'")
+            return _FakeHttpResponse({"values": sp.worksheet(tab).get_all_values()})
+        return _FakeHttpResponse({
+            "properties": {"title": sid},
+            "sheets": [
+                {"properties": {"sheetId": ws.id, "title": ws.title}}
+                for ws in sp._tabs.values()
+            ],
+        })
+
+
 class _FakeGspreadClient:
     def __init__(self, spreadsheets: dict[str, _FakeSpreadsheet]):
         self._spreadsheets = spreadsheets
+        self.http_client = _FakeHttpClient(spreadsheets)
 
     def open_by_key(self, sid: str) -> _FakeSpreadsheet:
         return self._spreadsheets[sid]
@@ -461,6 +503,59 @@ class TestTeamExcelSync(unittest.TestCase):
         at_admin = AppTest.from_function(_render_panel, args=("admin",)).run(timeout=15)
         self.assertEqual(len(at_admin.exception), 0)
         self.assertTrue(any("Upload a `.xlsx` file" in info.value for info in at_admin.info))
+
+    def test_preview_uses_google_sheet_account_data_when_local_dir_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "Uploaded.xlsx"
+            _write_synthetic_xlsx(
+                xlsx_path,
+                {
+                    "Team Delta": [
+                        ["Team Delta"],
+                        ["Staff", "1"],
+                        ["No", "ID", "Name", "ID", "Direct Supervisor", "ID", "Team member", "ID", "Colleague"],
+                        ["1", "KFP1-020", "Emp 20", "SUP-20", "Sup Twenty", "#N/A", "", "KFP1-021", "Emp 21"],
+                    ]
+                },
+            )
+            xlsx_bytes = xlsx_path.read_bytes()
+            missing_dir = Path(tmp) / "nonexistent_account_dir"
+
+            ws_acc = _FakeWorksheet(
+                10,
+                "Employee",
+                [
+                    ["Code", "Full Name"],
+                    ["KFP1-020", "Emp 20"],
+                    ["KFP1-021", "Emp 21"],
+                    ["SUP-20", "Sup Twenty"],
+                ],
+            )
+            ws_user = _FakeWorksheet(1, "user", [["user_id", "user_supervisor_id"], ["KFP1-020", ""]])
+            ws_tm = _FakeWorksheet(2, "team_member", [["user_id", "user_supervisor_id"]])
+            ws_me = _FakeWorksheet(3, "master_evaluations", [["employee_user_id", "evaluator_user_id", "relationship_type"]])
+
+            acc_sid = "FAKE_ACCOUNT_SHEET_SID"
+            team_sid = "FAKE_TEAM_DELTA_SID"
+            gc = _FakeGspreadClient({
+                acc_sid: _FakeSpreadsheet(acc_sid, {"Employee": ws_acc}),
+                team_sid: _FakeSpreadsheet(team_sid, {"user": ws_user, "team_member": ws_tm, "master_evaluations": ws_me}),
+            })
+
+            preview = preview_team_excel_sync(
+                gc,
+                excel_sheet_name="Team Delta",
+                target_team_name="Team Delta",
+                target_spreadsheet_id=team_sid,
+                excel_bytes=xlsx_bytes,
+                excel_filename="Uploaded.xlsx",
+                search_dir=missing_dir,
+                account_spreadsheet_id=acc_sid,
+                account_worksheet_name="Employee",
+            )
+            self.assertEqual(preview["excel_member_ids"], ["KFP1-020"])
+            self.assertEqual(preview["excel_sup_by_emp"], {"KFP1-020": "SUP-20"})
+            self.assertIn("Google Sheet:", preview["account_info"]["source_file"])
 
 
 if __name__ == "__main__":
