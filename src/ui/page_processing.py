@@ -219,6 +219,56 @@ def render_processing_page(snapshot: dict | None, role: str | None) -> None:
             st.rerun()
 
 
+def filter_official_verification_df(
+    df_check: pd.DataFrame,
+    *,
+    status_filter: list[str] | None = None,
+    selected_ids: list[str] | None = None,
+    id_query: str = "",
+    selected_names: list[str] | None = None,
+    name_query: str = "",
+) -> pd.DataFrame:
+    """Filter Official Employee Verification DataFrame by status, selected/typed ID, and selected/typed name."""
+    if df_check.empty:
+        return df_check
+
+    mask = pd.Series(True, index=df_check.index)
+    if status_filter and "verification_status" in df_check.columns:
+        mask &= df_check["verification_status"].isin(status_filter)
+
+    if selected_ids and "user_id" in df_check.columns:
+        want_ids = {str(v).strip() for v in selected_ids if str(v).strip()}
+        mask &= df_check["user_id"].astype(str).str.strip().isin(want_ids)
+
+    clean_id_q = str(id_query or "").strip().lower()
+    if clean_id_q and "user_id" in df_check.columns:
+        mask &= df_check["user_id"].astype(str).str.lower().str.contains(clean_id_q, regex=False, na=False)
+
+    roster_col = (
+        df_check["roster_name"].astype(str).str.strip()
+        if "roster_name" in df_check.columns
+        else pd.Series("", index=df_check.index)
+    )
+    acc_col = (
+        df_check["accounting_name"].astype(str).str.strip()
+        if "accounting_name" in df_check.columns
+        else pd.Series("", index=df_check.index)
+    )
+
+    if selected_names:
+        want_names = {str(v).strip().lower() for v in selected_names if str(v).strip()}
+        mask &= roster_col.str.lower().isin(want_names) | acc_col.str.lower().isin(want_names)
+
+    clean_name_q = str(name_query or "").strip().lower()
+    if clean_name_q:
+        mask &= (
+            roster_col.str.lower().str.contains(clean_name_q, regex=False, na=False)
+            | acc_col.str.lower().str.contains(clean_name_q, regex=False, na=False)
+        )
+
+    return df_check[mask]
+
+
 def _render_accounting_verification_panel(role: str | None, admin: bool) -> None:
     df_users = st.session_state.get("tab2_df_users")
     df_collected = st.session_state.get("tab2_df_collected")
@@ -311,17 +361,63 @@ def _render_accounting_verification_panel(role: str | None, admin: bool) -> None
     ])
 
     df_check = acc_res["df_check"]
+    id_options = (
+        sorted({str(v).strip() for v in df_check["user_id"].tolist() if str(v).strip()})
+        if not df_check.empty and "user_id" in df_check.columns
+        else []
+    )
+    name_options_set: set[str] = set()
+    if not df_check.empty:
+        for col_name in ("roster_name", "accounting_name"):
+            if col_name in df_check.columns:
+                name_options_set |= {str(v).strip() for v in df_check[col_name].tolist() if str(v).strip()}
+    name_options = sorted(name_options_set)
+
     status_filter = st.multiselect(
         "Filter Verification Status",
         options=sorted(df_check["verification_status"].unique().tolist()) if not df_check.empty else [],
         default=[],
         key="acc_status_filter",
     )
-    df_view = (
-        df_check[df_check["verification_status"].isin(status_filter)]
-        if status_filter and not df_check.empty
-        else df_check
+    f_col1, f_col2, f_col3, f_col4 = st.columns(4)
+    with f_col1:
+        selected_ids = st.multiselect(
+            "Select User ID(s)",
+            options=id_options,
+            default=[],
+            key="acc_id_select",
+        )
+    with f_col2:
+        id_query = st.text_input(
+            "Type User ID",
+            value="",
+            placeholder="e.g. G4A-119",
+            key="acc_id_search",
+        )
+    with f_col3:
+        selected_names = st.multiselect(
+            "Select Name(s)",
+            options=name_options,
+            default=[],
+            key="acc_name_select",
+        )
+    with f_col4:
+        name_query = st.text_input(
+            "Type Name",
+            value="",
+            placeholder="Search roster or accounting name...",
+            key="acc_name_search",
+        )
+
+    df_view = filter_official_verification_df(
+        df_check,
+        status_filter=status_filter,
+        selected_ids=selected_ids,
+        id_query=id_query,
+        selected_names=selected_names,
+        name_query=name_query,
     )
+    st.caption(f"Showing **{len(df_view)}** of **{len(df_check)}** employee record(s).")
     st.dataframe(df_view, width="stretch", hide_index=True)
 
     # 2. User Preview & 3. User Update

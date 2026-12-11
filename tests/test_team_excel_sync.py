@@ -507,6 +507,38 @@ class TestTeamExcelSync(unittest.TestCase):
         self.assertEqual(len(at_admin.exception), 0)
         self.assertTrue(any("Upload a `.xlsx` file" in info.value for info in at_admin.info))
 
+    def test_official_verification_filter_by_select_and_typed_id_or_name(self):
+        import pandas as pd
+
+        from src.ui.page_processing import filter_official_verification_df
+
+        df = pd.DataFrame([
+            {"user_id": "G4A-119", "roster_name": "HOU SINAT", "accounting_name": "HOU SINAT", "verification_status": "MATCHED"},
+            {"user_id": "G4A-120", "roster_name": "KHORN SEAKYI", "accounting_name": "KHORN SEAKYI", "verification_status": "MATCHED"},
+            {"user_id": "G4B-999", "roster_name": "ALICE ONE", "accounting_name": "ALICE UPDATED", "verification_status": "INCONSISTENT"},
+        ])
+
+        self.assertEqual(
+            filter_official_verification_df(df, selected_ids=["G4A-119"])["user_id"].tolist(),
+            ["G4A-119"],
+        )
+        self.assertEqual(
+            filter_official_verification_df(df, id_query="4b-9")["user_id"].tolist(),
+            ["G4B-999"],
+        )
+        self.assertEqual(
+            filter_official_verification_df(df, selected_names=["ALICE UPDATED"])["user_id"].tolist(),
+            ["G4B-999"],
+        )
+        self.assertEqual(
+            filter_official_verification_df(df, name_query="seak")["user_id"].tolist(),
+            ["G4A-120"],
+        )
+        self.assertEqual(
+            filter_official_verification_df(df, status_filter=["MATCHED"], id_query="G4A-")["user_id"].tolist(),
+            ["G4A-119", "G4A-120"],
+        )
+
     def test_preview_uses_google_sheet_account_data_when_local_dir_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             xlsx_path = Path(tmp) / "Uploaded.xlsx"
