@@ -539,6 +539,82 @@ class TestTeamExcelSync(unittest.TestCase):
             ["G4A-119", "G4A-120"],
         )
 
+    def test_fetch_team_member_profiles_and_populate_export_position_and_unit(self):
+        import pandas as pd
+
+        from src.config import EVALUATION_COLUMNS, FINAL_MASTER_EXPORT_COLUMNS, STANDARDIZED_USER_COLUMNS
+        from src.formalize_dashboard import (
+            enrich_users_with_team_member_fields,
+            fetch_team_member_profiles_across_teams,
+            prepare_configurable_export_preview,
+        )
+
+        ws_tm_1 = _FakeWorksheet(
+            1,
+            "team_member",
+            [
+                ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "supervisor_name", "role", "club", "team", "unit", "status"],
+                ["G4A-044", "KH1", "EMP ONE", "G4A-135", "SUP", "Engineer", "Physical Infrastructure", "Construction", "Physical Infrastructure", "working"],
+            ],
+        )
+        ws_tm_2 = _FakeWorksheet(
+            2,
+            "team_member",
+            [
+                ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "supervisor_name", "role", "club", "team", "unit", "status"],
+                ["G4A-049", "KH2", "EMP TWO", "KFP1-103", "SUP", "Buyer", "Purchase", "Farming Contract", "Supply Chain", "working"],
+                ["G4A-999", "KH3", "BROKEN", "", "", "#REF!", "Purchase", "Farming Contract", "#N/A", "working"],
+            ],
+        )
+        gc = _FakeGspreadClient({
+            "SID_T1": _FakeSpreadsheet("SID_T1", {"team_member": ws_tm_1}),
+            "SID_T2": _FakeSpreadsheet("SID_T2", {"team_member": ws_tm_2}),
+        })
+
+        profiles, stats = fetch_team_member_profiles_across_teams(
+            gc,
+            team_spreadsheets=[("Construction", "SID_T1"), ("Farming Contract", "SID_T2")],
+        )
+        self.assertEqual(stats["teams_scanned"], 2)
+        self.assertEqual(stats["teams_failed"], 0)
+        self.assertEqual(profiles["G4A-044"]["role"], "Engineer")
+        self.assertEqual(profiles["G4A-044"]["unit"], "Physical Infrastructure")
+        self.assertEqual(profiles["G4A-049"]["role"], "Buyer")
+        self.assertEqual(profiles["G4A-049"]["unit"], "Supply Chain")
+        self.assertNotIn("role", profiles["G4A-999"])
+        self.assertNotIn("unit", profiles["G4A-999"])
+
+        df_users = pd.DataFrame(
+            [
+                {**{c: "" for c in STANDARDIZED_USER_COLUMNS}, "user_id": "G4A-044", "user_eng_name": "EMP ONE", "club": "Physical Infrastructure", "team": "Construction", "user_supervisor_id": "G4A-135", "status": "working"},
+                {**{c: "" for c in STANDARDIZED_USER_COLUMNS}, "user_id": "G4A-049", "user_eng_name": "EMP TWO", "club": "Purchase", "team": "Farming Contract", "user_supervisor_id": "KFP1-103", "status": "working"},
+            ],
+            columns=STANDARDIZED_USER_COLUMNS,
+        )
+        enriched, counts = enrich_users_with_team_member_fields(df_users, profiles)
+        self.assertEqual(counts["role_filled"], 2)
+        self.assertEqual(counts["unit_filled"], 2)
+
+        df_rel = pd.DataFrame(
+            [
+                {**{c: "" for c in EVALUATION_COLUMNS}, "employee_user_id": "G4A-044", "evaluator_user_id": "G4A-049", "relationship_type": "Peer", "status": "ACTIVE"},
+            ],
+            columns=EVALUATION_COLUMNS,
+        )
+        prev = prepare_configurable_export_preview(
+            reconciliation_result={"df_updated_master": df_rel},
+            df_standardized_users=df_users,
+            target_spreadsheet_id="NON_MASTER_EXPORT_SID",
+            worksheet_name="Export_Tab",
+            grid_rows=100,
+            grid_cols=26,
+            column_headers=list(FINAL_MASTER_EXPORT_COLUMNS),
+            team_member_profiles=profiles,
+        )
+        df_exp = prev["df_export"]
+        self.assertEqual(df_exp.iloc[0]["Position"], "Engineer")
+        self.assertEqual(df_exp.iloc[0]["Unit"], "Physical Infrastructure")
+
     def test_preview_uses_google_sheet_account_data_when_local_dir_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             xlsx_path = Path(tmp) / "Uploaded.xlsx"

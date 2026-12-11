@@ -14,6 +14,7 @@ from src.formalize_dashboard import (
     assert_admin_role,
     compute_preview_source_hash,
     execute_safe_target_export,
+    fetch_team_member_profiles_across_teams,
     inspect_master_template,
     list_target_spreadsheet_worksheets,
     prepare_configurable_export_preview,
@@ -38,6 +39,37 @@ from src.workflow_state import (
     navigate_to_section,
     record_stage_audit_event,
 )
+
+
+def _df_users_missing_position_or_unit(df_users: pd.DataFrame | None) -> bool:
+    if df_users is None or df_users.empty:
+        return False
+    for col in ("role", "unit"):
+        if col not in df_users.columns:
+            return True
+        vals = df_users[col].fillna("").astype(str).str.strip()
+        if (vals == "").any():
+            return True
+    return False
+
+
+def _get_or_fetch_team_member_profiles(
+    df_users: pd.DataFrame | None,
+    snapshot: dict | None,
+    gc=None,
+) -> dict[str, dict[str, str]]:
+    """Fetch `role` (Position) & `unit` from each team's `team_member` tab when blank in `df_users`."""
+    cached = st.session_state.get("tab2_team_member_profiles")
+    if isinstance(cached, dict) and cached:
+        return cached
+    if not _df_users_missing_position_or_unit(df_users):
+        return {}
+    client = gc or get_authenticated_gspread_client()
+    with st.spinner("Fetching Position (`role`) and `unit` from each team's `team_member` sheet..."):
+        profiles, stats = fetch_team_member_profiles_across_teams(client, snapshot=snapshot)
+    st.session_state["tab2_team_member_profiles"] = profiles
+    st.session_state["tab2_team_member_profiles_stats"] = stats
+    return profiles
 
 
 def _invalidate_export_preview() -> None:
@@ -441,6 +473,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
         ):
             assert_admin_role(role, "preview export")
             try:
+                tm_profiles = _get_or_fetch_team_member_profiles(df_users, snapshot)
                 prev = prepare_configurable_export_preview(
                     reconciliation_result=val_rec["reconciliation"],
                     df_standardized_users=df_users,
@@ -450,6 +483,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                     grid_cols=grid_cols,
                     column_headers=cleaned_cols,
                     master_spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
+                    team_member_profiles=tm_profiles,
                 )
                 p_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
                 st.session_state["export_config_preview"] = prev
@@ -581,6 +615,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                     assert_admin_role(role, "preview Master upload from Export")
                     try:
                         gc = get_authenticated_gspread_client()
+                        tm_profiles = _get_or_fetch_team_member_profiles(df_users, snapshot, gc=gc)
                         m_prev = prepare_master_export_preview(
                             gc=gc,
                             reconciliation_result=val_rec["reconciliation"],
@@ -588,6 +623,7 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
                             spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
                             worksheet_gid=FINAL_MASTER_WORKSHEET_GID,
                             previous_batch=st.session_state.get("tab2_previous_batch"),
+                            team_member_profiles=tm_profiles,
                         )
                         st.session_state["tab2_export_preview"] = m_prev
                         m_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)

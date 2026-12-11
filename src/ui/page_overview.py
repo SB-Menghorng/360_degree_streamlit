@@ -14,6 +14,7 @@ from src.config import (
 )
 from src.formalize_dashboard import (
     compute_preview_source_hash,
+    fetch_team_member_profiles_across_teams,
     prepare_master_export_preview,
 )
 from src.registry import load_spreadsheet_registry
@@ -585,6 +586,11 @@ def render_overview_page(
                         assert_admin_role(role, "preview Master synchronization from Overview")
                         try:
                             gc = get_authenticated_gspread_client()
+                            tm_profiles = st.session_state.get("tab2_team_member_profiles")
+                            if not isinstance(tm_profiles, dict) or not tm_profiles:
+                                with st.spinner("Fetching Position & Unit from each team's `team_member` sheet..."):
+                                    tm_profiles, _ = fetch_team_member_profiles_across_teams(gc, snapshot=snapshot)
+                                st.session_state["tab2_team_member_profiles"] = tm_profiles
                             preview = prepare_master_export_preview(
                                 gc=gc,
                                 reconciliation_result=val_rec["reconciliation"],
@@ -592,6 +598,7 @@ def render_overview_page(
                                 spreadsheet_id=target_sid,
                                 worksheet_gid=target_gid,
                                 previous_batch=st.session_state.get("tab2_previous_batch"),
+                                team_member_profiles=tm_profiles,
                             )
                             st.session_state["tab2_export_preview"] = preview
                             preview_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)

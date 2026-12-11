@@ -476,6 +476,151 @@ def inspect_master_template(
     )
 
 
+def fetch_team_member_profiles_across_teams(
+    gc: gspread.Client,
+    *,
+    team_spreadsheets: list[tuple[str, str]] | None = None,
+    snapshot: dict | None = None,
+    registry: dict | None = None,
+    name_prefix: str = "",
+) -> tuple[dict[str, dict[str, str]], dict]:
+    """Read `team_member` tab across team Google Sheets to fetch Position (`role`) & `unit` per `user_id`."""
+    from src.config import TEAM_SPREADSHEET_PREFIX
+    from src.core.identifiers import is_broken_formula_text
+    from src.registry import load_spreadsheet_registry
+    from src.sheets_client import discover_team_spreadsheets, read_spreadsheet_tabs_with_retry
+
+    effective_prefix = str(name_prefix or TEAM_SPREADSHEET_PREFIX)
+
+    targets: list[tuple[str, str]] = []
+    seen_sids: set[str] = set()
+
+    def _add_target(tname: str, sid: str) -> None:
+        clean_sid = str(sid or "").strip()
+        if clean_sid and clean_sid not in seen_sids:
+            seen_sids.add(clean_sid)
+            targets.append((str(tname or clean_sid).strip(), clean_sid))
+
+    if team_spreadsheets:
+        for tname, sid in team_spreadsheets:
+            _add_target(tname, sid)
+    if not targets and isinstance(snapshot, dict):
+        df_tracker = (snapshot.get("reports") or {}).get("project_tracker")
+        if isinstance(df_tracker, pd.DataFrame) and not df_tracker.empty and "Spreadsheet ID" in df_tracker.columns:
+            for _, row in df_tracker.iterrows():
+                _add_target(str(row.get("Team Name", "")), str(row.get("Spreadsheet ID", "")))
+    if not targets:
+        reg = registry if isinstance(registry, dict) else load_spreadsheet_registry()
+        if isinstance(reg, dict):
+            for tname, info in reg.items():
+                if isinstance(info, dict):
+                    _add_target(str(tname), str(info.get("spreadsheet_id", "")))
+    if not targets:
+        for item in discover_team_spreadsheets(gc, name_prefix=effective_prefix):
+            _add_target(str(item.get("team_name", "")), str(item.get("spreadsheet_id", "")))
+
+    def _clean_cell(val: object) -> str:
+        s = str(val or "").replace("\u200b", "").strip()
+        if not s or s.lower() in {"nan", "none", "<na>"} or is_broken_formula_text(s):
+            return ""
+        return s
+
+    profiles: dict[str, dict[str, str]] = {}
+    teams_failed = 0
+    for _tname, sid in targets:
+        try:
+            _, tab_dfs = read_spreadsheet_tabs_with_retry(
+                gc,
+                sid,
+                tab_names=("team_member",),
+                retry_forever=False,
+            )
+            df_tm = tab_dfs.get("team_member")
+            if df_tm is None or df_tm.empty:
+                continue
+            df_tm = df_tm.copy()
+            col_lookup = {str(c).strip().lower(): c for c in df_tm.columns}
+            uid_col = col_lookup.get("user_id")
+            if not uid_col:
+                continue
+            role_col = col_lookup.get("role") or col_lookup.get("position")
+            unit_col = col_lookup.get("unit")
+            club_col = col_lookup.get("club")
+            team_col = col_lookup.get("team")
+            eng_col = col_lookup.get("user_eng_name")
+            kh_col = col_lookup.get("user_kh_name")
+            sup_col = col_lookup.get("user_supervisor_id")
+
+            for _, row in df_tm.iterrows():
+                uid = _clean_cell(row.get(uid_col, ""))
+                if not uid:
+                    continue
+                rec = profiles.setdefault(uid, {})
+                for key, src_col in (
+                    ("role", role_col),
+                    ("unit", unit_col),
+                    ("club", club_col),
+                    ("team", team_col),
+                    ("user_eng_name", eng_col),
+                    ("user_kh_name", kh_col),
+                    ("user_supervisor_id", sup_col),
+                ):
+                    if src_col and not rec.get(key):
+                        val = _clean_cell(row.get(src_col, ""))
+                        if val:
+                            rec[key] = val
+        except Exception:
+            teams_failed += 1
+
+    stats = {
+        "teams_scanned": len(targets),
+        "teams_failed": teams_failed,
+        "profiles_loaded": len(profiles),
+        "with_role": sum(1 for r in profiles.values() if r.get("role")),
+        "with_unit": sum(1 for r in profiles.values() if r.get("unit")),
+    }
+    return profiles, stats
+
+
+def enrich_users_with_team_member_fields(
+    df_users: pd.DataFrame,
+    team_member_profiles: dict[str, dict[str, str]] | None,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Fill blank `role` (Position), `unit`, and supporting metadata on `df_users` from `team_member` profiles."""
+    if df_users is None or df_users.empty or not team_member_profiles:
+        return (df_users.copy() if isinstance(df_users, pd.DataFrame) else pd.DataFrame()), {
+            "role_filled": 0,
+            "unit_filled": 0,
+        }
+
+    enriched = df_users.copy()
+    for col in ("role", "unit", "club", "team", "user_eng_name", "user_kh_name", "user_supervisor_id"):
+        if col not in enriched.columns:
+            enriched[col] = ""
+
+    upper_lookup = {str(k).strip().upper(): v for k, v in team_member_profiles.items() if str(k).strip()}
+    role_filled = 0
+    unit_filled = 0
+
+    for idx in enriched.index:
+        uid = str(enriched.at[idx, "user_id"] or "").strip()
+        if not uid:
+            continue
+        prof = team_member_profiles.get(uid) or upper_lookup.get(uid.upper())
+        if not prof:
+            continue
+        for field in ("role", "unit", "club", "team", "user_eng_name", "user_kh_name", "user_supervisor_id"):
+            cur = str(enriched.at[idx, field] or "").strip()
+            if (not cur or cur.lower() in {"nan", "none", "<na>"}) and prof.get(field):
+                enriched.at[idx, field] = prof[field]
+                if field == "role":
+                    role_filled += 1
+                elif field == "unit":
+                    unit_filled += 1
+
+    return enriched, {"role_filled": role_filled, "unit_filled": unit_filled}
+
+
 def prepare_configurable_export_preview(
     reconciliation_result: dict,
     df_standardized_users: pd.DataFrame,
@@ -485,6 +630,7 @@ def prepare_configurable_export_preview(
     grid_cols: int,
     column_headers: list[str],
     master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    team_member_profiles: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     """Validate destination & column config (blocking Master) and build export preview DataFrame."""
     from src.export_builder import assert_not_master_spreadsheet, validate_export_column_config
@@ -497,9 +643,14 @@ def prepare_configurable_export_preview(
     if int(grid_rows) < 2 or int(grid_cols) < 14:
         raise ValueError("Grid configuration requires at least 2 rows and 14 columns (A:N).")
 
+    users_for_export = (
+        enrich_users_with_team_member_fields(df_standardized_users, team_member_profiles)[0]
+        if team_member_profiles
+        else df_standardized_users
+    )
     df_export = build_master_export_dataframe(
         reconciliation_result["df_updated_master"],
-        df_standardized_users,
+        users_for_export,
         target_headers=cleaned_headers,
     )
     return {
@@ -701,11 +852,17 @@ def prepare_master_export_preview(
     spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
     worksheet_gid: int = FINAL_MASTER_WORKSHEET_GID,
     previous_batch: dict | None = None,
+    team_member_profiles: dict[str, dict[str, str]] | None = None,
 ) -> dict:
     """Build the 14-column A:N export, inspect destination state, and assign batch run_id."""
+    users_for_export = (
+        enrich_users_with_team_member_fields(df_standardized_users, team_member_profiles)[0]
+        if team_member_profiles
+        else df_standardized_users
+    )
     df_export = build_master_export_dataframe(
         reconciliation_result["df_updated_master"],
-        df_standardized_users,
+        users_for_export,
     )
     destination_snapshot = capture_destination_state(
         gc,
