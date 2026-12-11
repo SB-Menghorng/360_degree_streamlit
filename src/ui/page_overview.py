@@ -467,6 +467,28 @@ def render_team_excel_sync_panel(
                         type="secondary",
                     )
 
+            verification = exec_result.get("verification")
+            if isinstance(verification, dict):
+                st.markdown("**Post-Update Verification State**")
+                v_kpis = [
+                    {"label": "Team Member Rows", "value": verification.get("tm_row_count", 0)},
+                    {"label": "Duplicate IDs", "value": len(verification.get("duplicate_tm_ids") or [])},
+                    {"label": "#REF! Errors", "value": verification.get("tm_ref_errors", 0)},
+                    {"label": "Missing Members", "value": verification.get("remaining_missing_tm_ids", 0)},
+                    {"label": "Extra Supervisors", "value": verification.get("remaining_extra_supervisors", 0)},
+                    {"label": "Missing Relationships", "value": verification.get("remaining_missing_rels", 0)},
+                ]
+                if verification.get("snapshot_issue_count") is not None:
+                    v_kpis.append({"label": "Snapshot Issues", "value": verification["snapshot_issue_count"]})
+                render_kpi_strip(v_kpis)
+                if verification.get("verified_clean"):
+                    st.success(f"Verified `{verification.get('team_name', '')}`: all Excel sync checks passed.")
+                else:
+                    st.warning(
+                        f"Verification for `{verification.get('team_name', '')}` still shows remaining items "
+                        "(check protected cells or run Preview again)."
+                    )
+
 
 def render_overview_page(
     snapshot: dict | None,

@@ -1218,6 +1218,93 @@ def apply_team_excel_sync(
     return summary
 
 
+def verify_team_excel_sync(
+    gc: Any,
+    preview: dict[str, Any],
+    *,
+    rescanned_snapshot: dict | None = None,
+) -> dict[str, Any]:
+    """Re-read the live team Google Sheet after apply and report post-update verification checks."""
+    sid = str(preview["target_spreadsheet_id"]).strip()
+    team_name = str(preview.get("target_team_name", "")).strip()
+    working_ids: set[str] = set(preview.get("working_ids") or set())
+    excel_member_ids: list[str] = list(preview.get("excel_member_ids") or [])
+    excel_sup_by_emp: dict[str, str] = dict(preview.get("excel_sup_by_emp") or {})
+    excel_rels: list[dict[str, str]] = list(preview.get("excel_rels") or [])
+
+    sh = call_with_429_retry(gc.open_by_key, sid, context=f"verify {team_name or sid}")
+    df_tm = read_worksheet_df(sh, "team_member")
+    df_me = read_worksheet_df(sh, "master_evaluations")
+
+    tm_uids = [str(v).strip() for v in df_tm.get("user_id", pd.Series(dtype=str)).tolist() if str(v).strip()]
+    tm_counts: dict[str, int] = {}
+    for uid in tm_uids:
+        tm_counts[uid] = tm_counts.get(uid, 0) + 1
+    dup_tm_ids = sorted(uid for uid, cnt in tm_counts.items() if cnt > 1)
+    missing_tm_ids = [uid for uid in excel_member_ids if uid not in tm_counts]
+
+    tm_ref_errors = 0
+    if not df_tm.empty:
+        for _, row in df_tm.iterrows():
+            if any(str(val).strip() == "#REF!" for val in row.tolist()):
+                tm_ref_errors += 1
+
+    existing_rel_keys: set[tuple[str, str, str]] = set()
+    extra_sup_count = 0
+    if not df_me.empty and {"employee_user_id", "evaluator_user_id", "relationship_type"}.issubset(df_me.columns):
+        for _, row in df_me.iterrows():
+            emp = str(row["employee_user_id"]).strip()
+            ev = str(row["evaluator_user_id"]).strip()
+            rel = str(row["relationship_type"]).strip()
+            if emp and ev and rel:
+                existing_rel_keys.add((emp, ev, rel))
+            if rel == "Supervisor" and emp in excel_sup_by_emp and ev != excel_sup_by_emp[emp]:
+                extra_sup_count += 1
+
+    missing_rels_count = sum(
+        1
+        for r in excel_rels
+        if (r["employee_user_id"], r["evaluator_user_id"], r["relationship_type"]) not in existing_rel_keys
+    )
+
+    sheet_ids = set(tm_uids)
+    if not df_me.empty:
+        for col in ("employee_user_id", "evaluator_user_id"):
+            if col in df_me.columns:
+                sheet_ids |= {str(v).strip() for v in df_me[col].tolist() if str(v).strip()}
+    remaining_nw = sorted(uid for uid in sheet_ids if working_ids and uid not in working_ids)
+
+    snapshot_issue_count = None
+    if isinstance(rescanned_snapshot, dict):
+        df_issues = (rescanned_snapshot.get("reports") or {}).get("issue_details")
+        if isinstance(df_issues, pd.DataFrame) and "Team" in df_issues.columns:
+            snapshot_issue_count = int(
+                (df_issues["Team"].astype(str).str.strip().str.lower() == team_name.lower()).sum()
+            )
+
+    verified_clean = (
+        len(dup_tm_ids) == 0
+        and tm_ref_errors == 0
+        and len(missing_tm_ids) == 0
+        and extra_sup_count == 0
+        and missing_rels_count == 0
+    )
+
+    return {
+        "verified_clean": verified_clean,
+        "team_name": team_name,
+        "tm_row_count": len(tm_uids),
+        "me_row_count": len(df_me),
+        "duplicate_tm_ids": dup_tm_ids,
+        "tm_ref_errors": tm_ref_errors,
+        "remaining_missing_tm_ids": len(missing_tm_ids),
+        "remaining_extra_supervisors": extra_sup_count,
+        "remaining_missing_rels": missing_rels_count,
+        "remaining_not_working_ids": remaining_nw,
+        "snapshot_issue_count": snapshot_issue_count,
+    }
+
+
 def execute_team_excel_sync_with_rescan(
     role: str | None,
     gc: Any,
@@ -1228,7 +1315,7 @@ def execute_team_excel_sync_with_rescan(
     remove_not_working_rows: bool = False,
     rescan_fn: Callable[..., dict] | None = None,
 ) -> dict[str, Any]:
-    """Admin-guarded wrapper that applies an Excel team sync and rescans the team into the snapshot."""
+    """Admin-guarded wrapper that applies an Excel team sync, rescans, and verifies the live sheet."""
     assert_admin_role(role, "Fix Team Google Sheet from Uploaded Excel")
     sync_summary = apply_team_excel_sync(
         gc,
@@ -1238,9 +1325,11 @@ def execute_team_excel_sync_with_rescan(
         remove_not_working_rows=remove_not_working_rows,
     )
     if snapshot is None:
+        verification = verify_team_excel_sync(gc, preview, rescanned_snapshot=None)
         return {
             "status": "synced",
             "sync_summary": sync_summary,
+            "verification": verification,
             "snapshot": None,
         }
 
@@ -1253,23 +1342,29 @@ def execute_team_excel_sync_with_rescan(
             gc=gc,
         )
     except SnapshotPersistenceError as error:
+        verification = verify_team_excel_sync(gc, preview, rescanned_snapshot=error.updated_snapshot)
         return {
             "status": "synced_but_persistence_failed",
             "sync_summary": sync_summary,
+            "verification": verification,
             "refresh_error": str(error),
             "snapshot": error.updated_snapshot,
         }
     except (TeamRescanError, Exception) as error:
+        verification = verify_team_excel_sync(gc, preview, rescanned_snapshot=None)
         return {
             "status": "synced_but_refresh_failed",
             "sync_summary": sync_summary,
+            "verification": verification,
             "refresh_error": str(error),
             "snapshot": None,
         }
 
+    verification = verify_team_excel_sync(gc, preview, rescanned_snapshot=rescan_result["snapshot"])
     return {
         "status": "synced_and_refreshed",
         "sync_summary": sync_summary,
+        "verification": verification,
         "rescan": rescan_result,
         "snapshot": rescan_result["snapshot"],
     }

@@ -445,7 +445,7 @@ class TestTeamExcelSync(unittest.TestCase):
         with self.assertRaises(PermissionError):
             execute_team_excel_sync_with_rescan("viewer", gc, preview, snapshot={"reports": {}})
 
-        # Happy path with rescan
+        # Happy path with rescan + verification state
         res_ok = execute_team_excel_sync_with_rescan(
             "admin",
             gc,
@@ -455,6 +455,9 @@ class TestTeamExcelSync(unittest.TestCase):
         )
         self.assertEqual(res_ok["status"], "synced_and_refreshed")
         self.assertEqual(res_ok["snapshot"], {"rescanned": True})
+        self.assertTrue(res_ok["verification"]["verified_clean"])
+        self.assertEqual(res_ok["verification"]["tm_ref_errors"], 0)
+        self.assertEqual(res_ok["verification"]["remaining_missing_rels"], 0)
 
         # Persistence error handled distinctly
         def _fail_persist(**kw):
