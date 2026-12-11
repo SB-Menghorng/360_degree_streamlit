@@ -17,6 +17,7 @@ from src.formalize_dashboard import (
     inspect_master_template,
     list_target_spreadsheet_worksheets,
     prepare_configurable_export_preview,
+    prepare_master_export_preview,
 )
 from src.sheets_client import get_authenticated_gspread_client
 from src.ui.components import (
@@ -26,7 +27,12 @@ from src.ui.components import (
     render_readonly_notice,
     render_section_header,
 )
-from src.ui.tab_formalize import init_formalize_wizard_state
+from src.ui.tab_formalize import (
+    current_step4_readiness,
+    init_formalize_wizard_state,
+    open_master_sync_dialog,
+    render_step4_sync_result,
+)
 from src.workflow_state import (
     compute_workflow_stage_statuses,
     navigate_to_section,
@@ -550,6 +556,67 @@ def render_export_page(snapshot: dict | None, role: str | None) -> None:
             f"`{res.get('spreadsheet_title')}` → `{res.get('worksheet_name')}`. "
             f"Local backup: `{res.get('backup_path')}`"
         )
+
+    st.divider()
+    with st.container(border=True):
+        st.markdown("**5.4 Guarded Master Sheet Upload (`A2:N` Only)**")
+        st.caption(
+            f"Directly updates the protected Master Sheet (`{FINAL_MASTER_SPREADSHEET_ID}`, GID `{FINAL_MASTER_WORKSHEET_GID}`) "
+            "using fixed `A2:N` columns only—preserving `O:Z` formulas and `A1:N1` headers."
+        )
+        if not admin:
+            render_readonly_notice("Master Sheet Upload")
+        elif not isinstance(val_rec, dict) or not reconcile_fresh or not processing_ok or not review_confirmed:
+            st.info("Complete **Data Processing** and confirm **Review Sign-Off** before uploading to the Master Sheet.")
+        else:
+            master_readiness = current_step4_readiness(role)
+            m_col1, m_col2 = st.columns(2)
+            with m_col1:
+                if st.button(
+                    "Preview Master Upload (A2:N)",
+                    key="export_master_preview_btn",
+                    disabled=not master_readiness["can_preview"],
+                    width="stretch",
+                ):
+                    assert_admin_role(role, "preview Master upload from Export")
+                    try:
+                        gc = get_authenticated_gspread_client()
+                        m_prev = prepare_master_export_preview(
+                            gc=gc,
+                            reconciliation_result=val_rec["reconciliation"],
+                            df_standardized_users=df_users,
+                            spreadsheet_id=FINAL_MASTER_SPREADSHEET_ID,
+                            worksheet_gid=FINAL_MASTER_WORKSHEET_GID,
+                            previous_batch=st.session_state.get("tab2_previous_batch"),
+                        )
+                        st.session_state["tab2_export_preview"] = m_prev
+                        m_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
+                        st.session_state["tab2_preview_reconcile_hash"] = m_hash
+                        st.session_state["tab2_previous_batch"] = m_prev["batch_info"]
+                        st.session_state["tab2_sync_error"] = ""
+                        record_stage_audit_event(
+                            "master_upload_preview",
+                            role,
+                            f"Prepared Master A2:N preview ({len(m_prev['df_export'])} rows)",
+                            data_hash=m_hash,
+                        )
+                    except Exception as exc:
+                        st.session_state["tab2_export_preview"] = None
+                        st.session_state["tab2_preview_reconcile_hash"] = ""
+                        st.error(f"Unable to preview Master upload ({type(exc).__name__}): {exc or repr(exc)}")
+
+            master_readiness = current_step4_readiness(role)
+            with m_col2:
+                if st.button(
+                    "Upload to Master Sheet (A2:N)…",
+                    key="export_master_sync_btn",
+                    type="primary",
+                    disabled=not master_readiness["can_sync"],
+                    width="stretch",
+                ):
+                    open_master_sync_dialog(role)
+
+            render_step4_sync_result(role)
 
     exp_nav = st.columns([1, 2, 1])
     with exp_nav[0]:
