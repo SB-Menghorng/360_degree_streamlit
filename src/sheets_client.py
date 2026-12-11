@@ -4982,9 +4982,24 @@ def find_duplicate_evaluator_pair_rows(
 
     matching_rows: list[dict] = []
     conflict_groups = 0
-    for _pkey, recs in grouped.items():
+    for (_yr, _rd, g_emp, g_eval), recs in grouped.items():
         distinct_rels = {str(r["relationship_type"]) for r in recs}
         if len(distinct_rels) > 1:
+            if "Supervisor" not in distinct_rels and "Subordinate" in distinct_rels:
+                eval_sup = roster_supervisors.get(g_eval, "")
+                is_sub_proof = bool(eval_sup and eval_sup == g_emp)
+                for r in recs:
+                    rel_t = str(r["relationship_type"])
+                    if is_sub_proof:
+                        r["supervisor_proof"] = f"Subordinate match (eval sup: {eval_sup})"
+                        r["recommended_delete"] = rel_t != "Subordinate"
+                    else:
+                        r["supervisor_proof"] = (
+                            f"Not subordinate (eval sup: {eval_sup})"
+                            if eval_sup
+                            else str(r.get("supervisor_proof", ""))
+                        )
+                        r["recommended_delete"] = rel_t == "Subordinate"
             conflict_groups += 1
             matching_rows.extend(recs)
 

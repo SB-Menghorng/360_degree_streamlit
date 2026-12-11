@@ -500,6 +500,30 @@ class TestDuplicateEvaluatorPairQuickAction(unittest.TestCase):
         self.assertEqual(res["deletion_mode"], "batchClear_fallback")
         self.assertEqual(backend.me_rows[2][0], "")
 
+    def test_peer_vs_subordinate_preselects_unproven_row(self):
+        tm_rows = [
+            ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "team"],
+            ["EMP-1", "KH", "Emp One", "SUP-0", "Team A"],
+            ["EVAL-A", "KH", "Eval A", "SUP-OTHER", "Team A"],  # Not subordinate of EMP-1
+            ["EVAL-B", "KH", "Eval B", "EMP-1", "Team A"],      # Proven subordinate of EMP-1
+        ]
+        me_rows = [
+            ["employee_user_id", "employee_name", "employee_team", "evaluator_user_id", "evaluator_name", "evaluator_team", "relationship_type", "status", "year", "round"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-A", "Eval A", "Team A", "Peer", "Active", "2026", "2"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-A", "Eval A", "Team A", "Subordinate", "Active", "2026", "2"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-B", "Eval B", "Team A", "Peer", "Active", "2026", "2"],
+            ["EMP-1", "Emp One", "Team A", "EVAL-B", "Eval B", "Team A", "Subordinate", "Active", "2026", "2"],
+        ]
+        backend = _FakePairSheetsBackend(me_rows, tm_rows)
+        prev = find_duplicate_evaluator_pair_rows(backend, "sid_ohs_test")
+        by_row = {r["sheet_row_number"]: r for r in prev["rows"]}
+        # EVAL-A: not subordinate -> Subordinate (row 3) pre-selected for deletion, Peer (row 2) kept
+        self.assertFalse(by_row[2]["recommended_delete"])
+        self.assertTrue(by_row[3]["recommended_delete"])
+        # EVAL-B: proven subordinate -> Peer (row 4) pre-selected for deletion, Subordinate (row 5) kept
+        self.assertTrue(by_row[4]["recommended_delete"])
+        self.assertFalse(by_row[5]["recommended_delete"])
+
 
 if __name__ == "__main__":
     unittest.main()
