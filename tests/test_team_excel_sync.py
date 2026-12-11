@@ -1,0 +1,467 @@
+"""Offline unit tests for src/team_excel_sync.py (synthetic data & fake Sheets only)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import tempfile
+import unittest
+import zipfile
+
+from src.config import FINAL_MASTER_SPREADSHEET_ID, REPORT_SPREADSHEET_ID
+from src.monitoring_dashboard import SnapshotPersistenceError, TeamRescanError
+from src.team_excel_sync import (
+    apply_team_excel_sync,
+    col_num_to_letter,
+    detect_excel_layout,
+    distribute_supervisors_fairly,
+    execute_team_excel_sync_with_rescan,
+    list_xlsx_sheet_names,
+    parse_team_excel_relationships,
+    preview_team_excel_sync,
+    read_xlsx_sheet_rows,
+)
+
+
+def _col_letter(idx_0based: int) -> str:
+    return col_num_to_letter(idx_0based + 1)
+
+
+def _write_synthetic_xlsx(path: Path, sheets: dict[str, list[list[str]]]) -> None:
+    """Create a minimal valid `.xlsx` archive with inline strings (no openpyxl needed)."""
+    with zipfile.ZipFile(path, "w") as zf:
+        wb_sheets_xml = []
+        rels_xml = []
+        for idx, (sheet_name, rows) in enumerate(sheets.items(), start=1):
+            wb_sheets_xml.append(
+                f'<sheet name="{sheet_name}" sheetId="{idx}" r:id="rId{idx}"/>'
+            )
+            rels_xml.append(
+                f'<Relationship Id="rId{idx}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                f'Target="worksheets/sheet{idx}.xml"/>'
+            )
+            row_xml_parts = []
+            for r_num, row in enumerate(rows, start=1):
+                cells_xml = []
+                for c_idx, val in enumerate(row):
+                    if val == "":
+                        continue
+                    ref = f"{_col_letter(c_idx)}{r_num}"
+                    escaped = (
+                        str(val)
+                        .replace("&", "&amp;")
+                        .replace("<", "&lt;")
+                        .replace(">", "&gt;")
+                    )
+                    cells_xml.append(
+                        f'<c r="{ref}" t="inlineStr"><is><t>{escaped}</t></is></c>'
+                    )
+                row_xml_parts.append(f'<row r="{r_num}">{"".join(cells_xml)}</row>')
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
+                "</worksheet>"
+            )
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", ws_xml)
+
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{"".join(wb_sheets_xml)}</sheets>'
+            "</workbook>"
+        )
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'{"".join(rels_xml)}'
+            "</Relationships>"
+        )
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+
+
+def _a1_to_rc(cell_ref: str) -> tuple[int, int]:
+    m = re.match(r"^([A-Z]+)(\d+)$", cell_ref.strip().upper())
+    if not m:
+        raise ValueError(f"Bad cell ref: {cell_ref}")
+    col_str, row_str = m.groups()
+    col_idx = 0
+    for ch in col_str:
+        col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+    return int(row_str) - 1, col_idx - 1
+
+
+class _FakeWorksheet:
+    def __init__(
+        self,
+        sheet_id: int,
+        title: str,
+        display_rows: list[list[str]],
+        formula_rows: list[list[str]] | None = None,
+        row_count: int = 100,
+    ):
+        self.id = sheet_id
+        self.title = title
+        self._display = [list(r) for r in display_rows]
+        self._formulas = [list(r) for r in (formula_rows if formula_rows is not None else display_rows)]
+        self.row_count = row_count
+        self.added_rows = 0
+
+    def _ensure(self, r: int, c: int) -> None:
+        while len(self._display) <= r:
+            self._display.append([])
+        while len(self._formulas) <= r:
+            self._formulas.append([])
+        while len(self._display[r]) <= c:
+            self._display[r].append("")
+        while len(self._formulas[r]) <= c:
+            self._formulas[r].append("")
+
+    def add_rows(self, count: int) -> None:
+        self.row_count += int(count)
+        self.added_rows += int(count)
+
+    def get_all_values(self, value_render_option: str = "FORMATTED_VALUE") -> list[list[str]]:
+        src = self._formulas if value_render_option == "FORMULA" else self._display
+        return [list(r) for r in src]
+
+    def row_values(self, row_num: int) -> list[str]:
+        idx = row_num - 1
+        return list(self._display[idx]) if 0 <= idx < len(self._display) else []
+
+    def col_values(self, col_num: int) -> list[str]:
+        c_idx = col_num - 1
+        vals = [r[c_idx] if c_idx < len(r) else "" for r in self._display]
+        while vals and vals[-1] == "":
+            vals.pop()
+        return vals
+
+    def update(self, range_name: str, values: list[list[str]], value_input_option: str = "USER_ENTERED") -> None:
+        start_ref = range_name.split(":")[0]
+        r0, c0 = _a1_to_rc(start_ref)
+        for dr, row in enumerate(values):
+            for dc, val in enumerate(row):
+                self._ensure(r0 + dr, c0 + dc)
+                self._display[r0 + dr][c0 + dc] = str(val)
+                self._formulas[r0 + dr][c0 + dc] = str(val)
+
+    def batch_update(self, updates: list[dict], value_input_option: str = "USER_ENTERED") -> None:
+        for upd in updates:
+            self.update(upd["range"], upd["values"], value_input_option=value_input_option)
+
+    def batch_clear(self, ranges: list[str]) -> None:
+        for rng in ranges:
+            r0, c0 = _a1_to_rc(rng.split(":")[0])
+            self._ensure(r0, c0)
+            self._display[r0][c0] = ""
+            self._formulas[r0][c0] = ""
+
+
+class _FakeSpreadsheet:
+    def __init__(self, sid: str, tabs: dict[str, _FakeWorksheet]):
+        self.id = sid
+        self._tabs = tabs
+
+    def worksheet(self, name: str) -> _FakeWorksheet:
+        return self._tabs[name]
+
+    def batch_update(self, body: dict) -> None:
+        for req in body.get("requests", []):
+            if "deleteDimension" in req:
+                rng = req["deleteDimension"]["range"]
+                gid = rng["sheetId"]
+                start = rng["startIndex"]
+                end = rng["endIndex"]
+                for ws in self._tabs.values():
+                    if ws.id == gid:
+                        del ws._display[start:end]
+                        del ws._formulas[start:end]
+                        break
+
+
+class _FakeGspreadClient:
+    def __init__(self, spreadsheets: dict[str, _FakeSpreadsheet]):
+        self._spreadsheets = spreadsheets
+
+    def open_by_key(self, sid: str) -> _FakeSpreadsheet:
+        return self._spreadsheets[sid]
+
+
+class TestTeamExcelSync(unittest.TestCase):
+    def test_detect_excel_layout_shifted_headers_and_columns(self):
+        rows = [
+            ["Banner Title"],
+            ["Extra Meta"],
+            ["Team X", "Count", "50"],
+            ["", "No", "Emp ID", "Emp Name", "Sup ID", "Direct Supervisor", "Sub ID", "Team member", "Peer ID", "Colleague"],
+            ["", "1", "E001", "Emp One", "S001", "Sup One", "E002", "Emp Two", "E003", "Emp Three"],
+        ]
+        layout = detect_excel_layout(rows)
+        self.assertEqual(layout["header_row_idx"], 3)
+        self.assertEqual(layout["data_start_row"], 4)
+        self.assertEqual(layout["emp_id_col"], 2)
+        self.assertEqual(layout["sup_id_col"], 4)
+        self.assertEqual(layout["sup_name_col"], 5)
+        self.assertEqual(layout["sub_id_col"], 6)
+        self.assertEqual(layout["peer_id_col"], 8)
+
+    def test_parse_filters_non_working_and_extracts_supervisor_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "Team_Export.xlsx"
+            _write_synthetic_xlsx(
+                xlsx_path,
+                {
+                    "Team Alpha ": [
+                        ["Team Alpha"],
+                        ["Staff", "3"],
+                        ["No", "ID", "Name", "ID", "Direct Supervisor", "ID", "Team member", "ID", "Colleague"],
+                        ["1", "KFP1-001", "Emp 1", "SUP-01", "Supervisor One", "KFP1-002", "Emp 2", "KFP1-003", "Emp 3"],
+                        ["", "#N/A", "", "SUP-02", "Supervisor Two", "#N/A", "", "RESIGN-99", "Left Emp"],
+                        ["2", "RESIGN-99", "Left Emp", "SUP-01", "Supervisor One", "#N/A", "", "KFP1-001", "Emp 1"],
+                    ]
+                },
+            )
+            self.assertEqual(list_xlsx_sheet_names(xlsx_path), ["Team Alpha "])
+            raw_rows = read_xlsx_sheet_rows(xlsx_path, "team alpha")
+            working = {"KFP1-001", "KFP1-002", "KFP1-003", "SUP-01", "SUP-02"}
+            parsed = parse_team_excel_relationships(raw_rows, working)
+
+            self.assertEqual(parsed["excel_member_ids"], ["KFP1-001"])
+            self.assertEqual(parsed["not_working_members"], ["RESIGN-99"])
+            self.assertEqual(parsed["not_working_rels_count"], 1)
+            self.assertEqual(parsed["excel_sup_candidates_by_emp"], {"KFP1-001": ["SUP-01", "SUP-02"]})
+            self.assertEqual(parsed["excel_sup_name_by_id"], {"SUP-01": "Supervisor One", "SUP-02": "Supervisor Two"})
+
+    def test_distribute_supervisors_fairly_balances_overloaded_supervisor(self):
+        # SUP-01 already has 25 fixed subordinates; SUP-02 has 0 fixed subordinates.
+        # 30 multi-supervisor employees are eligible for both [SUP-01, SUP-02].
+        cands: dict[str, list[str]] = {}
+        for i in range(1, 26):
+            cands[f"FIX-{i:03d}"] = ["SUP-01"]
+        for i in range(1, 31):
+            cands[f"MUL-{i:03d}"] = ["SUP-01", "SUP-02"]
+
+        dist = distribute_supervisors_fairly(
+            cands,
+            rebalance_existing_multi_sup=True,
+            balance_weight_power=2.0,
+            random_seed=42,
+        )
+        # Eligibility preserved for every employee
+        for uid, eligible in cands.items():
+            self.assertIn(dist["excel_sup_by_emp"][uid], eligible)
+        # SUP-02 must receive the majority of the 30 shared subordinates to balance load
+        self.assertGreater(dist["assigned_multi_load"].get("SUP-02", 0), 20)
+        self.assertLess(
+            abs(dist["sup_load"]["SUP-01"] - dist["sup_load"]["SUP-02"]),
+            10,
+        )
+
+    def test_apply_rejects_protected_system_spreadsheets_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "Club_Export.xlsx"
+            _write_synthetic_xlsx(
+                xlsx_path,
+                {
+                    "Team Beta": [
+                        ["Team Beta"],
+                        ["Staff", "2"],
+                        ["No", "ID", "Name", "ID", "Direct Supervisor", "ID", "Team member", "ID", "Colleague"],
+                        ["1", "KFP1-001", "Emp 1", "SUP-02", "Sup Two", "#N/A", "", "KFP1-002", "Emp 2"],
+                        ["2", "KFP1-002", "Emp 2", "SUP-01", "Sup One", "#N/A", "", "KFP1-001", "Emp 1"],
+                    ]
+                },
+            )
+
+            ws_user = _FakeWorksheet(
+                1,
+                "user",
+                [
+                    ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "supervisor_name"],
+                    ["KFP1-001", "K1", "Emp One", "SUP-01", "Sup One (S1)"],
+                    ["KFP1-002", "K2", "Emp Two", "", ""],
+                    ["SUP-01", "S1", "Sup One", "", ""],
+                    ["SUP-02", "S2", "Sup Two", "", ""],
+                ],
+            )
+            ws_tm = _FakeWorksheet(
+                2,
+                "team_member",
+                [
+                    ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "supervisor_name", "role", "club", "team", "unit", "status"],
+                    ["KFP1-001", "K1", "Emp One", "SUP-01", "Sup One", "#REF!", "", "", "", "working"],
+                ],
+                formula_rows=[
+                    ["user_id", "user_kh_name", "user_eng_name", "user_supervisor_id", "supervisor_name", "role", "club", "team", "unit", "status"],
+                    ["KFP1-001", "=VLOOKUP(A2,user!A:E,2,FALSE)", "=VLOOKUP(A2,user!A:E,3,FALSE)", "=VLOOKUP(A2,user!A:E,4,FALSE)", "=VLOOKUP(A2,user!A:E,5,FALSE)", "=VLOOKUP(A2,user!A:J,{6,7,8,9,10},FALSE)", "", "", "", "working"],
+                ],
+                row_count=2,  # Forces grid auto-resize when KFP1-002 is appended!
+            )
+            ws_me = _FakeWorksheet(
+                3,
+                "master_evaluations",
+                [
+                    ["employee_user_id", "employee_name", "employee_club", "employee_team", "evaluator_user_id", "evaluator_name", "evaluator_club", "evaluator_team", "relationship_type", "strength", "status", "year", "round"],
+                    ["KFP1-001", "Emp One", "C1", "Team Beta", "SUP-01", "Sup One", "C1", "Team Beta", "Supervisor", "", "Active", "2026", "2"],
+                ],
+                formula_rows=[
+                    ["employee_user_id", "employee_name", "employee_club", "employee_team", "evaluator_user_id", "evaluator_name", "evaluator_club", "evaluator_team", "relationship_type", "strength", "status", "year", "round"],
+                    ["KFP1-001", "=VLOOKUP(A2,user!A:E,3,FALSE)", "=VLOOKUP(A2,user!A:J,7,FALSE)", "=VLOOKUP(A2,user!A:J,8,FALSE)", "SUP-01", "=VLOOKUP(E2,user!A:E,3,FALSE)", "=VLOOKUP(E2,user!A:J,7,FALSE)", "=VLOOKUP(E2,user!A:J,8,FALSE)", "Supervisor", "", "Active", "2026", "2"],
+                ],
+                row_count=2,
+            )
+
+            sid = "FAKE_TEAM_BETA_SID"
+            gc = _FakeGspreadClient({sid: _FakeSpreadsheet(sid, {"user": ws_user, "team_member": ws_tm, "master_evaluations": ws_me})})
+            fake_acc = {"source_file": "EmployeeList-test.xlsx", "working_ids": {"KFP1-001", "KFP1-002", "SUP-01", "SUP-02"}}
+
+            preview = preview_team_excel_sync(
+                gc,
+                excel_sheet_name="Team Beta",
+                target_team_name="Team Beta",
+                target_spreadsheet_id=sid,
+                excel_file_path=xlsx_path,
+                account_info=fake_acc,
+                evaluation_year="2026",
+                evaluation_round="2",
+            )
+
+            # Dry run makes no writes
+            dry = apply_team_excel_sync(gc, preview, approve_excel_sync=False)
+            self.assertEqual(dry["status"], "DRY_RUN")
+            self.assertEqual(ws_tm.added_rows, 0)
+
+            # Protected system spreadsheets must be rejected
+            for protected_sid in (FINAL_MASTER_SPREADSHEET_ID, REPORT_SPREADSHEET_ID):
+                bad_preview = dict(preview, target_spreadsheet_id=protected_sid)
+                with self.assertRaises(PermissionError):
+                    apply_team_excel_sync(gc, bad_preview, approve_excel_sync=True)
+
+            # Apply #1
+            res1 = apply_team_excel_sync(gc, preview, approve_excel_sync=True, remove_extra_supervisors=True)
+            self.assertEqual(res1["status"], "APPLIED")
+            self.assertEqual(res1["tm_ids_added"], 1)
+            self.assertGreater(ws_tm.added_rows, 0)
+            self.assertEqual(res1["tm_spill_cleared"], ["J2"])
+            self.assertGreater(res1["tm_formulas_repaired"], 0)
+            self.assertEqual(res1["me_extra_sup_deleted"], 1)
+            self.assertEqual(res1["me_rels_added"], 4)  # 2 Supervisors + 2 Peers
+            self.assertGreater(res1["me_formulas_repaired"], 0)
+            # Verify formula copied with adjusted row numbers on newly appended master_evaluations rows
+            self.assertTrue(ws_me._formulas[1][5].startswith("=VLOOKUP(E2"))
+            self.assertTrue(ws_me._formulas[2][5].startswith("=VLOOKUP(E3"))
+
+            # Apply #2 (Idempotency check — even without re-running preview!)
+            res2 = apply_team_excel_sync(gc, preview, approve_excel_sync=True, remove_extra_supervisors=True)
+            self.assertEqual(res2["tm_ids_added"], 0)
+            self.assertEqual(res2["me_rels_added"], 0)
+            self.assertEqual(res2["me_extra_sup_deleted"], 0)
+
+    def test_in_memory_bytes_preview_and_rbac_rescan_outcomes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "Uploaded.xlsx"
+            _write_synthetic_xlsx(
+                xlsx_path,
+                {
+                    "Team Gamma": [
+                        ["Team Gamma"],
+                        ["Staff", "1"],
+                        ["No", "ID", "Name", "ID", "Direct Supervisor", "ID", "Team member", "ID", "Colleague"],
+                        ["1", "KFP1-010", "Emp 10", "SUP-10", "Sup Ten", "#N/A", "", "KFP1-011", "Emp 11"],
+                    ]
+                },
+            )
+            xlsx_bytes = xlsx_path.read_bytes()
+
+        ws_user = _FakeWorksheet(1, "user", [["user_id", "user_supervisor_id"], ["KFP1-010", ""], ["SUP-10", ""]])
+        ws_tm = _FakeWorksheet(2, "team_member", [["user_id", "user_supervisor_id"]])
+        ws_me = _FakeWorksheet(
+            3,
+            "master_evaluations",
+            [["employee_user_id", "employee_name", "employee_club", "employee_team", "evaluator_user_id", "evaluator_name", "evaluator_club", "evaluator_team", "relationship_type", "strength", "status", "year", "round"]],
+        )
+        sid = "FAKE_GAMMA_SID"
+        gc = _FakeGspreadClient({sid: _FakeSpreadsheet(sid, {"user": ws_user, "team_member": ws_tm, "master_evaluations": ws_me})})
+        fake_acc = {"source_file": "EmployeeList-test.xlsx", "working_ids": {"KFP1-010", "KFP1-011", "SUP-10"}}
+
+        preview = preview_team_excel_sync(
+            gc,
+            excel_sheet_name="Team Gamma",
+            target_team_name="Team Gamma",
+            target_spreadsheet_id=sid,
+            excel_bytes=xlsx_bytes,
+            excel_filename="Uploaded.xlsx",
+            account_info=fake_acc,
+        )
+        self.assertEqual(preview["excel_member_ids"], ["KFP1-010"])
+        self.assertEqual(preview["excel_sup_by_emp"], {"KFP1-010": "SUP-10"})
+
+        # Viewer must be rejected
+        with self.assertRaises(PermissionError):
+            execute_team_excel_sync_with_rescan("viewer", gc, preview, snapshot={"reports": {}})
+
+        # Happy path with rescan
+        res_ok = execute_team_excel_sync_with_rescan(
+            "admin",
+            gc,
+            preview,
+            snapshot={"reports": {}},
+            rescan_fn=lambda **kw: {"snapshot": {"rescanned": True}},
+        )
+        self.assertEqual(res_ok["status"], "synced_and_refreshed")
+        self.assertEqual(res_ok["snapshot"], {"rescanned": True})
+
+        # Persistence error handled distinctly
+        def _fail_persist(**kw):
+            raise SnapshotPersistenceError("disk full", {"in_mem": True}, OSError("disk full"))
+
+        res_persist = execute_team_excel_sync_with_rescan(
+            "admin", gc, preview, snapshot={"reports": {}}, rescan_fn=_fail_persist
+        )
+        self.assertEqual(res_persist["status"], "synced_but_persistence_failed")
+        self.assertEqual(res_persist["snapshot"], {"in_mem": True})
+
+        # Rescan error handled distinctly
+        def _fail_rescan(**kw):
+            raise TeamRescanError("quota error")
+
+        res_err = execute_team_excel_sync_with_rescan(
+            "admin", gc, preview, snapshot={"reports": {}}, rescan_fn=_fail_rescan
+        )
+        self.assertEqual(res_err["status"], "synced_but_refresh_failed")
+        self.assertIsNone(res_err["snapshot"])
+
+    def test_overview_excel_upload_ui_rbac_and_render(self):
+        from streamlit.testing.v1 import AppTest
+
+        def _render_panel(role_arg: str):
+            import pandas as pd
+
+            from src.ui.page_overview import render_team_excel_sync_panel
+
+            fake_snapshot = {
+                "reports": {
+                    "project_tracker": pd.DataFrame([
+                        {"Team Name": "Packing T", "Spreadsheet ID": "FAKE_SID_1"}
+                    ])
+                }
+            }
+            render_team_excel_sync_panel(fake_snapshot, role=role_arg)
+
+        # Viewer sees read-only notice, no uploader
+        at_viewer = AppTest.from_function(_render_panel, args=("viewer",)).run(timeout=15)
+        self.assertEqual(len(at_viewer.exception), 0)
+        self.assertTrue(any("Fix Team Issues from Uploaded Excel" in sh.value for sh in at_viewer.subheader))
+        self.assertTrue(any("read-only" in info.value.lower() for info in at_viewer.info))
+
+        # Admin sees the panel and prompt to upload .xlsx without error
+        at_admin = AppTest.from_function(_render_panel, args=("admin",)).run(timeout=15)
+        self.assertEqual(len(at_admin.exception), 0)
+        self.assertTrue(any("Upload a `.xlsx` file" in info.value for info in at_admin.info))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,16 +1,28 @@
-"""Overview page: reuses Team Progress visualization and guarded Master synchronization."""
+"""Overview page: reuses Team Progress visualization, Excel-based team issue fix, and guarded Master synchronization."""
 
+import hashlib
 from typing import Any, Callable, Mapping
 
 import pandas as pd
 import streamlit as st
 
-from src.config import FINAL_MASTER_SPREADSHEET_ID, FINAL_MASTER_WORKSHEET_GID
+from src.config import (
+    DEFAULT_EVALUATION_ROUND,
+    DEFAULT_EVALUATION_YEAR,
+    FINAL_MASTER_SPREADSHEET_ID,
+    FINAL_MASTER_WORKSHEET_GID,
+)
 from src.formalize_dashboard import (
     compute_preview_source_hash,
     prepare_master_export_preview,
 )
+from src.registry import load_spreadsheet_registry
 from src.sheets_client import get_authenticated_gspread_client
+from src.team_excel_sync import (
+    execute_team_excel_sync_with_rescan,
+    list_xlsx_sheet_names,
+    preview_team_excel_sync,
+)
 from src.ui.components import is_admin_role, render_kpi_strip, render_readonly_notice
 from src.ui.tab_formalize import (
     assert_admin_role,
@@ -123,17 +135,319 @@ def build_team_sync_readiness_table(
     return pd.DataFrame(rows)
 
 
+def _available_team_options(
+    snapshot: dict | None,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+) -> tuple[list[str], dict[str, str]]:
+    """Return sorted team names and team->spreadsheet_id map from snapshot and/or local registry."""
+    sid_by_team: dict[str, str] = {}
+    if isinstance(snapshot, dict):
+        df_tracker = (snapshot.get("reports") or {}).get("project_tracker")
+        if df_tracker is not None and not df_tracker.empty and "Team Name" in df_tracker.columns:
+            has_sid = "Spreadsheet ID" in df_tracker.columns
+            for _, row in df_tracker.iterrows():
+                tname = str(row.get("Team Name", "")).strip()
+                sid = str(row.get("Spreadsheet ID", "")).strip() if has_sid else ""
+                if tname and tname not in sid_by_team:
+                    sid_by_team[tname] = sid
+
+    if not sid_by_team:
+        try:
+            reg = registry_fn()
+            if isinstance(reg, dict):
+                for tname, info in reg.items():
+                    clean_name = str(tname).strip()
+                    if clean_name and isinstance(info, dict):
+                        sid_by_team[clean_name] = str(info.get("spreadsheet_id", "")).strip()
+        except Exception:
+            pass
+
+    return sorted(sid_by_team.keys()), sid_by_team
+
+
+def render_team_excel_sync_panel(
+    snapshot: dict | None,
+    role: str = "viewer",
+    on_cache_clear: Callable[[], None] | None = None,
+    *,
+    client_fn: Callable[[], Any] = get_authenticated_gspread_client,
+    preview_fn: Callable[..., dict[str, Any]] = preview_team_excel_sync,
+    execute_fn: Callable[..., dict[str, Any]] = execute_team_excel_sync_with_rescan,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+) -> None:
+    """Render Admin-only panel in Overview to fix a team Google Sheet by uploading its Excel file."""
+    with st.container(border=True):
+        st.subheader("Fix Team Issues from Uploaded Excel")
+        st.caption(
+            "Upload a team Excel workbook (`.xlsx`) to filter working employees against Account data, "
+            "fairly redistribute multi-supervisor assignments, deduplicate `team_member`, repair `#REF!` / lookup formulas, "
+            "and sync missing relationships to the team Google Sheet."
+        )
+
+        if not is_admin_role(role):
+            render_readonly_notice("Fix Team Issues from Uploaded Excel")
+            return
+
+        uploaded_file = st.file_uploader(
+            "Upload Team Excel (.xlsx)",
+            type=["xlsx"],
+            key="overview_excel_sync_uploader",
+            help="Parsed in memory only. Employee PII is never written to local disk.",
+        )
+
+        team_names, sid_by_team = _available_team_options(snapshot, registry_fn=registry_fn)
+        if not uploaded_file:
+            st.info("Upload a `.xlsx` file above to choose its worksheet tab and preview changes for a team.")
+            return
+
+        excel_bytes = uploaded_file.getvalue()
+        excel_filename = str(getattr(uploaded_file, "name", "uploaded_team.xlsx") or "uploaded_team.xlsx")
+        file_sha = hashlib.sha256(excel_bytes).hexdigest()[:16]
+
+        try:
+            sheet_names = list_xlsx_sheet_names(excel_bytes)
+        except Exception as exc:
+            st.error(f"Could not read worksheets from `{excel_filename}` ({type(exc).__name__}): {exc}")
+            return
+
+        if not sheet_names:
+            st.warning(f"No worksheets found inside `{excel_filename}`.")
+            return
+
+        col_sheet, col_team = st.columns(2)
+        with col_sheet:
+            selected_sheet = st.selectbox(
+                "Excel Worksheet Tab",
+                options=sheet_names,
+                key="overview_excel_sync_sheet",
+            )
+
+        # Auto-default target team to match the selected Excel sheet name if present
+        default_team_idx = 0
+        norm_sheet = str(selected_sheet or "").strip().lower()
+        for idx, tname in enumerate(team_names):
+            if tname.strip().lower() == norm_sheet:
+                default_team_idx = idx
+                break
+
+        with col_team:
+            if team_names:
+                selected_team = st.selectbox(
+                    "Target Team Google Sheet",
+                    options=team_names,
+                    index=default_team_idx,
+                    key="overview_excel_sync_team",
+                )
+            else:
+                selected_team = st.text_input(
+                    "Target Team Name",
+                    value=str(selected_sheet or "").strip(),
+                    key="overview_excel_sync_team_text",
+                )
+
+        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns(4)
+        with opt_c1:
+            rebalance_multi = st.checkbox(
+                "Fairly redistribute multi-supervisors",
+                value=True,
+                key="overview_excel_sync_rebalance",
+            )
+        with opt_c2:
+            balance_power = float(
+                st.number_input(
+                    "Load-balance priority",
+                    min_value=0.5,
+                    max_value=5.0,
+                    value=2.0,
+                    step=0.5,
+                    key="overview_excel_sync_power",
+                    help="Higher values give stronger priority to supervisors with fewer subordinates.",
+                )
+            )
+        with opt_c3:
+            remove_extra_sups = st.checkbox(
+                "Remove extra/old Supervisor rows",
+                value=True,
+                key="overview_excel_sync_remove_extra_sup",
+            )
+        with opt_c4:
+            remove_not_working = st.checkbox(
+                "Remove non-working IDs",
+                value=False,
+                key="overview_excel_sync_remove_nw",
+            )
+
+        current_preview_key = (
+            file_sha,
+            str(selected_sheet or "").strip(),
+            str(selected_team or "").strip(),
+            bool(rebalance_multi),
+            balance_power,
+        )
+
+        if st.button(
+            "Preview Changes & Supervisor Balance",
+            key="overview_excel_sync_preview_btn",
+            width="stretch",
+        ):
+            assert_admin_role(role, "preview team Excel sync")
+            try:
+                gc = client_fn()
+                eval_year = str(
+                    (snapshot or {}).get("summary", {}).get("Evaluation Year")
+                    or DEFAULT_EVALUATION_YEAR
+                )
+                eval_round = str(
+                    (snapshot or {}).get("summary", {}).get("Evaluation Round")
+                    or DEFAULT_EVALUATION_ROUND
+                )
+                preview = preview_fn(
+                    gc,
+                    excel_sheet_name=str(selected_sheet),
+                    target_team_name=str(selected_team).strip(),
+                    target_spreadsheet_id=sid_by_team.get(str(selected_team).strip(), ""),
+                    excel_bytes=excel_bytes,
+                    excel_filename=excel_filename,
+                    evaluation_year=eval_year,
+                    evaluation_round=eval_round,
+                    rebalance_existing_multi_sup=bool(rebalance_multi),
+                    balance_weight_power=balance_power,
+                )
+                st.session_state["overview_excel_sync_preview"] = preview
+                st.session_state["overview_excel_sync_preview_key"] = current_preview_key
+                st.session_state["overview_excel_sync_result"] = None
+            except Exception as exc:
+                st.session_state["overview_excel_sync_preview"] = None
+                st.session_state["overview_excel_sync_preview_key"] = None
+                st.error(f"Preview failed ({type(exc).__name__}): {exc or repr(exc)}")
+
+        preview = st.session_state.get("overview_excel_sync_preview")
+        preview_is_fresh = (
+            isinstance(preview, dict)
+            and st.session_state.get("overview_excel_sync_preview_key") == current_preview_key
+        )
+        if isinstance(preview, dict) and not preview_is_fresh:
+            st.warning(
+                "Upload, worksheet tab, target team, or balancing options changed since the last preview. "
+                "Click **Preview Changes & Supervisor Balance** again before applying."
+            )
+
+        if preview_is_fresh:
+            render_kpi_strip([
+                {"label": "Working Members (Excel)", "value": len(preview.get("excel_member_ids") or [])},
+                {"label": "+Team Member IDs", "value": len(preview.get("missing_tm_ids") or [])},
+                {"label": "+Relationships", "value": len(preview.get("missing_rels") or [])},
+                {"label": "Extra Supervisors", "value": len(preview.get("extra_sup_me_rows") or [])},
+                {"label": "Duplicate Roster IDs", "value": len(preview.get("dup_tm_ids") or [])},
+                {"label": "Non-Working Excluded", "value": len(preview.get("not_working_members") or [])},
+            ])
+
+            if preview.get("missing_from_user_tab"):
+                st.warning(
+                    f"{len(preview['missing_from_user_tab'])} Excel member(s) were not found in the sheet's `user` tab: "
+                    f"`{', '.join(preview['missing_from_user_tab'][:15])}`"
+                )
+            if preview.get("live_not_working_ids"):
+                st.info(
+                    f"{len(preview['live_not_working_ids'])} non-working ID(s) detected on the live team sheet: "
+                    f"`{', '.join(preview['live_not_working_ids'][:15])}`"
+                )
+
+            df_sup_bal = preview.get("df_sup_balance")
+            if isinstance(df_sup_bal, pd.DataFrame) and not df_sup_bal.empty:
+                st.markdown("**Balanced Supervisor Workload Distribution**")
+                st.dataframe(df_sup_bal, width="stretch", hide_index=True)
+
+            df_multi = preview.get("df_multi_sup")
+            if isinstance(df_multi, pd.DataFrame) and not df_multi.empty:
+                with st.expander(f"Multi-Supervisor Selections ({len(df_multi)})", expanded=False):
+                    st.dataframe(df_multi, width="stretch", hide_index=True)
+
+            df_extra = preview.get("df_extra_sup_me")
+            if isinstance(df_extra, pd.DataFrame) and not df_extra.empty:
+                with st.expander(f"Extra / Mismatched Supervisor Rows to Remove ({len(df_extra)})", expanded=False):
+                    st.dataframe(df_extra, width="stretch", hide_index=True)
+
+            confirm_apply = st.checkbox(
+                f"I reviewed the preview above and confirm updating `{preview['target_team_name']}` Google Sheet.",
+                value=False,
+                key="overview_excel_sync_confirm",
+            )
+            if st.button(
+                "Apply Fix to Team Google Sheet",
+                key="overview_excel_sync_apply_btn",
+                type="primary",
+                disabled=not confirm_apply,
+                width="stretch",
+            ):
+                assert_admin_role(role, "apply team Excel sync")
+                try:
+                    gc = client_fn()
+                    exec_result = execute_fn(
+                        role,
+                        gc,
+                        preview,
+                        snapshot=snapshot,
+                        remove_extra_supervisors=bool(remove_extra_sups),
+                        remove_not_working_rows=bool(remove_not_working),
+                    )
+                    st.session_state["overview_excel_sync_result"] = exec_result
+                    sync_sum = exec_result.get("sync_summary") or {}
+                    record_stage_audit_event(
+                        "overview_excel_team_sync",
+                        role,
+                        f"Synced '{preview['target_team_name']}' from Excel "
+                        f"(+tm={sync_sum.get('tm_ids_added', 0)}, +rels={sync_sum.get('me_rels_added', 0)}, "
+                        f"extra_sup_del={sync_sum.get('me_extra_sup_deleted', 0)}, "
+                        f"status={exec_result.get('status')})",
+                    )
+                    if exec_result.get("status") in {"synced_and_refreshed", "synced_but_persistence_failed"}:
+                        if on_cache_clear is not None:
+                            on_cache_clear()
+                        st.session_state["_select_latest_snapshot"] = True
+                except Exception as exc:
+                    st.error(f"Apply failed ({type(exc).__name__}): {exc or repr(exc)}")
+
+        exec_result = st.session_state.get("overview_excel_sync_result")
+        if isinstance(exec_result, dict):
+            status = str(exec_result.get("status", ""))
+            sync_sum = exec_result.get("sync_summary") or {}
+            msg = (
+                f"Updated `{sync_sum.get('team_name', '')}`: "
+                f"user cells={sync_sum.get('user_cells_updated', 0)}, "
+                f"+team_member={sync_sum.get('tm_ids_added', 0)}, "
+                f"deduplicated={len(sync_sum.get('tm_deduplicated_users') or [])}, "
+                f"spill cleared={len(sync_sum.get('tm_spill_cleared') or []) + len(sync_sum.get('me_spill_cleared') or [])}, "
+                f"formulas repaired={sync_sum.get('tm_formulas_repaired', 0) + sync_sum.get('me_formulas_repaired', 0)}, "
+                f"extra supervisors removed={sync_sum.get('me_extra_sup_deleted', 0)}, "
+                f"+relationships={sync_sum.get('me_rels_added', 0)}."
+            )
+            if status in {"synced_and_refreshed", "synced"}:
+                st.success(msg)
+            elif status == "synced_but_persistence_failed":
+                st.warning(f"{msg} Snapshot refreshed in memory, but disk persistence failed: {exec_result.get('refresh_error')}")
+            elif status == "synced_but_refresh_failed":
+                st.warning(f"{msg} Live team rescan failed: {exec_result.get('refresh_error')}")
+
+
 def render_overview_page(
     snapshot: dict | None,
     role: str = "viewer",
     report_id: str = "",
     on_cache_clear: Callable[[], None] | None = None,
 ) -> None:
-    """Render the Overview page reusing Tab 1 progress visualization + guarded sync."""
+    """Render the Overview page reusing Tab 1 progress visualization + Excel fix + guarded sync."""
     render_monitor_tab(
         snapshot,
         role=role,
         report_id=report_id,
+        on_cache_clear=on_cache_clear,
+    )
+
+    st.divider()
+    render_team_excel_sync_panel(
+        snapshot,
+        role=role,
         on_cache_clear=on_cache_clear,
     )
 
