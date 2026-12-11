@@ -316,9 +316,11 @@ def render_team_excel_sync_panel(
                 st.session_state["overview_excel_sync_preview"] = preview
                 st.session_state["overview_excel_sync_preview_key"] = current_preview_key
                 st.session_state["overview_excel_sync_result"] = None
+                st.session_state["overview_excel_sync_error"] = ""
             except Exception as exc:
                 st.session_state["overview_excel_sync_preview"] = None
                 st.session_state["overview_excel_sync_preview_key"] = None
+                st.session_state["overview_excel_sync_error"] = ""
                 st.error(f"Preview failed ({type(exc).__name__}): {exc or repr(exc)}")
 
         preview = st.session_state.get("overview_excel_sync_preview")
@@ -373,13 +375,25 @@ def render_team_excel_sync_panel(
                 value=False,
                 key="overview_excel_sync_confirm",
             )
-            if st.button(
-                "Apply Fix to Team Google Sheet",
-                key="overview_excel_sync_apply_btn",
-                type="primary",
-                disabled=not confirm_apply,
-                width="stretch",
-            ):
+            btn_col, link_col = st.columns([3, 1])
+            with link_col:
+                target_sid_val = str(preview.get("target_spreadsheet_id", "")).strip()
+                if target_sid_val:
+                    st.link_button(
+                        f"Open '{preview['target_team_name']}' Sheet",
+                        f"https://docs.google.com/spreadsheets/d/{target_sid_val}/edit",
+                        type="secondary",
+                        width="stretch",
+                    )
+            with btn_col:
+                apply_clicked = st.button(
+                    "Apply Fix to Team Google Sheet",
+                    key="overview_excel_sync_apply_btn",
+                    type="primary",
+                    disabled=not confirm_apply,
+                    width="stretch",
+                )
+            if apply_clicked:
                 assert_admin_role(role, "apply team Excel sync")
                 try:
                     gc = client_fn()
@@ -392,6 +406,7 @@ def render_team_excel_sync_panel(
                         remove_not_working_rows=bool(remove_not_working),
                     )
                     st.session_state["overview_excel_sync_result"] = exec_result
+                    st.session_state["overview_excel_sync_error"] = ""
                     sync_sum = exec_result.get("sync_summary") or {}
                     record_stage_audit_event(
                         "overview_excel_team_sync",
@@ -406,7 +421,18 @@ def render_team_excel_sync_panel(
                             on_cache_clear()
                         st.session_state["_select_latest_snapshot"] = True
                 except Exception as exc:
-                    st.error(f"Apply failed ({type(exc).__name__}): {exc or repr(exc)}")
+                    st.session_state["overview_excel_sync_error"] = f"Apply failed ({type(exc).__name__}): {exc or repr(exc)}"
+
+            sync_err = str(st.session_state.get("overview_excel_sync_error") or "").strip()
+            if sync_err:
+                st.error(sync_err)
+                target_sid_val = str(preview.get("target_spreadsheet_id", "")).strip()
+                if target_sid_val:
+                    st.link_button(
+                        f"Open '{preview['target_team_name']}' Google Sheet",
+                        f"https://docs.google.com/spreadsheets/d/{target_sid_val}/edit",
+                        type="secondary",
+                    )
 
         exec_result = st.session_state.get("overview_excel_sync_result")
         if isinstance(exec_result, dict):
@@ -428,6 +454,18 @@ def render_team_excel_sync_panel(
                 st.warning(f"{msg} Snapshot refreshed in memory, but disk persistence failed: {exec_result.get('refresh_error')}")
             elif status == "synced_but_refresh_failed":
                 st.warning(f"{msg} Live team rescan failed: {exec_result.get('refresh_error')}")
+            if sync_sum.get("user_tab_protected"):
+                st.warning(
+                    "The `user` tab is protected for the service account, so `user_supervisor_id` could not be updated there. "
+                    "Open the Google Sheet to update the `user` tab or remove protection."
+                )
+                sid_link = str(sync_sum.get("spreadsheet_id", "")).strip()
+                if sid_link:
+                    st.link_button(
+                        f"Open '{sync_sum.get('team_name', '')}' Google Sheet",
+                        f"https://docs.google.com/spreadsheets/d/{sid_link}/edit",
+                        type="secondary",
+                    )
 
 
 def render_overview_page(

@@ -920,6 +920,7 @@ def apply_team_excel_sync(
         "spreadsheet_id": sid,
         "team_name": team_name,
         "user_cells_updated": 0,
+        "user_tab_protected": False,
         "tm_ids_added": 0,
         "tm_deduplicated_users": [],
         "tm_spill_cleared": [],
@@ -984,13 +985,19 @@ def apply_team_excel_sync(
                                     "values": [[name_by_uid[target_sup]]],
                                 })
                 if user_updates:
-                    call_with_429_retry(
-                        ws_user.batch_update,
-                        user_updates,
-                        value_input_option="USER_ENTERED",
-                        context="update user tab supervisor columns",
-                    )
-                    summary["user_cells_updated"] = len(user_updates)
+                    try:
+                        call_with_429_retry(
+                            ws_user.batch_update,
+                            user_updates,
+                            value_input_option="USER_ENTERED",
+                            context="update user tab supervisor columns",
+                        )
+                        summary["user_cells_updated"] = len(user_updates)
+                    except Exception as exc:
+                        if _is_protected_cell_error(exc):
+                            summary["user_tab_protected"] = True
+                        else:
+                            raise
 
     # 2. team_member: idempotent live append, deduplicate, clear #REF! spill blockers, repair B:J formulas, sync non-formula supervisors
     ws_tm = call_with_429_retry(sh.worksheet, "team_member", context="open team_member")
