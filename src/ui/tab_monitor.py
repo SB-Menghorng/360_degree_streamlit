@@ -2980,7 +2980,9 @@ def _render_not_working_resolution_panel(
                             "Tab": "master_evaluations",
                             "Sheet Row": r["sheet_row_number"],
                             "Employee ID": r["employee_user_id"],
+                            "Employee Name": r.get("employee_name", ""),
                             "Evaluator ID": r["evaluator_user_id"],
+                            "Evaluator Name": r.get("evaluator_name", ""),
                             "Relationship": r.get("relationship_type", ""),
                             "Matched As": ", ".join(r.get("matched_roles", [])),
                         }

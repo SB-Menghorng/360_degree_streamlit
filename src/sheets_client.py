@@ -1603,11 +1603,17 @@ def find_not_working_rows(
             continue
         rel_idx = me_cols.get("relationship_type")
         rel_val = str(row[rel_idx]).strip() if rel_idx is not None and rel_idx < len(row) else ""
+        emp_name_idx = me_cols.get("employee_name")
+        emp_name_val = str(row[emp_name_idx]).strip() if emp_name_idx is not None and emp_name_idx < len(row) else ""
+        eval_name_idx = me_cols.get("evaluator_name")
+        eval_name_val = str(row[eval_name_idx]).strip() if eval_name_idx is not None and eval_name_idx < len(row) else ""
         me_rows.append(
             {
                 "sheet_row_number": idx + 1,
                 "employee_user_id": emp_id,
+                "employee_name": emp_name_val,
                 "evaluator_user_id": eval_id,
+                "evaluator_name": eval_name_val,
                 "relationship_type": rel_val,
                 "matched_roles": matched_roles,
             }
