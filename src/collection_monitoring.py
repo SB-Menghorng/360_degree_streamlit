@@ -922,10 +922,10 @@ def run_collection_monitoring(
         seen_name_issues: set[tuple[str, str, str, str]] = set()
         seen_pair_rels: dict[tuple[str, str], str] = {}
         seen_pair_conflicts: set[tuple[str, str, str]] = set()
-        seen_5tuple: set[tuple[str, int, str, str, str]] = set()
+        seen_5tuple: dict[tuple[str, int, str, str, str], dict[str, Any]] = {}
         unverified_round_logged = False
 
-        for row in df_me.to_dict("records"):
+        for data_row_idx, row in enumerate(df_me.to_dict("records"), start=1):
             if is_template_or_empty_evaluation_row(row):
                 continue
 
@@ -1120,22 +1120,46 @@ def run_collection_monitoring(
                 )
                 continue
 
-            # 5-tuple duplicate check
-            dup_key = (evaluation_year, evaluation_round, emp_id, eval_id, canon_rel)
-            if dup_key in seen_5tuple:
+            # 5-tuple duplicate check (strictly year, round, employee_id, evaluator_id, relationship_type)
+            dup_key = (row_year, row_round, emp_id, eval_id, canon_rel)
+            first_match = seen_5tuple.get(dup_key)
+            if first_match is not None:
                 invalid_issue_emps.add(emp_key)
+                cur_emp_name = normalize_person_name(row.get("employee_name", ""))
+                cur_eval_name = normalize_person_name(row.get("evaluator_name", ""))
+                name_diff_cols: list[str] = []
+                if cur_emp_name.casefold() != first_match["emp_name"].casefold():
+                    name_diff_cols.append("employee_name")
+                if cur_eval_name.casefold() != first_match["eval_name"].casefold():
+                    name_diff_cols.append("evaluator_name")
+                desc = (
+                    f"Duplicate relationship ({row_year} R{row_round}: {emp_id}->{eval_id}, {canon_rel}) "
+                    f"at data row #{data_row_idx}, matching earlier data row #{first_match['data_row_idx']}."
+                )
+                rec_action = "Remove duplicate row in master_evaluations."
+                if name_diff_cols:
+                    diff_label = " and ".join(name_diff_cols)
+                    desc += f" Warning: {diff_label} differs between these rows (IDs are identical)."
+                    rec_action = (
+                        f"Verify {diff_label} and IDs between data rows #{first_match['data_row_idx']} "
+                        f"and #{data_row_idx} before deleting; fix the wrong ID or remove the duplicate row."
+                    )
                 issue_rows.append(
                     _build_issue(
                         evaluation_year, evaluation_round, issue_counter, team_name, emp_key,
                         "DUPLICATE_RELATIONSHIP", canon_rel, "Unique relationship",
-                        f"{emp_id}->{eval_id} ({canon_rel})",
-                        "Duplicate relationship within the same evaluation year and round.",
-                        "Remove duplicate row in master_evaluations.",
+                        f"{emp_id}->{eval_id} ({canon_rel}, {row_year} R{row_round})",
+                        desc,
+                        rec_action,
                     )
                 )
                 continue
 
-            seen_5tuple.add(dup_key)
+            seen_5tuple[dup_key] = {
+                "data_row_idx": data_row_idx,
+                "emp_name": normalize_person_name(row.get("employee_name", "")),
+                "eval_name": normalize_person_name(row.get("evaluator_name", "")),
+            }
 
             # Cross-role duplicate check: same (employee_id, evaluator_id) under multiple relationship types
             pair_key = (emp_id, eval_id)
