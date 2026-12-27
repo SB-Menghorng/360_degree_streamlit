@@ -27,25 +27,7 @@ _ROADMAP_NODES: list[dict[str, str]] = [
         "section": "Overview",
         "step": "Stage 1",
         "title": "Overview",
-        "subtitle": "Team Progress & Sync Status",
-    },
-    {
-        "section": "Collect Updates",
-        "step": "Stage 2",
-        "title": "Collect Updates",
-        "subtitle": "Checkpoints & Team Sheets",
-    },
-    {
-        "section": "Data Processing",
-        "step": "Stage 3",
-        "title": "Data Processing",
-        "subtitle": "Validate, Accounting Check & Fix",
-    },
-    {
-        "section": "Export",
-        "step": "Stage 4",
-        "title": "Export",
-        "subtitle": "Configure Target & Publish",
+        "subtitle": "Team Progress, Manual Cleanup & Collect/Export",
     },
 ]
 
@@ -648,7 +630,7 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
 
     if not is_admin_role(role):
         st.info(
-            "Read-Only Mode (Viewer): You can inspect all five sections and workflow progress. "
+            "Read-Only Mode (Viewer): You can inspect Home and Overview and workflow progress. "
             "Administrative actions require Admin sign-in."
         )
 
@@ -675,48 +657,37 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
             f"{next_action['description']}"
         )
         if act_col2.button(
-            f"{next_action['label']} →",
+            "Open Overview →",
             key="home_next_action_btn",
             type="primary",
             width="stretch",
         ):
-            navigate_to_section(next_action["section"])
+            navigate_to_section("Overview")
             st.rerun()
 
-    st.markdown("### End-to-End Single-Pipeline Roadmap")
-    st.caption("Select any stage card below to open its workspace directly.")
+    st.markdown("### Workflow Workspace")
+    st.caption("Open Overview for live monitoring, manual cleanup, and final collection/export.")
 
-    cols = st.columns([4, 0.6, 4, 0.6, 4, 0.6, 4], vertical_alignment="center")
-    for idx, node in enumerate(_ROADMAP_NODES):
-        node_col = cols[idx * 2]
+    for node in _ROADMAP_NODES:
         section_name = node["section"]
         stage_info = stages[section_name]
         is_current = section_name == current_stage
 
-        with node_col:
-            with st.container(border=True):
-                active_tag = " • **Active**" if is_current else ""
-                st.caption(f"{node['step']}{active_tag}")
-                st.markdown(f"**{node['title']}**")
-                st.markdown(format_status_badge(stage_info["status"]))
-                st.caption(f"{node['subtitle']} — {stage_info['detail']}")
-                btn_key = f"home_node_{section_name.lower().replace(' ', '_')}_btn"
-                if st.button(
-                    f"Open {node['title']}",
-                    key=btn_key,
-                    type="primary" if is_current else "secondary",
-                    width="stretch",
-                ):
-                    navigate_to_section(section_name)
-                    st.rerun()
-
-        if idx < len(_ROADMAP_NODES) - 1:
-            arrow_col = cols[idx * 2 + 1]
-            arrow_col.markdown(
-                "<div style='display:flex; align-items:center; justify-content:center; height:100%; "
-                "padding-top:3.2rem; color:#64748B; font-size:1.35rem; font-weight:700;'>→</div>",
-                unsafe_allow_html=True,
-            )
+        with st.container(border=True):
+            active_tag = " • **Active**" if is_current else ""
+            st.caption(f"{node['step']}{active_tag}")
+            st.markdown(f"**{node['title']}**")
+            st.markdown(format_status_badge(stage_info["status"]))
+            st.caption(f"{node['subtitle']} — {stage_info['detail']}")
+            btn_key = f"home_node_{section_name.lower().replace(' ', '_')}_btn"
+            if st.button(
+                f"Open {node['title']}",
+                key=btn_key,
+                type="primary",
+                width="stretch",
+            ):
+                navigate_to_section(section_name)
+                st.rerun()
 
     _render_most_selected_peers_section(snapshot, summary)
 

@@ -1,0 +1,247 @@
+"""Offline unit and AppTest coverage for Overview Collect & Export Team Relationships."""
+
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+import gspread
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.config import EVALUATION_COLUMNS, FINAL_MASTER_SPREADSHEET_ID
+from src.overview_collect_export import (
+    _col_index_to_letter,
+    collect_and_filter_team_relationships,
+    parse_spreadsheet_id,
+    write_relationships_to_google_sheet,
+)
+
+
+class _FakeWorksheet:
+    def __init__(self, title: str, rows: int = 10, cols: int = 10):
+        self.title = title
+        self.row_count = rows
+        self.col_count = cols
+        self.cleared_ranges: list[list[str]] = []
+        self.updates: list[tuple[str, list[list[str]], str]] = []
+        self.resized_to: tuple[int, int] | None = None
+
+    def resize(self, rows: int, cols: int) -> None:
+        self.row_count = rows
+        self.col_count = cols
+        self.resized_to = (rows, cols)
+
+    def batch_clear(self, ranges: list[str]) -> None:
+        self.cleared_ranges.append(list(ranges))
+
+    def update(self, values: list[list[str]], range_name: str, value_input_option: str = "USER_ENTERED") -> None:
+        self.updates.append((range_name, values, value_input_option))
+
+
+class _FakeSpreadsheet:
+    def __init__(self, title: str, worksheets: dict[str, _FakeWorksheet] | None = None):
+        self.title = title
+        self._worksheets: dict[str, _FakeWorksheet] = dict(worksheets or {})
+
+    def worksheet(self, name: str) -> _FakeWorksheet:
+        if name not in self._worksheets:
+            raise gspread.WorksheetNotFound(name)
+        return self._worksheets[name]
+
+    def add_worksheet(self, title: str, rows: int, cols: int) -> _FakeWorksheet:
+        ws = _FakeWorksheet(title=title, rows=rows, cols=cols)
+        self._worksheets[title] = ws
+        return ws
+
+
+class _FakeGspreadClient:
+    def __init__(self, spreadsheets: dict[str, _FakeSpreadsheet]):
+        self._spreadsheets = spreadsheets
+
+    def open_by_key(self, key: str) -> _FakeSpreadsheet:
+        return self._spreadsheets[key]
+
+
+def _make_collected_df() -> pd.DataFrame:
+    def _row(
+        emp_id: str,
+        eval_id: str,
+        rel: str,
+        year: str = "2026",
+        rnd: str = "2",
+        status: str = "ACTIVE",
+        team: str = "Alpha",
+        src_row: str = "2",
+    ) -> dict[str, str]:
+        row = {col: "" for col in EVALUATION_COLUMNS}
+        row.update({
+            "employee_user_id": emp_id,
+            "employee_name": f"Emp {emp_id}",
+            "evaluator_user_id": eval_id,
+            "evaluator_name": f"Eval {eval_id}",
+            "relationship_type": rel,
+            "year": year,
+            "status": status,
+            "evaluation_round": rnd,
+            "_source_team": team,
+            "_source_spreadsheet_id": f"sid_{team}",
+            "_source_row_number": src_row,
+        })
+        return row
+
+    return pd.DataFrame([
+        _row("KFP1-001", "KFP1-002", "Peer", src_row="2"),
+        _row("KFP1-001", "KFP1-002", "peer", team="Beta", src_row="3"),  # duplicate 5-tuple across teams
+        _row("KFP1-001", "KFP1-003", "Supervisor", src_row="4"),
+        _row("KFP1-001", "KFP1-004", "Subordinate", src_row="5"),
+        _row("KFP1-001", "KFP1-001", "Peer", src_row="6"),  # self-evaluation
+        _row("KFP1-001", "KFP1-005", "Peer", status="INACTIVE", src_row="7"),  # inactive
+        _row("KFP1-001", "KFP1-006", "Peer", year="2025", src_row="8"),  # other year
+        _row("KFP1-001", "KFP1-007", "Peer", rnd="1", src_row="9"),  # other round
+        _row("", "KFP1-008", "Peer", src_row="10"),  # invalid blank employee ID
+    ])
+
+
+def _app_render_collect_export_viewer() -> None:
+    from src.ui.page_overview import render_overview_collect_export_panel
+
+    render_overview_collect_export_panel(snapshot=None, role="viewer")
+
+
+class TestOverviewCollectExport(unittest.TestCase):
+    def test_parse_spreadsheet_id_and_col_letter(self):
+        sid = "1AbCdEfGhIjKlMnOpQrStUvWxYz_12345"
+        self.assertEqual(parse_spreadsheet_id(sid), sid)
+        self.assertEqual(
+            parse_spreadsheet_id(f"https://docs.google.com/spreadsheets/d/{sid}/edit#gid=0"),
+            sid,
+        )
+        for bad in ("", "   ", "short", "https://example.com/not-a-sheet"):
+            with self.assertRaises(ValueError):
+                parse_spreadsheet_id(bad)
+
+        self.assertEqual(_col_index_to_letter(1), "A")
+        self.assertEqual(_col_index_to_letter(14), "N")
+        self.assertEqual(_col_index_to_letter(26), "Z")
+        self.assertEqual(_col_index_to_letter(27), "AA")
+
+    def test_collect_and_filter_team_relationships(self):
+        df_fake = _make_collected_df()
+        fake_errors = [{"team_name": "Broken", "spreadsheet_id": "sid_bad", "error": "403"}]
+        registry = {
+            "Alpha": {"spreadsheet_id": "sid_Alpha"},
+            "Beta": {"spreadsheet_id": "sid_Beta"},
+            "Broken": {"spreadsheet_id": "sid_bad"},
+        }
+
+        with patch(
+            "src.overview_collect_export.collect_teams_with_progress",
+            return_value=(df_fake, fake_errors),
+        ):
+            res_all = collect_and_filter_team_relationships(
+                gc=None,  # type: ignore[arg-type]
+                registry=registry,
+                evaluation_year="2026",
+                evaluation_round="2",
+                relationship_types=("Peer", "Supervisor", "Subordinate"),
+                active_only=True,
+                delay_seconds=0.0,
+            )
+
+        self.assertEqual(res_all["summary"]["teams_attempted"], 3)
+        self.assertEqual(res_all["summary"]["teams_succeeded"], 2)
+        self.assertEqual(res_all["summary"]["teams_failed"], 1)
+        self.assertEqual(res_all["summary"]["clean_rows"], 3)
+        self.assertEqual(res_all["summary"]["issue_rows"], 3)
+        self.assertEqual(list(res_all["df_export"].columns), list(EVALUATION_COLUMNS))
+        self.assertEqual(
+            res_all["summary"]["relationship_counts"],
+            {"Peer": 1, "Supervisor": 1, "Subordinate": 1},
+        )
+        self.assertEqual(
+            set(res_all["df_issues"]["Issue Type"]),
+            {"DUPLICATE_RELATIONSHIP", "SELF_EVALUATION", "INVALID_EMPLOYEE"},
+        )
+
+        # Peer-only filter
+        with patch(
+            "src.overview_collect_export.collect_teams_with_progress",
+            return_value=(df_fake, []),
+        ):
+            res_peer = collect_and_filter_team_relationships(
+                gc=None,  # type: ignore[arg-type]
+                registry={"Alpha": {"spreadsheet_id": "sid_Alpha"}},
+                evaluation_year="2026",
+                evaluation_round="2",
+                relationship_types=("Peer",),
+                active_only=True,
+                delay_seconds=0.0,
+            )
+        self.assertEqual(res_peer["summary"]["clean_rows"], 1)
+        self.assertEqual(res_peer["df_export"]["relationship_type"].tolist(), ["Peer"])
+
+    def test_write_relationships_blocks_master_and_writes_existing_or_new_tab(self):
+        df_export = pd.DataFrame([
+            {col: f"v_{col}" for col in EVALUATION_COLUMNS},
+        ])
+        master_id = FINAL_MASTER_SPREADSHEET_ID or "MASTER_TEST_ID_12345"
+        fake_gc = _FakeGspreadClient({
+            "TARGET_SHEET_ID_12345": _FakeSpreadsheet(
+                "Target Book",
+                worksheets={"existing_tab": _FakeWorksheet("existing_tab", rows=1, cols=2)},
+            )
+        })
+
+        with self.assertRaises(PermissionError):
+            write_relationships_to_google_sheet(
+                fake_gc,  # type: ignore[arg-type]
+                df_export,
+                spreadsheet_id_or_url=master_id,
+                worksheet_name="any_tab",
+                master_spreadsheet_id=master_id,
+            )
+
+        # Existing tab (triggers resize + clear + header + data write)
+        res_existing = write_relationships_to_google_sheet(
+            fake_gc,  # type: ignore[arg-type]
+            df_export,
+            spreadsheet_id_or_url="https://docs.google.com/spreadsheets/d/TARGET_SHEET_ID_12345/edit",
+            worksheet_name="existing_tab",
+            master_spreadsheet_id=master_id,
+        )
+        ws_existing = fake_gc.open_by_key("TARGET_SHEET_ID_12345").worksheet("existing_tab")
+        self.assertEqual(res_existing["rows_written"], 1)
+        self.assertEqual(res_existing["columns_written"], len(EVALUATION_COLUMNS))
+        self.assertIsNotNone(ws_existing.resized_to)
+        self.assertTrue(len(ws_existing.cleared_ranges) == 1)
+        self.assertEqual(len(ws_existing.updates), 2)
+        end_col = _col_index_to_letter(len(EVALUATION_COLUMNS))
+        self.assertEqual(ws_existing.updates[0][0], f"A1:{end_col}1")
+        self.assertEqual(ws_existing.updates[1][0], f"A2:{end_col}2")
+
+        # Newly created tab
+        res_new = write_relationships_to_google_sheet(
+            fake_gc,  # type: ignore[arg-type]
+            df_export,
+            spreadsheet_id_or_url="TARGET_SHEET_ID_12345",
+            worksheet_name="new_export_tab",
+            master_spreadsheet_id=master_id,
+        )
+        self.assertEqual(res_new["worksheet_name"], "new_export_tab")
+        ws_new = fake_gc.open_by_key("TARGET_SHEET_ID_12345").worksheet("new_export_tab")
+        self.assertEqual(len(ws_new.updates), 2)
+
+    def test_viewer_sees_readonly_notice_without_collect_button(self):
+        at = AppTest.from_function(_app_render_collect_export_viewer, default_timeout=10).run()
+        self.assertEqual(at.exception, [])
+        self.assertTrue(any("Read-Only Mode" in info.value for info in at.info))
+        self.assertEqual([b for b in at.button if b.key == "overview_ce_collect_btn"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

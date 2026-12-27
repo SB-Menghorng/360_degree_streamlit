@@ -31,14 +31,11 @@ from src.ui.components import (
     render_readonly_notice,
     render_section_header,
 )
-from src.ui.page_collect import render_collect_page
-from src.ui.page_export import render_export_page
 from src.ui.page_home import render_home_page
 from src.ui.page_overview import render_overview_page
-from src.ui.page_processing import render_processing_page
 from src.ui.theme import inject_global_styles, stage_status_icon
 from src.workflow_state import (
-    NAV_SECTIONS,
+    SIDEBAR_NAV_SECTIONS,
     clear_local_session_snapshot,
     compute_workflow_stage_statuses,
     init_workflow_state,
@@ -207,7 +204,7 @@ def _main() -> None:
         st.divider()
         st.markdown("**Workflow Navigation**")
         nav_summary = compute_workflow_stage_statuses(snapshot)
-        pipeline_secs = ("Overview", "Collect Updates", "Data Processing", "Export")
+        pipeline_secs = ("Overview",)
         done_stages = sum(
             1 for sec in pipeline_secs if nav_summary["stages"][sec]["status"] == "Completed"
         )
@@ -216,7 +213,10 @@ def _main() -> None:
             text=f"Pipeline Progress: {done_stages}/{len(pipeline_secs)} stages completed",
         )
         active_section = str(st.session_state.get("nav_active_section", "Home"))
-        for idx, section_name in enumerate(NAV_SECTIONS, start=1):
+        if active_section not in SIDEBAR_NAV_SECTIONS:
+            active_section = "Home"
+            st.session_state["nav_active_section"] = "Home"
+        for idx, section_name in enumerate(SIDEBAR_NAV_SECTIONS, start=1):
             sec_status = nav_summary["stages"][section_name]["status"]
             icon = stage_status_icon(sec_status)
             btn_key = f"nav_btn_{section_name.lower().replace(' ', '_')}"
@@ -230,23 +230,18 @@ def _main() -> None:
                 st.rerun()
 
     active_section = str(st.session_state.get("nav_active_section", "Home"))
+    if active_section not in SIDEBAR_NAV_SECTIONS:
+        active_section = "Home"
+        st.session_state["nav_active_section"] = "Home"
     st.title("KFP 360° Evaluation Management")
     render_pipeline_stepper(nav_summary["stages"], active_section)
-    if active_section == "Home":
-        render_home_page(snapshot, role)
-    elif active_section == "Overview":
+    if active_section == "Overview":
         render_overview_page(
             snapshot,
             role=role,
             report_id=report_id,
             on_cache_clear=_clear_snapshot_caches,
         )
-    elif active_section == "Collect Updates":
-        render_collect_page(snapshot, role)
-    elif active_section == "Data Processing":
-        render_processing_page(snapshot, role)
-    elif active_section == "Export":
-        render_export_page(snapshot, role)
     else:
         render_home_page(snapshot, role)
 

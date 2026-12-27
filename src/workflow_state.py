@@ -155,6 +155,11 @@ NAV_SECTIONS: tuple[str, ...] = (
     "Export",
 )
 
+SIDEBAR_NAV_SECTIONS: tuple[str, ...] = (
+    "Home",
+    "Overview",
+)
+
 STAGE_STATUS_PENDING = "Pending"
 STAGE_STATUS_IN_PROGRESS = "In Progress"
 STAGE_STATUS_COMPLETED = "Completed"

@@ -1066,7 +1066,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                 self.assertEqual(len(at.metric), 0)
                 self.assertTrue(any("Invalid password" in e.value for e in at.error))
 
-                # 3. Viewer password unlocks all 5 sidebar sections; Overview shows 6 metrics & no admin controls
+                # 3. Viewer password unlocks Home & Overview; Overview shows 6 metrics & no admin controls
                 at.text_input(key="login_password").set_value("view-pass")
                 at.button[0].click().run()
                 at.sidebar.button(key="nav_btn_overview").click().run()
@@ -1080,13 +1080,10 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                     [
                         "nav_btn_home",
                         "nav_btn_overview",
-                        "nav_btn_collect_updates",
-                        "nav_btn_data_processing",
-                        "nav_btn_export",
                     ],
                 )
 
-                # 4. Admin password unlocks all 5 sidebar sections & Overview inline toolbar (not sidebar)
+                # 4. Admin password unlocks Home & Overview & Overview inline toolbar (not sidebar)
                 at_admin = AppTest.from_file(app_path, default_timeout=10)
                 at_admin.run()
                 at_admin.text_input(key="login_password").set_value("admin-pass")
@@ -1105,9 +1102,6 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                     [
                         "nav_btn_home",
                         "nav_btn_overview",
-                        "nav_btn_collect_updates",
-                        "nav_btn_data_processing",
-                        "nav_btn_export",
                     ],
                 )
 

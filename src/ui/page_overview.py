@@ -9,13 +9,14 @@ import streamlit as st
 from src.config import (
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
-    FINAL_MASTER_SPREADSHEET_ID,
-    FINAL_MASTER_WORKSHEET_GID,
+    EXPORT_TARGET_SPREADSHEET_ID,
 )
-from src.formalize_dashboard import (
-    compute_preview_source_hash,
-    fetch_team_member_profiles_across_teams,
-    prepare_master_export_preview,
+from src.formalize_dashboard import list_target_spreadsheet_worksheets
+from src.overview_collect_export import (
+    RELATIONSHIP_TYPES,
+    collect_and_filter_team_relationships,
+    parse_spreadsheet_id,
+    write_relationships_to_google_sheet,
 )
 from src.registry import load_spreadsheet_registry
 from src.sheets_client import get_authenticated_gspread_client
@@ -24,13 +25,15 @@ from src.team_excel_sync import (
     list_xlsx_sheet_names,
     preview_team_excel_sync,
 )
-from src.ui.components import is_admin_role, render_kpi_strip, render_readonly_notice
+from src.ui.components import (
+    is_admin_role,
+    render_csv_download,
+    render_kpi_strip,
+    render_readonly_notice,
+)
 from src.ui.tab_formalize import (
     assert_admin_role,
     build_added_updated_table,
-    current_step4_readiness,
-    open_master_sync_dialog,
-    render_step4_sync_result,
 )
 from src.ui.tab_monitor import render_monitor_tab
 from src.workflow_state import (
@@ -491,13 +494,282 @@ def render_team_excel_sync_panel(
                     )
 
 
+_CUSTOM_TAB_OPTION = "(Custom / New Tab)"
+
+
+def render_overview_collect_export_panel(
+    snapshot: dict | None,
+    role: str = "viewer",
+    *,
+    client_fn: Callable[[], Any] = get_authenticated_gspread_client,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+) -> None:
+    """Render Admin-only Collect & Export section inside Overview."""
+    with st.container(border=True):
+        st.subheader("Collect & Export Team Relationships (master_evaluations)")
+        st.caption(
+            "After cleaning issues above, collect finalized `master_evaluations` across all teams, "
+            "filter by relationship type, revalidate, and export to a target Google Sheet."
+        )
+
+        if not is_admin_role(role):
+            render_readonly_notice("Collect & Export Team Relationships")
+            return
+
+        eval_year = str(
+            (snapshot or {}).get("summary", {}).get("Evaluation Year")
+            or DEFAULT_EVALUATION_YEAR
+        )
+        eval_round = str(
+            (snapshot or {}).get("summary", {}).get("Evaluation Round")
+            or DEFAULT_EVALUATION_ROUND
+        )
+
+        c_rel, c_active, c_btn = st.columns([2.2, 1.3, 1.5], vertical_alignment="bottom")
+        selected_rel_types = c_rel.multiselect(
+            "Relationship Types to Collect",
+            options=list(RELATIONSHIP_TYPES),
+            default=list(RELATIONSHIP_TYPES),
+            key="overview_ce_rel_types",
+        )
+        active_only = c_active.checkbox(
+            "Active rows only (status = ACTIVE)",
+            value=True,
+            key="overview_ce_active_only",
+        )
+        collect_clicked = c_btn.button(
+            "Collect All Teams (master_evaluations)",
+            key="overview_ce_collect_btn",
+            type="primary",
+            disabled=not bool(selected_rel_types),
+            width="stretch",
+        )
+
+        if collect_clicked:
+            assert_admin_role(role, "collect team relationships")
+            _, sid_by_team = _available_team_options(snapshot, registry_fn=registry_fn)
+            registry_to_collect = {
+                team: {"spreadsheet_id": sid}
+                for team, sid in sid_by_team.items()
+                if str(sid or "").strip()
+            }
+            if not registry_to_collect:
+                st.warning("No team spreadsheets with valid spreadsheet IDs are available to collect.")
+            else:
+                try:
+                    gc = client_fn()
+                    progress_bar = st.progress(0.0, text="Starting team collection...")
+
+                    def _on_progress(done: int, total: int, team_name: str) -> None:
+                        frac = (done / total) if total > 0 else 1.0
+                        progress_bar.progress(
+                            min(max(frac, 0.0), 1.0),
+                            text=f"Collecting team {done}/{total}: {team_name}",
+                        )
+
+                    result = collect_and_filter_team_relationships(
+                        gc=gc,
+                        registry=registry_to_collect,
+                        evaluation_year=eval_year,
+                        evaluation_round=eval_round,
+                        relationship_types=selected_rel_types,
+                        active_only=bool(active_only),
+                        progress_callback=_on_progress,
+                    )
+                    progress_bar.empty()
+                    st.session_state["overview_ce_result"] = result
+                    st.session_state["overview_ce_export_result"] = None
+                    summary = result["summary"]
+                    record_stage_audit_event(
+                        "overview_collect",
+                        role,
+                        f"Collected {summary['clean_rows']} clean row(s) "
+                        f"({summary['issue_rows']} issue(s), {summary['teams_failed']} team error(s)) "
+                        f"for types={','.join(selected_rel_types)}",
+                    )
+                except Exception as exc:
+                    st.error(f"Collection failed ({type(exc).__name__}): {exc or repr(exc)}")
+
+        ce_result = st.session_state.get("overview_ce_result")
+        if not isinstance(ce_result, dict):
+            return
+
+        summary = ce_result.get("summary") or {}
+        render_kpi_strip([
+            {
+                "label": "Teams Collected",
+                "value": f"{summary.get('teams_succeeded', 0)} / {summary.get('teams_attempted', 0)}",
+            },
+            {"label": "Clean Rows", "value": f"{summary.get('clean_rows', 0):,}"},
+            {"label": "Issues / Duplicates", "value": f"{summary.get('issue_rows', 0):,}"},
+            {"label": "Team Errors", "value": f"{summary.get('teams_failed', 0):,}"},
+        ])
+
+        rel_counts = summary.get("relationship_counts") or {}
+        rel_summary_parts = [f"{rel}: `{cnt:,}`" for rel, cnt in rel_counts.items() if cnt]
+        if rel_summary_parts:
+            st.caption("Relationship Breakdown — " + " • ".join(rel_summary_parts))
+
+        df_issues = ce_result.get("df_issues")
+        if isinstance(df_issues, pd.DataFrame) and not df_issues.empty:
+            with st.expander(f"Excluded Issues & Duplicates ({len(df_issues):,})", expanded=False):
+                st.dataframe(df_issues, width="stretch", hide_index=True)
+
+        coll_errors = ce_result.get("collection_errors") or []
+        if coll_errors:
+            with st.expander(f"Team Collection Errors ({len(coll_errors)})", expanded=False):
+                st.dataframe(pd.DataFrame(coll_errors), width="stretch", hide_index=True)
+
+        df_export = ce_result.get("df_export")
+        if not isinstance(df_export, pd.DataFrame) or df_export.empty:
+            st.info("No clean rows matched the selected filters.")
+            return
+
+        st.markdown(f"**Preview (showing first {min(len(df_export), 200)} of {len(df_export):,} rows)**")
+        st.dataframe(df_export.head(200), width="stretch", hide_index=True)
+        render_csv_download(
+            "Download Collected Relationships CSV",
+            df_export,
+            file_name=f"collected_relationships_{eval_year}_R{eval_round}.csv",
+            key="overview_ce_download_csv_btn",
+        )
+
+        st.markdown("**Export to Google Sheet**")
+        col_sid, col_load = st.columns([3.5, 1.0], vertical_alignment="bottom")
+        raw_target_sid = col_sid.text_input(
+            "Target Google Sheet (ID or URL)",
+            value=EXPORT_TARGET_SPREADSHEET_ID,
+            key="overview_ce_target_sid",
+        )
+        load_tabs_clicked = col_load.button(
+            "Load Sheet Tabs",
+            key="overview_ce_load_tabs_btn",
+            width="stretch",
+        )
+
+        parsed_target_sid = ""
+        target_sid_error = ""
+        if str(raw_target_sid or "").strip():
+            try:
+                parsed_target_sid = parse_spreadsheet_id(raw_target_sid)
+            except ValueError as exc:
+                target_sid_error = str(exc)
+
+        if load_tabs_clicked:
+            assert_admin_role(role, "load target Google Sheet tabs")
+            if target_sid_error or not parsed_target_sid:
+                st.error(target_sid_error or "Please enter a valid target Google Sheet ID or URL.")
+            else:
+                try:
+                    gc = client_fn()
+                    tabs = list_target_spreadsheet_worksheets(gc, parsed_target_sid)
+                    st.session_state["overview_ce_tabs"] = list(tabs)
+                    st.session_state["overview_ce_tabs_sid"] = parsed_target_sid
+                    st.success(f"Loaded {len(tabs)} tab(s) from target spreadsheet.")
+                except Exception as exc:
+                    st.session_state["overview_ce_tabs"] = []
+                    st.session_state["overview_ce_tabs_sid"] = ""
+                    st.error(f"Could not load sheet tabs ({type(exc).__name__}): {exc or repr(exc)}")
+
+        loaded_tabs = (
+            st.session_state.get("overview_ce_tabs")
+            if (
+                parsed_target_sid
+                and st.session_state.get("overview_ce_tabs_sid") == parsed_target_sid
+            )
+            else None
+        )
+        if isinstance(loaded_tabs, list) and loaded_tabs:
+            tab_options = [*loaded_tabs, _CUSTOM_TAB_OPTION]
+            selected_tab = st.selectbox(
+                "Target Sheet (Tab) Name",
+                options=tab_options,
+                key="overview_ce_tab_select",
+            )
+            if selected_tab == _CUSTOM_TAB_OPTION:
+                target_tab_name = str(
+                    st.text_input(
+                        "New / Custom Tab Name",
+                        value="master_evaluations_export",
+                        key="overview_ce_target_tab",
+                    )
+                    or ""
+                ).strip()
+            else:
+                target_tab_name = str(selected_tab).strip()
+        else:
+            target_tab_name = str(
+                st.text_input(
+                    "Target Sheet (Tab) Name",
+                    value="master_evaluations_export",
+                    key="overview_ce_target_tab",
+                )
+                or ""
+            ).strip()
+
+        if target_sid_error:
+            st.warning(target_sid_error)
+
+        confirm_export = st.checkbox(
+            f"I confirm exporting {len(df_export):,} row(s) to tab `{target_tab_name or '(blank)'}`.",
+            value=False,
+            key="overview_ce_export_confirm",
+        )
+        export_disabled = (
+            not confirm_export
+            or not parsed_target_sid
+            or not target_tab_name
+            or bool(target_sid_error)
+        )
+        if st.button(
+            "Export to Google Sheet",
+            key="overview_ce_export_btn",
+            type="primary",
+            disabled=export_disabled,
+            width="stretch",
+        ):
+            assert_admin_role(role, "export collected relationships")
+            try:
+                gc = client_fn()
+                export_res = write_relationships_to_google_sheet(
+                    gc=gc,
+                    df_export=df_export,
+                    spreadsheet_id_or_url=parsed_target_sid,
+                    worksheet_name=target_tab_name,
+                )
+                st.session_state["overview_ce_export_result"] = export_res
+                record_stage_audit_event(
+                    "overview_export",
+                    role,
+                    f"Exported {export_res['rows_written']} row(s) to "
+                    f"{export_res['spreadsheet_id']}::{export_res['worksheet_name']}",
+                )
+            except Exception as exc:
+                st.error(f"Export failed ({type(exc).__name__}): {exc or repr(exc)}")
+
+        export_res = st.session_state.get("overview_ce_export_result")
+        if isinstance(export_res, dict):
+            st.success(
+                f"Exported **{export_res['rows_written']:,}** row(s) "
+                f"({export_res['columns_written']} columns) to "
+                f"**{export_res['spreadsheet_title']}** → tab `{export_res['worksheet_name']}`."
+            )
+            exp_sid = str(export_res.get("spreadsheet_id", "")).strip()
+            if exp_sid:
+                st.link_button(
+                    "Open Exported Google Sheet",
+                    f"https://docs.google.com/spreadsheets/d/{exp_sid}/edit",
+                    type="secondary",
+                )
+
+
 def render_overview_page(
     snapshot: dict | None,
     role: str = "viewer",
     report_id: str = "",
     on_cache_clear: Callable[[], None] | None = None,
 ) -> None:
-    """Render the Overview page reusing Tab 1 progress visualization + Excel fix + guarded sync."""
+    """Render the Overview page with live monitoring, Excel fix, and Collect & Export."""
     render_monitor_tab(
         snapshot,
         role=role,
@@ -513,128 +785,10 @@ def render_overview_page(
     )
 
     st.divider()
-    with st.container(border=True):
-        st.subheader("Team Collection & Processing Synchronization")
-        st.caption(
-            "Reuses validated Data Processing output (Single Source of Truth) without re-collecting or re-validating."
-        )
+    render_overview_collect_export_panel(snapshot, role=role)
 
-        df_sync_status = build_team_sync_readiness_table(snapshot)
-        if not df_sync_status.empty:
-            ready_teams = int((df_sync_status["Ready for Sync"] == "Yes").sum())
-            collected_teams = int((df_sync_status["Collection Status"] == "Collected").sum())
-            total_changed = int(df_sync_status["Updated / Added Rows"].sum())
-            render_kpi_strip([
-                {"label": "Teams Listed", "value": len(df_sync_status)},
-                {"label": "Collected Teams", "value": collected_teams},
-                {"label": "Teams Ready for Sync", "value": ready_teams},
-                {"label": "Validated Updated/Added Rows", "value": total_changed},
-            ])
-            only_ready = st.checkbox(
-                "Show only teams ready for synchronization",
-                value=False,
-                key="overview_only_ready_teams",
-            )
-            df_view = (
-                df_sync_status[df_sync_status["Ready for Sync"] == "Yes"]
-                if only_ready
-                else df_sync_status
-            )
-            st.dataframe(
-                df_view,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "Staged Rows": st.column_config.NumberColumn("Staged Rows", format="%d"),
-                    "Updated / Added Rows": st.column_config.NumberColumn("Updated / Added Rows", format="%d"),
-                },
-            )
-        else:
-            st.info("No team progress or staged collection data available yet.")
-
-        if not is_admin_role(role):
-            render_readonly_notice("Overview Synchronization")
-        else:
-            workflow = compute_workflow_stage_statuses(snapshot)
-            if not workflow["reconcile_fresh"] or workflow["stages"]["Data Processing"]["status"] != "Completed":
-                st.info(
-                    "Run or complete **Data Processing** before synchronizing updated team data."
-                )
-                if st.button("Go to Data Processing →", key="overview_goto_processing_btn"):
-                    navigate_to_section("Data Processing")
-                    st.rerun()
-            else:
-                val_rec = st.session_state.get("tab2_validation_reconcile")
-                df_users = st.session_state.get("tab2_df_users")
-                readiness = current_step4_readiness(role)
-                target_sid = str(
-                    st.session_state.get("tab2_target_master_sid") or FINAL_MASTER_SPREADSHEET_ID
-                ).strip()
-                target_gid_str = str(
-                    st.session_state.get("tab2_target_master_gid") or FINAL_MASTER_WORKSHEET_GID
-                ).strip()
-                target_gid = int(target_gid_str) if target_gid_str.isdigit() else target_gid_str
-
-                col_prev, col_sync = st.columns(2)
-                with col_prev:
-                    if st.button(
-                        "Preview Affected Sync Records",
-                        key="overview_preview_sync_btn",
-                        disabled=not readiness["can_preview"],
-                        width="stretch",
-                    ):
-                        assert_admin_role(role, "preview Master synchronization from Overview")
-                        try:
-                            gc = get_authenticated_gspread_client()
-                            tm_profiles = st.session_state.get("tab2_team_member_profiles")
-                            if not isinstance(tm_profiles, dict) or not tm_profiles:
-                                with st.spinner("Fetching Position & Unit from each team's `team_member` sheet..."):
-                                    tm_profiles, _ = fetch_team_member_profiles_across_teams(gc, snapshot=snapshot)
-                                st.session_state["tab2_team_member_profiles"] = tm_profiles
-                            preview = prepare_master_export_preview(
-                                gc=gc,
-                                reconciliation_result=val_rec["reconciliation"],
-                                df_standardized_users=df_users,
-                                spreadsheet_id=target_sid,
-                                worksheet_gid=target_gid,
-                                previous_batch=st.session_state.get("tab2_previous_batch"),
-                                team_member_profiles=tm_profiles,
-                            )
-                            st.session_state["tab2_export_preview"] = preview
-                            preview_hash = compute_preview_source_hash(val_rec["reconciliation"], df_users)
-                            st.session_state["tab2_preview_reconcile_hash"] = preview_hash
-                            st.session_state["tab2_previous_batch"] = preview["batch_info"]
-                            st.session_state["tab2_sync_error"] = ""
-                            record_stage_audit_event(
-                                "synchronization_preview",
-                                role,
-                                f"Prepared sync preview ({len(preview['df_export'])} rows)",
-                                data_hash=preview_hash,
-                            )
-                        except Exception as exc:
-                            st.session_state["tab2_export_preview"] = None
-                            st.session_state["tab2_preview_reconcile_hash"] = ""
-                            st.error(f"Unable to prepare sync preview ({type(exc).__name__}): {exc or repr(exc)}")
-
-                readiness = current_step4_readiness(role)
-                with col_sync:
-                    if st.button(
-                        "Synchronize Updated Team Data…",
-                        key="overview_sync_btn",
-                        type="primary",
-                        disabled=not readiness["can_sync"],
-                        width="stretch",
-                    ):
-                        open_master_sync_dialog(role)
-
-                render_step4_sync_result(role)
-
-    ov_nav = st.columns([1, 2, 1])
+    ov_nav = st.columns([1, 3])
     with ov_nav[0]:
         if st.button("← Back to Home", key="overview_back_home_btn", width="stretch"):
             navigate_to_section("Home")
-            st.rerun()
-    with ov_nav[2]:
-        if st.button("Next: Collect Updates →", key="overview_next_collect_btn", type="primary", width="stretch"):
-            navigate_to_section("Collect Updates")
             st.rerun()

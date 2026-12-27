@@ -1,4 +1,4 @@
-"""End-to-end AppTest covering Home -> Overview -> Collect Updates -> Data Processing -> Export."""
+"""End-to-end AppTest covering Home -> Overview -> Home navigation."""
 
 from pathlib import Path
 import sys
@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 
 class TestEndToEndWorkflowUi(unittest.TestCase):
-    def test_admin_can_navigate_all_five_sections_without_exceptions(self):
+    def test_admin_can_navigate_home_and_overview_without_exceptions(self):
         st.cache_data.clear()
         with tempfile.TemporaryDirectory() as tmpdir:
             rdir = Path(tmpdir)
@@ -34,9 +34,6 @@ class TestEndToEndWorkflowUi(unittest.TestCase):
 
                 for btn_key, expected_section in [
                     ("nav_btn_overview", "Overview"),
-                    ("nav_btn_collect_updates", "Collect Updates"),
-                    ("nav_btn_data_processing", "Data Processing"),
-                    ("nav_btn_export", "Export"),
                     ("nav_btn_home", "Home"),
                 ]:
                     at.sidebar.button(key=btn_key).click().run()

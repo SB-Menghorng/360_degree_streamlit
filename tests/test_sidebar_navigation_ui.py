@@ -23,7 +23,7 @@ class TestSidebarNavigationAndHomeUi(unittest.TestCase):
         at.button[0].click().run()
         return at
 
-    def test_viewer_sees_all_five_sections_readonly_and_home_node_navigation(self):
+    def test_viewer_sees_two_sections_readonly_and_home_node_navigation(self):
         st.cache_data.clear()
         with tempfile.TemporaryDirectory() as tmpdir:
             rdir = Path(tmpdir)
@@ -37,32 +37,19 @@ class TestSidebarNavigationAndHomeUi(unittest.TestCase):
                 self.assertEqual(at.exception, [])
                 self.assertEqual(at.session_state["nav_active_section"], "Home")
 
-                # All 5 sidebar navigation buttons are visible to Viewer
-                for btn_key in (
-                    "nav_btn_home",
-                    "nav_btn_overview",
-                    "nav_btn_collect_updates",
-                    "nav_btn_data_processing",
-                    "nav_btn_export",
-                ):
-                    self.assertTrue(any(b.key == btn_key for b in at.sidebar.button), msg=f"Missing {btn_key}")
+                # Only 2 sidebar navigation buttons are visible to Viewer
+                nav_keys = [b.key for b in at.sidebar.button if b.key and b.key.startswith("nav_btn_")]
+                self.assertEqual(nav_keys, ["nav_btn_home", "nav_btn_overview"])
 
-                # Clicking a Home roadmap node navigates directly to that section
-                at.button(key="home_node_collect_updates_btn").click().run()
+                # Clicking Home Overview card navigates directly to Overview
+                at.button(key="home_node_overview_btn").click().run()
                 self.assertEqual(at.exception, [])
-                self.assertEqual(at.session_state["nav_active_section"], "Collect Updates")
-                # Viewer sees read-only notice and NO Admin action buttons
+                self.assertEqual(at.session_state["nav_active_section"], "Overview")
+                # Viewer sees read-only notice and NO Admin Collect/Export button
                 self.assertTrue(any("Read-Only Mode" in info.value for info in at.info))
-                self.assertEqual([b for b in at.button if b.key == "tab2_collect_teams_btn"], [])
+                self.assertEqual([b for b in at.button if b.key == "overview_ce_collect_btn"], [])
 
-                # Navigate to Export via sidebar -> still read-only for Viewer
-                at.sidebar.button(key="nav_btn_export").click().run()
-                self.assertEqual(at.exception, [])
-                self.assertEqual(at.session_state["nav_active_section"], "Export")
-                self.assertTrue(any("Read-Only Mode" in info.value for info in at.info))
-                self.assertEqual([b for b in at.button if b.key == "tab2_open_sync_dialog_btn"], [])
-
-    def test_admin_roadmap_node_navigation_aligns_legacy_wizard_steps(self):
+    def test_admin_roadmap_node_navigation_to_overview_and_home(self):
         st.cache_data.clear()
         with tempfile.TemporaryDirectory() as tmpdir:
             rdir = Path(tmpdir)
@@ -76,16 +63,16 @@ class TestSidebarNavigationAndHomeUi(unittest.TestCase):
                 self.assertEqual(at.exception, [])
                 self.assertEqual(at.session_state["nav_active_section"], "Home")
 
-                # Click Home node -> Data Processing (aligns step 2)
-                at.button(key="home_node_data_processing_btn").click().run()
-                self.assertEqual(at.exception, [])
-                self.assertEqual(at.session_state["nav_active_section"], "Data Processing")
-                self.assertEqual(at.session_state["tab2_step"], 2)
-
-                # Click Sidebar -> Overview
-                at.sidebar.button(key="nav_btn_overview").click().run()
+                # Click Home node -> Overview
+                at.button(key="home_node_overview_btn").click().run()
                 self.assertEqual(at.exception, [])
                 self.assertEqual(at.session_state["nav_active_section"], "Overview")
+                self.assertTrue(any(b.key == "overview_ce_collect_btn" for b in at.button))
+
+                # Click Sidebar -> Home
+                at.sidebar.button(key="nav_btn_home").click().run()
+                self.assertEqual(at.exception, [])
+                self.assertEqual(at.session_state["nav_active_section"], "Home")
 
     def test_home_page_hides_peer_chart_when_empty_and_renders_when_peer_data_loaded(self):
         st.cache_data.clear()
