@@ -113,6 +113,14 @@ def _app_render_collect_export_viewer() -> None:
     render_overview_collect_export_panel(snapshot=None, role="viewer")
 
 
+def _app_render_collect_export_admin_with_result(ce_result: dict) -> None:
+    import streamlit as st
+    from src.ui.page_overview import render_overview_collect_export_panel
+
+    st.session_state["overview_ce_result"] = ce_result
+    render_overview_collect_export_panel(snapshot=None, role="admin")
+
+
 class TestOverviewCollectExport(unittest.TestCase):
     def test_parse_spreadsheet_id_and_col_letter(self):
         sid = "1AbCdEfGhIjKlMnOpQrStUvWxYz_12345"
@@ -241,6 +249,48 @@ class TestOverviewCollectExport(unittest.TestCase):
         self.assertEqual(at.exception, [])
         self.assertTrue(any("Read-Only Mode" in info.value for info in at.info))
         self.assertEqual([b for b in at.button if b.key == "overview_ce_collect_btn"], [])
+
+    def test_admin_search_filters_clean_preview_and_raw_occurrences(self):
+        df_fake = _make_collected_df()
+        with patch(
+            "src.overview_collect_export.collect_teams_with_progress",
+            return_value=(df_fake, []),
+        ):
+            ce_result = collect_and_filter_team_relationships(
+                gc=None,  # type: ignore[arg-type]
+                registry={"Alpha": {"spreadsheet_id": "sid_Alpha"}, "Beta": {"spreadsheet_id": "sid_Beta"}},
+                evaluation_year="2026",
+                evaluation_round="2",
+                relationship_types=("Peer", "Supervisor", "Subordinate"),
+                active_only=True,
+                delay_seconds=0.0,
+            )
+
+        at = AppTest.from_function(
+            _app_render_collect_export_admin_with_result,
+            args=(ce_result,),
+            default_timeout=10,
+        ).run()
+        self.assertEqual(at.exception, [])
+
+        # Search for duplicated evaluator pair KFP1-002
+        at.text_input(key="overview_ce_preview_search").set_value("KFP1-002").run()
+        self.assertEqual(at.exception, [])
+        # Raw occurrences table should show both Alpha (row 2) and Beta (row 3)
+        self.assertTrue(
+            any("All Raw Occurrences Matching `KFP1-002`" in m.value for m in at.markdown)
+        )
+        raw_df = at.dataframe[-1].value
+        self.assertEqual(len(raw_df), 2)
+        self.assertEqual(set(raw_df["_source_team"]), {"Alpha", "Beta"})
+        self.assertEqual(set(raw_df["_source_row_number"]), {"2", "3"})
+
+        # Issues filter box filters to DUPLICATE_RELATIONSHIP for KFP1-002
+        at.text_input(key="overview_ce_issues_search").set_value("KFP1-002").run()
+        self.assertEqual(at.exception, [])
+        issues_df = at.dataframe[0].value
+        self.assertEqual(len(issues_df), 1)
+        self.assertEqual(issues_df.iloc[0]["Issue Type"], "DUPLICATE_RELATIONSHIP")
 
 
 if __name__ == "__main__":

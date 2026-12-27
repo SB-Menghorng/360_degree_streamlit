@@ -613,7 +613,34 @@ def render_overview_collect_export_panel(
         df_issues = ce_result.get("df_issues")
         if isinstance(df_issues, pd.DataFrame) and not df_issues.empty:
             with st.expander(f"Excluded Issues & Duplicates ({len(df_issues):,})", expanded=False):
-                st.dataframe(df_issues, width="stretch", hide_index=True)
+                issues_query = str(
+                    st.text_input(
+                        "Filter issues by Employee ID, Evaluator ID, Team, or Issue Type",
+                        placeholder="e.g., G4A-054, Packing T, DUPLICATE_RELATIONSHIP...",
+                        key="overview_ce_issues_search",
+                    )
+                    or ""
+                ).strip()
+                df_issues_view = df_issues
+                if issues_query:
+                    iq = issues_query.lower()
+                    i_cols = [
+                        c for c in ("Team", "Issue Type", "Employee ID", "Evaluator ID", "Relationship Type", "Description")
+                        if c in df_issues.columns
+                    ]
+                    if i_cols:
+                        i_mask = pd.Series(False, index=df_issues.index)
+                        for col in i_cols:
+                            i_mask = i_mask | df_issues[col].fillna("").astype(str).str.lower().str.contains(iq, regex=False)
+                        df_issues_view = df_issues.loc[i_mask]
+                    st.caption(f"Showing **{len(df_issues_view):,}** of **{len(df_issues):,}** issue(s) matching `{issues_query}`.")
+                st.dataframe(df_issues_view, width="stretch", hide_index=True)
+                render_csv_download(
+                    "Download Excluded Issues & Duplicates CSV",
+                    df_issues_view,
+                    file_name=f"excluded_issues_{eval_year}_R{eval_round}.csv",
+                    key="overview_ce_download_issues_csv_btn",
+                )
 
         coll_errors = ce_result.get("collection_errors") or []
         if coll_errors:
@@ -625,8 +652,80 @@ def render_overview_collect_export_panel(
             st.info("No clean rows matched the selected filters.")
             return
 
-        st.markdown(f"**Preview (showing first {min(len(df_export), 200)} of {len(df_export):,} rows)**")
-        st.dataframe(df_export.head(200), width="stretch", hide_index=True)
+        preview_query = str(
+            st.text_input(
+                "Search Collected Rows (Employee ID, Evaluator ID, Name, or Team)",
+                placeholder="e.g., G4A-054, G4A-090, Finish T...",
+                key="overview_ce_preview_search",
+            )
+            or ""
+        ).strip()
+
+        def _filter_rel_df(df_src: pd.DataFrame, query: str, extra_cols: tuple[str, ...] = ()) -> pd.DataFrame:
+            q_low = query.lower()
+            search_cols = [
+                c for c in (
+                    "employee_user_id",
+                    "employee_name",
+                    "evaluator_user_id",
+                    "evaluator_name",
+                    "employee_team",
+                    "evaluator_team",
+                    "relationship_type",
+                    *extra_cols,
+                )
+                if c in df_src.columns
+            ]
+            if not search_cols:
+                return df_src
+            mask = pd.Series(False, index=df_src.index)
+            for col in search_cols:
+                mask = mask | df_src[col].fillna("").astype(str).str.lower().str.contains(q_low, regex=False)
+            return df_src.loc[mask]
+
+        if preview_query:
+            df_export_view = _filter_rel_df(df_export, preview_query)
+            st.markdown(
+                f"**Preview — {len(df_export_view):,} clean row(s) matching `{preview_query}` "
+                f"(showing up to 500 of {len(df_export):,} total)**"
+            )
+            st.dataframe(df_export_view.head(500), width="stretch", hide_index=True)
+
+            df_raw = ce_result.get("df_raw")
+            if isinstance(df_raw, pd.DataFrame) and not df_raw.empty:
+                df_raw_match = _filter_rel_df(df_raw, preview_query, extra_cols=("_source_team",))
+                raw_display_cols = [
+                    c for c in (
+                        "_source_team",
+                        "_source_row_number",
+                        "employee_user_id",
+                        "employee_name",
+                        "evaluator_user_id",
+                        "evaluator_name",
+                        "relationship_type",
+                        "year",
+                        "evaluation_round",
+                        "round",
+                        "status",
+                    )
+                    if c in df_raw_match.columns
+                ]
+                st.markdown(
+                    f"**All Raw Occurrences Matching `{preview_query}` "
+                    f"(including duplicates & source team/row — {len(df_raw_match):,} row(s))**"
+                )
+                if df_raw_match.empty:
+                    st.caption("No raw occurrences matched the search query.")
+                else:
+                    st.dataframe(
+                        df_raw_match[raw_display_cols].head(500),
+                        width="stretch",
+                        hide_index=True,
+                    )
+        else:
+            st.markdown(f"**Preview (showing first {min(len(df_export), 200)} of {len(df_export):,} rows)**")
+            st.dataframe(df_export.head(200), width="stretch", hide_index=True)
+
         render_csv_download(
             "Download Collected Relationships CSV",
             df_export,
