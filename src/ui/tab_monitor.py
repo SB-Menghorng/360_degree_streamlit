@@ -22,6 +22,7 @@ from src.config import (
     NO_SUPERVISOR_TEAMS,
     now_phnom_penh,
 )
+from src.core.identifiers import is_broken_formula_text
 from src.monitoring_dashboard import (
     filter_issue_details,
     filter_member_progress,
