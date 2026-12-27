@@ -574,6 +574,7 @@ def render_overview_collect_export_panel(
                         evaluation_round=eval_round,
                         relationship_types=selected_rel_types,
                         active_only=bool(active_only),
+                        df_standardized_users=st.session_state.get("tab2_df_users"),
                         progress_callback=_on_progress,
                     )
                     progress_bar.empty()
@@ -733,8 +734,26 @@ def render_overview_collect_export_panel(
                 mask = mask & eval_mask
             return df_src.loc[mask]
 
+        def _make_unique_display_columns(df_src: pd.DataFrame) -> pd.DataFrame:
+            df_disp = df_src.copy()
+            seen: dict[str, int] = {}
+            new_cols: list[str] = []
+            for col in df_disp.columns:
+                name = str(col)
+                count = seen.get(name, 0) + 1
+                seen[name] = count
+                if count == 1:
+                    new_cols.append(name)
+                elif name == "No":
+                    new_cols.append("No (Peer)")
+                else:
+                    new_cols.append(f"{name} ({count})")
+            df_disp.columns = new_cols
+            return df_disp
+
         exact_pair = dup_pair_map.get(selected_dup_pair) if selected_dup_pair != _NO_PAIR_OPTION else None
         has_filter = exact_pair is not None or bool(emp_query) or bool(eval_query)
+        df_rels = ce_result.get("df_relationships")
 
         if has_filter:
             if exact_pair is not None:
@@ -747,12 +766,40 @@ def render_overview_collect_export_panel(
                     parts.append(f"evaluator={eval_query}")
                 filter_label = " & ".join(parts)
 
-            df_export_view = _filter_pair_df(df_export, exact_pair, emp_query, eval_query)
+            if isinstance(df_rels, pd.DataFrame) and len(df_rels) == len(df_export):
+                rel_match = _filter_pair_df(df_rels.reset_index(drop=True), exact_pair, emp_query, eval_query)
+                df_export_view = df_export.iloc[rel_match.index.tolist()]
+            else:
+                df_export_view = df_export
+                mask = pd.Series(True, index=df_export_view.index)
+                if exact_pair is not None:
+                    e_id, v_id, _ = exact_pair
+                    if "ID" in df_export_view.columns:
+                        mask = mask & (df_export_view["ID"].fillna("").astype(str).str.strip().str.upper() == e_id)
+                    if "ID Peer" in df_export_view.columns:
+                        mask = mask & (df_export_view["ID Peer"].fillna("").astype(str).str.strip().str.upper() == v_id)
+                else:
+                    if emp_query:
+                        eq = emp_query.lower()
+                        em = pd.Series(False, index=df_export_view.index)
+                        for col in ("ID", "Name"):
+                            if col in df_export_view.columns:
+                                em = em | df_export_view[col].fillna("").astype(str).str.lower().str.contains(eq, regex=False)
+                        mask = mask & em
+                    if eval_query:
+                        vq = eval_query.lower()
+                        vm = pd.Series(False, index=df_export_view.index)
+                        for col in ("ID Peer", "Name 's Peer"):
+                            if col in df_export_view.columns:
+                                vm = vm | df_export_view[col].fillna("").astype(str).str.lower().str.contains(vq, regex=False)
+                        mask = mask & vm
+                df_export_view = df_export_view.loc[mask]
+
             st.markdown(
                 f"**Preview — {len(df_export_view):,} clean row(s) matching `{filter_label}` "
                 f"(showing up to 500 of {len(df_export):,} total)**"
             )
-            st.dataframe(df_export_view.head(500), width="stretch", hide_index=True)
+            st.dataframe(_make_unique_display_columns(df_export_view.head(500)), width="stretch", hide_index=True)
 
             df_raw = ce_result.get("df_raw")
             if isinstance(df_raw, pd.DataFrame) and not df_raw.empty:
@@ -787,7 +834,7 @@ def render_overview_collect_export_panel(
                     )
         else:
             st.markdown(f"**Preview (showing first {min(len(df_export), 200)} of {len(df_export):,} rows)**")
-            st.dataframe(df_export.head(200), width="stretch", hide_index=True)
+            st.dataframe(_make_unique_display_columns(df_export.head(200)), width="stretch", hide_index=True)
 
         render_csv_download(
             "Download Collected Relationships CSV",

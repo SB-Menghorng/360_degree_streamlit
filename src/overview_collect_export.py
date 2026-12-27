@@ -11,12 +11,16 @@ from src.config import (
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
     EVALUATION_COLUMNS,
+    FINAL_MASTER_EXPORT_COLUMNS,
     FINAL_MASTER_SPREADSHEET_ID,
     UPLOAD_BATCH_SIZE,
 )
 from src.core.identifiers import normalize_relationship_type, validate_employee_id
-from src.export_builder import assert_not_master_spreadsheet
-from src.formalize_dashboard import collect_teams_with_progress
+from src.export_builder import assert_not_master_spreadsheet, build_master_export_dataframe
+from src.formalize_dashboard import (
+    collect_teams_with_progress,
+    fetch_team_member_profiles_across_teams,
+)
 from src.sheets_client import call_with_429_retry
 
 _SPREADSHEET_URL_RE = re.compile(r"/spreadsheets/d/([A-Za-z0-9_-]+)")
@@ -55,6 +59,129 @@ def _col_index_to_letter(col_idx: int) -> str:
     return "".join(reversed(letters))
 
 
+_USER_LOOKUP_COLUMNS: tuple[str, ...] = (
+    "user_id",
+    "user_eng_name",
+    "user_kh_name",
+    "role",
+    "unit",
+    "club",
+    "team",
+    "user_supervisor_id",
+    "supervisor_name",
+)
+
+
+def _clean_text(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value).strip()
+    return "" if text.lower() in ("nan", "none", "<na>") else text
+
+
+def build_overview_master_export_dataframe(
+    df_relationships: pd.DataFrame,
+    *,
+    df_all_cycle_relationships: pd.DataFrame | None = None,
+    team_member_profiles: dict[str, dict[str, str]] | None = None,
+    df_standardized_users: pd.DataFrame | None = None,
+    target_headers: Sequence[str] = FINAL_MASTER_EXPORT_COLUMNS,
+) -> pd.DataFrame:
+    """Build the exact 14-column A:N Master export DataFrame from collected relationships."""
+    headers = list(target_headers)
+    if df_relationships is None or df_relationships.empty:
+        return pd.DataFrame(columns=headers)
+
+    users_by_id: dict[str, dict[str, str]] = {}
+
+    def _merge_user_field(uid: str, key: str, val: object) -> None:
+        clean_uid = _clean_text(uid)
+        clean_val = _clean_text(val)
+        if not clean_uid or not clean_val:
+            return
+        rec = users_by_id.setdefault(clean_uid, {c: "" for c in _USER_LOOKUP_COLUMNS})
+        rec["user_id"] = clean_uid
+        if not rec.get(key):
+            rec[key] = clean_val
+
+    # 1. Seed from standardized users (if provided)
+    if isinstance(df_standardized_users, pd.DataFrame) and not df_standardized_users.empty:
+        std_cols = {str(c).strip(): c for c in df_standardized_users.columns}
+        uid_col = std_cols.get("user_id")
+        if uid_col:
+            for row in df_standardized_users.to_dict("records"):
+                uid = _clean_text(row.get(uid_col, ""))
+                if not uid:
+                    continue
+                for col in _USER_LOOKUP_COLUMNS:
+                    if col == "user_id":
+                        continue
+                    src_col = std_cols.get(col)
+                    if src_col:
+                        _merge_user_field(uid, col, row.get(src_col, ""))
+
+    # 2. Enrich / add from team_member profiles across teams
+    for raw_uid, profile in (team_member_profiles or {}).items():
+        if not isinstance(profile, dict):
+            continue
+        uid = _clean_text(raw_uid)
+        if not uid:
+            continue
+        for key in ("role", "unit", "club", "team", "user_eng_name", "user_kh_name", "user_supervisor_id"):
+            _merge_user_field(uid, key, profile.get(key, ""))
+
+    # 3. Backfill missing names, club, team from collected relationship rows
+    source_rel_df = (
+        df_all_cycle_relationships
+        if isinstance(df_all_cycle_relationships, pd.DataFrame) and not df_all_cycle_relationships.empty
+        else df_relationships
+    )
+    sup_candidates: dict[str, set[str]] = {}
+    sub_rev_candidates: dict[str, set[str]] = {}
+
+    for row in source_rel_df.to_dict("records"):
+        emp_id = _clean_text(row.get("employee_user_id", ""))
+        eval_id = _clean_text(row.get("evaluator_user_id", ""))
+        rel_raw = row.get("relationship_type", "")
+        canon_rel, _, _ = normalize_relationship_type(rel_raw)
+
+        if emp_id:
+            _merge_user_field(emp_id, "user_eng_name", row.get("employee_name", ""))
+            _merge_user_field(emp_id, "club", row.get("employee_club", ""))
+            _merge_user_field(emp_id, "team", row.get("employee_team", ""))
+        if eval_id:
+            _merge_user_field(eval_id, "user_eng_name", row.get("evaluator_name", ""))
+            _merge_user_field(eval_id, "club", row.get("evaluator_club", ""))
+            _merge_user_field(eval_id, "team", row.get("evaluator_team", ""))
+
+        if emp_id and eval_id and canon_rel == "Supervisor":
+            sup_candidates.setdefault(emp_id, set()).add(eval_id)
+        elif emp_id and eval_id and canon_rel == "Subordinate":
+            sub_rev_candidates.setdefault(eval_id, set()).add(emp_id)
+
+    # 4. Backfill missing user_supervisor_id from active-cycle Supervisor / reverse Subordinate rows
+    for emp_id, sups in sup_candidates.items():
+        if len(sups) == 1:
+            _merge_user_field(emp_id, "user_supervisor_id", next(iter(sups)))
+    for emp_id, sups in sub_rev_candidates.items():
+        if len(sups) == 1:
+            _merge_user_field(emp_id, "user_supervisor_id", next(iter(sups)))
+
+    df_users = (
+        pd.DataFrame(list(users_by_id.values()), columns=list(_USER_LOOKUP_COLUMNS))
+        if users_by_id
+        else pd.DataFrame(columns=list(_USER_LOOKUP_COLUMNS))
+    )
+
+    return build_master_export_dataframe(
+        df_master_relationships=df_relationships,
+        df_standardized_users=df_users,
+        target_headers=headers,
+        active_only=False,
+        include_row_numbers=False,
+    )
+
+
 def collect_and_filter_team_relationships(
     gc: gspread.Client,
     registry: dict[str, dict[str, Any]],
@@ -65,9 +192,12 @@ def collect_and_filter_team_relationships(
     active_only: bool = True,
     delay_seconds: float = 0.8,
     max_retries: int = 5,
+    team_member_profiles: dict[str, dict[str, str]] | None = None,
+    df_standardized_users: pd.DataFrame | None = None,
+    fetch_profiles: bool = True,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Collect master_evaluations from teams, filter by cycle/status/type, and revalidate."""
+    """Collect master_evaluations from teams, filter by cycle/status/type, revalidate, and format as 14-col Master A:N."""
     target_year = str(evaluation_year or "").strip()
     target_round = str(evaluation_round or "").strip()
 
@@ -106,11 +236,13 @@ def collect_and_filter_team_relationships(
         "Relationship Type",
         "Description",
     ]
-    export_cols = list(EVALUATION_COLUMNS)
+    rel_cols = list(EVALUATION_COLUMNS)
+    export_cols = list(FINAL_MASTER_EXPORT_COLUMNS)
 
     if df_raw is None or df_raw.empty:
         return {
-            "df_raw": pd.DataFrame(columns=export_cols),
+            "df_raw": pd.DataFrame(columns=rel_cols),
+            "df_relationships": pd.DataFrame(columns=rel_cols),
             "df_export": pd.DataFrame(columns=export_cols),
             "df_issues": pd.DataFrame(columns=issue_cols),
             "collection_errors": collection_errors,
@@ -132,6 +264,7 @@ def collect_and_filter_team_relationships(
     has_status_col = "status" in df_raw.columns
 
     clean_rows: list[dict[str, str]] = []
+    all_cycle_sup_rows: list[dict[str, str]] = []
     issue_rows: list[dict[str, str]] = []
     seen_5tuple: dict[tuple[str, str, str, str, str], tuple[str, str]] = {}
     filtered_count = 0
@@ -161,15 +294,28 @@ def collect_and_filter_team_relationships(
             continue
 
         canon_rel, _, orig_rel = normalize_relationship_type(row.get("relationship_type", ""))
-        if canon_rel is None or canon_rel not in selected_rels:
-            continue
-
-        filtered_count += 1
-
         raw_emp = str(row.get("employee_user_id", "")).strip()
         raw_eval = str(row.get("evaluator_user_id", "")).strip()
         emp_id, emp_err = validate_employee_id(raw_emp)
         eval_id, eval_err = validate_employee_id(raw_eval)
+
+        # Keep valid active-cycle Supervisor/Subordinate rows for supervisor lookup even when exporting Peer-only
+        if (
+            canon_rel in ("Supervisor", "Subordinate")
+            and emp_err is None and emp_id is not None
+            and eval_err is None and eval_id is not None
+            and emp_id != eval_id
+        ):
+            sup_rec = {col: _clean_text(row.get(col, "")) for col in rel_cols}
+            sup_rec["employee_user_id"] = emp_id
+            sup_rec["evaluator_user_id"] = eval_id
+            sup_rec["relationship_type"] = canon_rel
+            all_cycle_sup_rows.append(sup_rec)
+
+        if canon_rel is None or canon_rel not in selected_rels:
+            continue
+
+        filtered_count += 1
 
         if emp_err is not None or emp_id is None:
             issue_rows.append({
@@ -235,7 +381,7 @@ def collect_and_filter_team_relationships(
 
         seen_5tuple[dup_key] = (team_name, source_row)
         clean_row: dict[str, str] = {}
-        for col in export_cols:
+        for col in rel_cols:
             if col == "employee_user_id":
                 clean_row[col] = emp_id
             elif col == "evaluator_user_id":
@@ -248,11 +394,40 @@ def collect_and_filter_team_relationships(
         clean_rows.append(clean_row)
         rel_counts[canon_rel] = rel_counts.get(canon_rel, 0) + 1
 
-    df_export = pd.DataFrame(clean_rows, columns=export_cols) if clean_rows else pd.DataFrame(columns=export_cols)
-    df_issues = pd.DataFrame(issue_rows, columns=issue_cols) if issue_rows else pd.DataFrame(columns=issue_cols)
+    df_relationships = (
+        pd.DataFrame(clean_rows, columns=rel_cols)
+        if clean_rows
+        else pd.DataFrame(columns=rel_cols)
+    )
+    df_all_cycle = (
+        pd.DataFrame(clean_rows + all_cycle_sup_rows, columns=rel_cols)
+        if (clean_rows or all_cycle_sup_rows)
+        else pd.DataFrame(columns=rel_cols)
+    )
+    df_issues = (
+        pd.DataFrame(issue_rows, columns=issue_cols)
+        if issue_rows
+        else pd.DataFrame(columns=issue_cols)
+    )
+
+    resolved_profiles = team_member_profiles
+    if fetch_profiles and resolved_profiles is None and gc is not None and not df_relationships.empty:
+        try:
+            resolved_profiles, _ = fetch_team_member_profiles_across_teams(gc, registry=registry)
+        except Exception:
+            resolved_profiles = {}
+
+    df_export = build_overview_master_export_dataframe(
+        df_relationships=df_relationships,
+        df_all_cycle_relationships=df_all_cycle,
+        team_member_profiles=resolved_profiles,
+        df_standardized_users=df_standardized_users,
+        target_headers=export_cols,
+    )
 
     return {
         "df_raw": df_raw,
+        "df_relationships": df_relationships,
         "df_export": df_export,
         "df_issues": df_issues,
         "collection_errors": collection_errors,

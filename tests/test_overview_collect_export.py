@@ -13,7 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import EVALUATION_COLUMNS, FINAL_MASTER_SPREADSHEET_ID
+from src.config import EVALUATION_COLUMNS, FINAL_MASTER_EXPORT_COLUMNS, FINAL_MASTER_SPREADSHEET_ID
 from src.overview_collect_export import (
     _col_index_to_letter,
     collect_and_filter_team_relationships,
@@ -147,6 +147,29 @@ class TestOverviewCollectExport(unittest.TestCase):
             "Broken": {"spreadsheet_id": "sid_bad"},
         }
 
+        profiles = {
+            "KFP1-001": {
+                "role": "Analyst",
+                "unit": "Quality",
+                "club": "Club A",
+                "team": "Alpha",
+                "user_eng_name": "Emp One",
+            },
+            "KFP1-002": {
+                "role": "Officer",
+                "unit": "Ops",
+                "club": "Club B",
+                "team": "Beta",
+                "user_eng_name": "Peer Two",
+            },
+            "KFP1-003": {
+                "role": "Manager",
+                "unit": "Quality",
+                "club": "Club A",
+                "team": "Alpha",
+                "user_eng_name": "Sup Three",
+            },
+        }
         with patch(
             "src.overview_collect_export.collect_teams_with_progress",
             return_value=(df_fake, fake_errors),
@@ -159,6 +182,8 @@ class TestOverviewCollectExport(unittest.TestCase):
                 relationship_types=("Peer", "Supervisor", "Subordinate"),
                 active_only=True,
                 delay_seconds=0.0,
+                team_member_profiles=profiles,
+                fetch_profiles=False,
             )
 
         self.assertEqual(res_all["summary"]["teams_attempted"], 3)
@@ -166,7 +191,23 @@ class TestOverviewCollectExport(unittest.TestCase):
         self.assertEqual(res_all["summary"]["teams_failed"], 1)
         self.assertEqual(res_all["summary"]["clean_rows"], 3)
         self.assertEqual(res_all["summary"]["issue_rows"], 3)
-        self.assertEqual(list(res_all["df_export"].columns), list(EVALUATION_COLUMNS))
+        self.assertEqual(list(res_all["df_export"].columns), list(FINAL_MASTER_EXPORT_COLUMNS))
+        self.assertEqual(res_all["df_export"].shape[1], 14)
+        self.assertIn("Club\u200b of Peer", list(res_all["df_export"].columns))
+        first_row = res_all["df_export"].iloc[0]
+        self.assertEqual(first_row["ID"], "KFP1-001")
+        self.assertEqual(first_row["Name"], "Emp One")
+        self.assertEqual(first_row["Position"], "Analyst")
+        self.assertEqual(first_row["Unit"], "Quality")
+        self.assertEqual(first_row["Club"], "Club A")
+        self.assertEqual(first_row["Team"], "Alpha")
+        self.assertEqual(first_row["ID Supervisor"], "KFP1-003")
+        self.assertEqual(first_row["Supervisor's name"], "Sup Three")
+        self.assertEqual(first_row["ID Peer"], "KFP1-002")
+        self.assertEqual(first_row["Name 's Peer"], "Peer Two")
+        self.assertEqual(first_row["Club\u200b of Peer"], "Club B")
+        self.assertEqual(first_row["Team of Peer"], "Beta")
+        self.assertEqual(list(res_all["df_relationships"].columns), list(EVALUATION_COLUMNS))
         self.assertEqual(
             res_all["summary"]["relationship_counts"],
             {"Peer": 1, "Supervisor": 1, "Subordinate": 1},
@@ -176,7 +217,7 @@ class TestOverviewCollectExport(unittest.TestCase):
             {"DUPLICATE_RELATIONSHIP", "SELF_EVALUATION", "INVALID_EMPLOYEE"},
         )
 
-        # Peer-only filter
+        # Peer-only filter still resolves ID Supervisor & Supervisor's name from active-cycle Supervisor rows
         with patch(
             "src.overview_collect_export.collect_teams_with_progress",
             return_value=(df_fake, []),
@@ -189,14 +230,19 @@ class TestOverviewCollectExport(unittest.TestCase):
                 relationship_types=("Peer",),
                 active_only=True,
                 delay_seconds=0.0,
+                team_member_profiles=profiles,
+                fetch_profiles=False,
             )
         self.assertEqual(res_peer["summary"]["clean_rows"], 1)
-        self.assertEqual(res_peer["df_export"]["relationship_type"].tolist(), ["Peer"])
+        self.assertEqual(res_peer["df_relationships"]["relationship_type"].tolist(), ["Peer"])
+        self.assertEqual(res_peer["df_export"].iloc[0]["ID Supervisor"], "KFP1-003")
+        self.assertEqual(res_peer["df_export"].iloc[0]["Supervisor's name"], "Sup Three")
 
     def test_write_relationships_blocks_master_and_writes_existing_or_new_tab(self):
-        df_export = pd.DataFrame([
-            {col: f"v_{col}" for col in EVALUATION_COLUMNS},
-        ])
+        df_export = pd.DataFrame(
+            [[f"v_{i}" for i in range(len(FINAL_MASTER_EXPORT_COLUMNS))]],
+            columns=list(FINAL_MASTER_EXPORT_COLUMNS),
+        )
         master_id = FINAL_MASTER_SPREADSHEET_ID or "MASTER_TEST_ID_12345"
         fake_gc = _FakeGspreadClient({
             "TARGET_SHEET_ID_12345": _FakeSpreadsheet(
@@ -224,13 +270,13 @@ class TestOverviewCollectExport(unittest.TestCase):
         )
         ws_existing = fake_gc.open_by_key("TARGET_SHEET_ID_12345").worksheet("existing_tab")
         self.assertEqual(res_existing["rows_written"], 1)
-        self.assertEqual(res_existing["columns_written"], len(EVALUATION_COLUMNS))
+        self.assertEqual(res_existing["columns_written"], 14)
         self.assertIsNotNone(ws_existing.resized_to)
         self.assertTrue(len(ws_existing.cleared_ranges) == 1)
         self.assertEqual(len(ws_existing.updates), 2)
-        end_col = _col_index_to_letter(len(EVALUATION_COLUMNS))
-        self.assertEqual(ws_existing.updates[0][0], f"A1:{end_col}1")
-        self.assertEqual(ws_existing.updates[1][0], f"A2:{end_col}2")
+        self.assertEqual(ws_existing.updates[0][0], "A1:N1")
+        self.assertEqual(ws_existing.updates[0][1], [list(FINAL_MASTER_EXPORT_COLUMNS)])
+        self.assertEqual(ws_existing.updates[1][0], "A2:N2")
 
         # Newly created tab
         res_new = write_relationships_to_google_sheet(
@@ -264,6 +310,7 @@ class TestOverviewCollectExport(unittest.TestCase):
                 relationship_types=("Peer", "Supervisor", "Subordinate"),
                 active_only=True,
                 delay_seconds=0.0,
+                fetch_profiles=False,
             )
 
         at = AppTest.from_function(
