@@ -273,19 +273,27 @@ class TestOverviewCollectExport(unittest.TestCase):
         ).run()
         self.assertEqual(at.exception, [])
 
-        # Search for duplicated evaluator pair KFP1-002
-        at.text_input(key="overview_ce_preview_search").set_value("KFP1-002").run()
+        # 1. Select duplicate pair via 1-click dropdown (handles 'Peer' vs 'peer' normalization)
+        at.selectbox(key="overview_ce_dup_pair_select").set_value("KFP1-001 -> KFP1-002 (Peer)").run()
         self.assertEqual(at.exception, [])
-        # Raw occurrences table should show both Alpha (row 2) and Beta (row 3)
         self.assertTrue(
-            any("All Raw Occurrences Matching `KFP1-002`" in m.value for m in at.markdown)
+            any("All Raw Occurrences Matching `KFP1-001 -> KFP1-002 (Peer)`" in m.value for m in at.markdown)
         )
         raw_df = at.dataframe[-1].value
         self.assertEqual(len(raw_df), 2)
         self.assertEqual(set(raw_df["_source_team"]), {"Alpha", "Beta"})
         self.assertEqual(set(raw_df["_source_row_number"]), {"2", "3"})
 
-        # Issues filter box filters to DUPLICATE_RELATIONSHIP for KFP1-002
+        # 2. Reset dropdown and test manual Employee ID + Evaluator ID pair filter (AND logic)
+        at.selectbox(key="overview_ce_dup_pair_select").set_value("(None — filter manually below)").run()
+        at.text_input(key="overview_ce_search_emp").set_value("KFP1-001").run()
+        at.text_input(key="overview_ce_search_eval").set_value("KFP1-003").run()
+        self.assertEqual(at.exception, [])
+        raw_pair_df = at.dataframe[-1].value
+        self.assertEqual(len(raw_pair_df), 1)
+        self.assertEqual(raw_pair_df.iloc[0]["evaluator_user_id"], "KFP1-003")
+
+        # 3. Issues filter box filters to DUPLICATE_RELATIONSHIP for KFP1-002
         at.text_input(key="overview_ce_issues_search").set_value("KFP1-002").run()
         self.assertEqual(at.exception, [])
         issues_df = at.dataframe[0].value

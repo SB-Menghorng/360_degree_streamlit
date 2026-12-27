@@ -652,48 +652,111 @@ def render_overview_collect_export_panel(
             st.info("No clean rows matched the selected filters.")
             return
 
-        preview_query = str(
-            st.text_input(
-                "Search Collected Rows (Employee ID, Evaluator ID, Name, or Team)",
-                placeholder="e.g., G4A-054, G4A-090, Finish T...",
-                key="overview_ce_preview_search",
+        dup_pair_map: dict[str, tuple[str, str, str]] = {}
+        if isinstance(df_issues, pd.DataFrame) and not df_issues.empty and "Issue Type" in df_issues.columns:
+            dup_rows = df_issues[df_issues["Issue Type"].astype(str).str.strip() == "DUPLICATE_RELATIONSHIP"]
+            for r in dup_rows.to_dict("records"):
+                e_id = str(r.get("Employee ID", "") or "").strip().upper()
+                v_id = str(r.get("Evaluator ID", "") or "").strip().upper()
+                r_type = str(r.get("Relationship Type", "") or "").strip()
+                if e_id and v_id:
+                    label = f"{e_id} -> {v_id} ({r_type})" if r_type else f"{e_id} -> {v_id}"
+                    dup_pair_map[label] = (e_id, v_id, r_type)
+
+        _NO_PAIR_OPTION = "(None — filter manually below)"
+        selected_dup_pair = _NO_PAIR_OPTION
+        if dup_pair_map:
+            selected_dup_pair = str(
+                st.selectbox(
+                    "Inspect Duplicate Pair (1-click exact match)",
+                    options=[_NO_PAIR_OPTION, *sorted(dup_pair_map.keys())],
+                    index=0,
+                    key="overview_ce_dup_pair_select",
+                )
+                or _NO_PAIR_OPTION
+            )
+
+        col_emp_q, col_eval_q = st.columns(2)
+        emp_query = str(
+            col_emp_q.text_input(
+                "Filter Employee ID",
+                placeholder="e.g., G4B-913",
+                key="overview_ce_search_emp",
+            )
+            or ""
+        ).strip()
+        eval_query = str(
+            col_eval_q.text_input(
+                "Filter Evaluator ID",
+                placeholder="e.g., KFP3-492",
+                key="overview_ce_search_eval",
             )
             or ""
         ).strip()
 
-        def _filter_rel_df(df_src: pd.DataFrame, query: str, extra_cols: tuple[str, ...] = ()) -> pd.DataFrame:
-            q_low = query.lower()
-            search_cols = [
-                c for c in (
-                    "employee_user_id",
-                    "employee_name",
-                    "evaluator_user_id",
-                    "evaluator_name",
-                    "employee_team",
-                    "evaluator_team",
-                    "relationship_type",
-                    *extra_cols,
-                )
-                if c in df_src.columns
-            ]
-            if not search_cols:
-                return df_src
-            mask = pd.Series(False, index=df_src.index)
-            for col in search_cols:
-                mask = mask | df_src[col].fillna("").astype(str).str.lower().str.contains(q_low, regex=False)
+        def _filter_pair_df(
+            df_src: pd.DataFrame,
+            exact_pair: tuple[str, str, str] | None,
+            emp_q: str,
+            eval_q: str,
+        ) -> pd.DataFrame:
+            mask = pd.Series(True, index=df_src.index)
+            if exact_pair is not None:
+                e_id, v_id, r_type = exact_pair
+                if "employee_user_id" in df_src.columns:
+                    mask = mask & (df_src["employee_user_id"].fillna("").astype(str).str.strip().str.upper() == e_id)
+                if "evaluator_user_id" in df_src.columns:
+                    mask = mask & (df_src["evaluator_user_id"].fillna("").astype(str).str.strip().str.upper() == v_id)
+                if r_type and "relationship_type" in df_src.columns:
+                    from src.core.identifiers import normalize_relationship_type
+
+                    canon_target = r_type.casefold()
+                    rel_match = df_src["relationship_type"].fillna("").astype(str).apply(
+                        lambda raw: ((normalize_relationship_type(raw)[0] or raw.strip()).casefold() == canon_target)
+                    )
+                    mask = mask & rel_match
+                return df_src.loc[mask]
+
+            if emp_q:
+                eq = emp_q.lower()
+                emp_mask = pd.Series(False, index=df_src.index)
+                for col in ("employee_user_id", "employee_name"):
+                    if col in df_src.columns:
+                        emp_mask = emp_mask | df_src[col].fillna("").astype(str).str.lower().str.contains(eq, regex=False)
+                mask = mask & emp_mask
+            if eval_q:
+                vq = eval_q.lower()
+                eval_mask = pd.Series(False, index=df_src.index)
+                for col in ("evaluator_user_id", "evaluator_name"):
+                    if col in df_src.columns:
+                        eval_mask = eval_mask | df_src[col].fillna("").astype(str).str.lower().str.contains(vq, regex=False)
+                mask = mask & eval_mask
             return df_src.loc[mask]
 
-        if preview_query:
-            df_export_view = _filter_rel_df(df_export, preview_query)
+        exact_pair = dup_pair_map.get(selected_dup_pair) if selected_dup_pair != _NO_PAIR_OPTION else None
+        has_filter = exact_pair is not None or bool(emp_query) or bool(eval_query)
+
+        if has_filter:
+            if exact_pair is not None:
+                filter_label = selected_dup_pair
+            else:
+                parts = []
+                if emp_query:
+                    parts.append(f"employee={emp_query}")
+                if eval_query:
+                    parts.append(f"evaluator={eval_query}")
+                filter_label = " & ".join(parts)
+
+            df_export_view = _filter_pair_df(df_export, exact_pair, emp_query, eval_query)
             st.markdown(
-                f"**Preview — {len(df_export_view):,} clean row(s) matching `{preview_query}` "
+                f"**Preview — {len(df_export_view):,} clean row(s) matching `{filter_label}` "
                 f"(showing up to 500 of {len(df_export):,} total)**"
             )
             st.dataframe(df_export_view.head(500), width="stretch", hide_index=True)
 
             df_raw = ce_result.get("df_raw")
             if isinstance(df_raw, pd.DataFrame) and not df_raw.empty:
-                df_raw_match = _filter_rel_df(df_raw, preview_query, extra_cols=("_source_team",))
+                df_raw_match = _filter_pair_df(df_raw, exact_pair, emp_query, eval_query)
                 raw_display_cols = [
                     c for c in (
                         "_source_team",
@@ -711,11 +774,11 @@ def render_overview_collect_export_panel(
                     if c in df_raw_match.columns
                 ]
                 st.markdown(
-                    f"**All Raw Occurrences Matching `{preview_query}` "
+                    f"**All Raw Occurrences Matching `{filter_label}` "
                     f"(including duplicates & source team/row — {len(df_raw_match):,} row(s))**"
                 )
                 if df_raw_match.empty:
-                    st.caption("No raw occurrences matched the search query.")
+                    st.caption("No raw occurrences matched the selected pair/filter.")
                 else:
                     st.dataframe(
                         df_raw_match[raw_display_cols].head(500),
