@@ -32,6 +32,7 @@ from src.sheets_client import (
     fill_missing_evaluation_year_cells,
     fill_missing_relationship_status_cells,
     fill_unknown_relationship_type_cells,
+    find_cross_team_name_cells_for_targets,
     find_duplicate_evaluator_pair_rows,
     find_duplicate_relationship_rows,
     find_duplicate_roster_name_rows,
@@ -48,6 +49,7 @@ from src.sheets_client import (
     find_unknown_relationship_type_rows,
     get_authenticated_gspread_client,
     inspect_team_sheet_header_and_records,
+    propagate_name_updates_across_teams,
     repair_name_issue_cells,
     repair_team_sheet_headers,
     resolve_supervisor_conflict_cells,
@@ -1136,6 +1138,139 @@ def execute_name_issues_resolution(
         failure_prefix="updated",
         rescan_fn=rescan_fn,
     )
+
+
+def _collect_team_spreadsheets_map(
+    snapshot: dict | None,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+) -> dict[str, str]:
+    """Collect {team_name: spreadsheet_id} from snapshot project_tracker supplemented by registry."""
+    team_map: dict[str, str] = {}
+    df_tracker = ((snapshot or {}).get("reports") or {}).get("project_tracker")
+    if isinstance(df_tracker, pd.DataFrame) and not df_tracker.empty:
+        if {"Team Name", "Spreadsheet ID"}.issubset(df_tracker.columns):
+            for row in df_tracker[["Team Name", "Spreadsheet ID"]].to_dict("records"):
+                tname = str(row.get("Team Name", "")).strip()
+                sid = str(row.get("Spreadsheet ID", "")).strip()
+                if tname and sid and tname not in team_map:
+                    team_map[tname] = sid
+
+    try:
+        reg = registry_fn()
+        if isinstance(reg, dict):
+            for tname, info in reg.items():
+                clean_name = str(tname).strip()
+                if clean_name and clean_name not in team_map and isinstance(info, dict):
+                    sid = str(info.get("spreadsheet_id", "")).strip()
+                    if sid:
+                        team_map[clean_name] = sid
+    except Exception:
+        pass
+
+    return team_map
+
+
+def load_cross_team_name_propagation_preview(
+    role: str | None,
+    snapshot: dict | None,
+    target_name_by_id: dict[str, str],
+    *,
+    gc=None,
+    client_fn: Callable[[], Any] | None = None,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+    finder_fn: Callable[..., dict] | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Admin-gated preview of cells across all team sheets differing from target_name_by_id."""
+    require_admin(role, "Preview Cross-Team Name Update")
+    client = gc if gc is not None else (client_fn or get_authenticated_gspread_client)()
+    team_spreadsheets = _collect_team_spreadsheets_map(snapshot, registry_fn=registry_fn)
+    preview = (finder_fn or find_cross_team_name_cells_for_targets)(
+        gc=client,
+        team_spreadsheets=team_spreadsheets,
+        target_name_by_id=target_name_by_id,
+        progress_callback=progress_callback,
+    )
+    return {
+        "team_spreadsheets": team_spreadsheets,
+        "preview": preview,
+    }
+
+
+def execute_cross_team_name_propagation(
+    role: str | None,
+    snapshot: dict | None,
+    target_name_by_id: dict[str, str],
+    selected_cells_by_sid: dict[str, list[str] | tuple[str, ...] | set[str]],
+    expected_fingerprint: str,
+    *,
+    gc=None,
+    client_fn: Callable[[], Any] | None = None,
+    registry_fn: Callable[[], dict] = load_spreadsheet_registry,
+    rescan_fn: Callable[..., dict] | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Execute Admin-gated cross-team name propagation and refresh updated teams in snapshot."""
+    require_admin(role, "Propagate Name Updates Across Teams")
+    client = gc if gc is not None else (client_fn or get_authenticated_gspread_client)()
+    team_spreadsheets = _collect_team_spreadsheets_map(snapshot, registry_fn=registry_fn)
+
+    update_result = propagate_name_updates_across_teams(
+        gc=client,
+        team_spreadsheets=team_spreadsheets,
+        target_name_by_id=target_name_by_id,
+        selected_cells_by_sid=selected_cells_by_sid,
+        expected_fingerprint=expected_fingerprint,
+        progress_callback=progress_callback,
+    )
+
+    if int(update_result.get("updated_count", 0) or 0) == 0 and int(
+        update_result.get("protected_blocked_count", 0) or 0
+    ) > 0:
+        return {
+            "status": "blocked_by_protection",
+            "update": update_result,
+            "snapshot": snapshot,
+            "refreshed_teams": [],
+            "refresh_errors": {},
+        }
+
+    refreshed_teams: list[str] = []
+    refresh_errors: dict[str, str] = {}
+    current_snapshot = snapshot
+    active_rescan = rescan_fn or rescan_single_team_into_snapshot
+
+    if isinstance(current_snapshot, dict):
+        for team_res in update_result.get("team_results") or []:
+            if int(team_res.get("updated_count", 0) or 0) <= 0:
+                continue
+            tname = str(team_res.get("team_name", "")).strip()
+            sid = str(team_res.get("spreadsheet_id", "")).strip()
+            if not tname or not sid:
+                continue
+            if callable(progress_callback):
+                progress_callback(f"Re-scanning '{tname}' snapshot...")
+            try:
+                rescanned = active_rescan(
+                    gc=client,
+                    snapshot=current_snapshot,
+                    team_name=tname,
+                    spreadsheet_id=sid,
+                )
+                if isinstance(rescanned, dict) and rescanned.get("snapshot") is not None:
+                    current_snapshot = rescanned["snapshot"]
+                refreshed_teams.append(tname)
+            except (TeamRescanError, SnapshotPersistenceError, Exception) as exc:
+                refresh_errors[tname] = str(exc)
+
+    status = "updated" if not refresh_errors else "updated_but_refresh_failed"
+    return {
+        "status": status,
+        "update": update_result,
+        "snapshot": current_snapshot,
+        "refreshed_teams": refreshed_teams,
+        "refresh_errors": refresh_errors,
+    }
 
 
 def _extract_expected_teams_from_snapshot(snapshot: dict | None) -> dict[str, str]:

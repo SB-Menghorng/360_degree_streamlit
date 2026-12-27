@@ -713,6 +713,47 @@ def execute_name_issues_resolution(
     )
 
 
+def load_cross_team_name_propagation_preview(
+    role,
+    snapshot,
+    target_name_by_id,
+    gc=None,
+    progress_callback=None,
+) -> dict:
+    """Admin-gated cross-team preview of cells differing from target_name_by_id."""
+    return _qa_svc.load_cross_team_name_propagation_preview(
+        role=role,
+        snapshot=snapshot,
+        target_name_by_id=target_name_by_id,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        progress_callback=progress_callback,
+    )
+
+
+def execute_cross_team_name_propagation(
+    role,
+    snapshot,
+    target_name_by_id,
+    selected_cells_by_sid,
+    expected_fingerprint,
+    gc=None,
+    progress_callback=None,
+) -> dict:
+    """Execute Admin-gated cross-team name propagation and refresh updated teams."""
+    return _qa_svc.execute_cross_team_name_propagation(
+        role=role,
+        snapshot=snapshot,
+        target_name_by_id=target_name_by_id,
+        selected_cells_by_sid=selected_cells_by_sid,
+        expected_fingerprint=expected_fingerprint,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        rescan_fn=rescan_single_team_into_snapshot,
+        progress_callback=progress_callback,
+    )
+
+
 def load_duplicate_evaluator_pair_preview(
     role,
     snapshot,
@@ -4772,88 +4813,265 @@ def _render_name_issues_resolution_panel(
             key=f"name_issues_editor_{preview['fingerprint'][:12]}",
         )
 
-        selected_updates = [
-            {
-                "cell_a1": str(r["Cell"]).strip(),
-                "new_value": str(r["New Name"] or "").strip(),
-            }
-            for r in edited_df.to_dict("records")
-            if bool(r.get("Include")) and str(r.get("New Name") or "").strip()
-        ]
-        confirm = st.checkbox(
-            f"Confirm updating {len(selected_updates)} selected name cell(s) in '{target_team}'",
-            value=False,
-            key="name_issues_confirm_chk",
+        _DECISION_NEW_NAME = "1. Update master_evaluations / team_member by New Name (this team)"
+        _DECISION_CURRENT_NAME = "2. Update other sheets & team_member by Current Name (all teams)"
+        decision_mode = st.radio(
+            "Resolution Decision",
+            options=[_DECISION_NEW_NAME, _DECISION_CURRENT_NAME],
+            index=0,
+            key="name_issues_decision_mode",
         )
-        if st.button(
-            "Apply Name Fixes & Re-scan Team",
-            type="primary",
-            disabled=(not confirm or not selected_updates),
-            key="name_issues_apply_btn",
-        ):
-            try:
-                with st.status(
-                    f"Updating {len(selected_updates)} name cell(s) in '{target_team}'...",
-                    expanded=True,
-                ) as status_box:
-                    outcome = execute_name_issues_resolution(
-                        role=role,
-                        snapshot=snapshot,
-                        team_name=target_team,
-                        updates=selected_updates,
-                        expected_fingerprint=preview["fingerprint"],
-                        employee_id=filter_emp,
-                        spreadsheet_id=preview["spreadsheet_id"],
-                        progress_callback=status_box.write,
+
+        if decision_mode == _DECISION_NEW_NAME:
+            selected_updates = [
+                {
+                    "cell_a1": str(r["Cell"]).strip(),
+                    "new_value": str(r["New Name"] or "").strip(),
+                }
+                for r in edited_df.to_dict("records")
+                if bool(r.get("Include")) and str(r.get("New Name") or "").strip()
+            ]
+            confirm = st.checkbox(
+                f"Confirm updating {len(selected_updates)} selected name cell(s) in '{target_team}'",
+                value=False,
+                key="name_issues_confirm_chk",
+            )
+            if st.button(
+                "Apply Name Fixes & Re-scan Team",
+                type="primary",
+                disabled=(not confirm or not selected_updates),
+                key="name_issues_apply_btn",
+            ):
+                try:
+                    with st.status(
+                        f"Updating {len(selected_updates)} name cell(s) in '{target_team}'...",
+                        expanded=True,
+                    ) as status_box:
+                        outcome = execute_name_issues_resolution(
+                            role=role,
+                            snapshot=snapshot,
+                            team_name=target_team,
+                            updates=selected_updates,
+                            expected_fingerprint=preview["fingerprint"],
+                            employee_id=filter_emp,
+                            spreadsheet_id=preview["spreadsheet_id"],
+                            progress_callback=status_box.write,
+                        )
+                        status_box.update(
+                            label=f"Finished '{target_team}' name update.",
+                            state="complete",
+                        )
+                except Exception as error:
+                    st.session_state["name_issues_error"] = f"Update failed ({type(error).__name__}): {error}"
+                    _render_quick_action_error(
+                        st.session_state["name_issues_error"],
+                        snapshot,
+                        target_team,
+                        preview["spreadsheet_id"],
                     )
-                    status_box.update(
-                        label=f"Finished '{target_team}' name update.",
-                        state="complete",
+                    return
+
+                st.session_state.pop("name_issues_preview_state", None)
+                st.session_state.pop("name_issues_error", None)
+                ures = outcome["update"]
+                blocked_cnt = int(ures.get("protected_blocked_count", 0) or 0)
+                blocked_cells = ures.get("protected_blocked_cells", [])
+                blocked_note = (
+                    f" ({blocked_cnt} protected formula cell(s) blocked by Google Sheets: {', '.join(blocked_cells[:5])})"
+                    if blocked_cnt
+                    else ""
+                )
+                if int(ures.get("updated_count", 0) or 0) == 0 and blocked_cnt > 0:
+                    st.session_state["name_issues_warning"] = (
+                        f"No cells were updated in `{target_team}` because Google Sheets blocked editing "
+                        f"protected formula cell(s): {', '.join(blocked_cells[:5])}. "
+                        "Please restore the formula or edit those cells directly in the Google Sheet."
                     )
-            except Exception as error:
-                st.session_state["name_issues_error"] = f"Update failed ({type(error).__name__}): {error}"
-                _render_quick_action_error(
-                    st.session_state["name_issues_error"],
-                    snapshot,
-                    target_team,
-                    preview["spreadsheet_id"],
+                    st.rerun()
+                elif outcome["status"] == "updated":
+                    st.session_state["name_issues_feedback"] = (
+                        f"Updated {ures['updated_count']} name cell(s) in `{target_team}` and refreshed team snapshot.{blocked_note}"
+                    )
+                    if blocked_cnt > 0:
+                        st.session_state["name_issues_warning"] = (
+                            f"Skipped {blocked_cnt} protected formula cell(s): {', '.join(blocked_cells[:5])}. "
+                            "Edit those directly in the Google Sheet."
+                        )
+                    st.session_state["_select_latest_snapshot"] = True
+                    cache_clear_cb()
+                    st.rerun()
+                else:
+                    st.session_state["name_issues_warning"] = (
+                        f"Updated {ures['updated_count']} cell(s) in Google Sheets{blocked_note}, "
+                        f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
+                    )
+                    st.rerun()
+        else:
+            target_name_by_id: dict[str, str] = {}
+            for r in edited_df.to_dict("records"):
+                if not bool(r.get("Include")):
+                    continue
+                tid = str(r.get("Target ID") or "").strip().upper()
+                cur_val = str(r.get("Current Value") or "").strip()
+                if (
+                    tid
+                    and cur_val
+                    and cur_val.lower() != "(blank)"
+                    and not is_broken_formula_text(cur_val)
+                ):
+                    target_name_by_id[tid] = cur_val
+
+            if not target_name_by_id:
+                st.warning(
+                    "Select at least one row with a valid non-blank **Current Value** to propagate across teams."
                 )
                 return
 
-            st.session_state.pop("name_issues_preview_state", None)
-            st.session_state.pop("name_issues_error", None)
-            ures = outcome["update"]
-            blocked_cnt = int(ures.get("protected_blocked_count", 0) or 0)
-            blocked_cells = ures.get("protected_blocked_cells", [])
-            blocked_note = (
-                f" ({blocked_cnt} protected formula cell(s) blocked by Google Sheets: {', '.join(blocked_cells[:5])})"
-                if blocked_cnt
-                else ""
+            mapping_summary = ", ".join(f"`{k}` → **{v}**" for k, v in sorted(target_name_by_id.items()))
+            st.caption(f"Target mappings (from **Current Value**): {mapping_summary}")
+            prop_key = tuple(sorted(target_name_by_id.items()))
+            prop_state = st.session_state.get("name_issues_propagate_state")
+            if prop_state and prop_state.get("prop_key") != prop_key:
+                st.session_state.pop("name_issues_propagate_state", None)
+                prop_state = None
+
+            if st.button("Preview Cross-Team Updates", key="name_issues_propagate_preview_btn"):
+                try:
+                    with st.status("Scanning team spreadsheets for matching IDs...", expanded=True) as scan_box:
+                        loaded_prop = load_cross_team_name_propagation_preview(
+                            role=role,
+                            snapshot=snapshot,
+                            target_name_by_id=target_name_by_id,
+                            progress_callback=scan_box.write,
+                        )
+                        scan_box.update(label="Cross-team scan complete.", state="complete")
+                    st.session_state["name_issues_propagate_state"] = {
+                        "prop_key": prop_key,
+                        "preview": loaded_prop["preview"],
+                    }
+                    prop_state = st.session_state["name_issues_propagate_state"]
+                except Exception as error:
+                    st.session_state.pop("name_issues_propagate_state", None)
+                    st.error(f"Cross-team preview failed ({type(error).__name__}): {error}")
+                    return
+
+            if prop_state is None:
+                st.caption(
+                    "Click **Preview Cross-Team Updates** to find cells in `team_member` and `master_evaluations` "
+                    "across all teams that differ from the selected **Current Value**(s)."
+                )
+                return
+
+            p_prev = prop_state["preview"]
+            p_rows = p_prev.get("rows") or []
+            p_errs = p_prev.get("scan_errors") or []
+            if p_errs:
+                with st.expander(f"Scan Warnings / Skipped Sheets ({len(p_errs)})", expanded=False):
+                    st.dataframe(pd.DataFrame(p_errs), width="stretch", hide_index=True)
+
+            if not p_rows:
+                st.info(
+                    f"No cells across {len(p_prev.get('scanned_teams') or [])} scanned team(s) differ "
+                    "from the selected **Current Value**(s)."
+                )
+                return
+
+            st.caption(
+                f"Found **{len(p_rows)}** cell(s) across **{len(p_prev.get('affected_teams') or [])}** team(s)."
             )
-            if int(ures.get("updated_count", 0) or 0) == 0 and blocked_cnt > 0:
-                st.session_state["name_issues_warning"] = (
-                    f"No cells were updated in `{target_team}` because Google Sheets blocked editing "
-                    f"protected formula cell(s): {', '.join(blocked_cells[:5])}. "
-                    "Please restore the formula or edit those cells directly in the Google Sheet."
+            prop_editor_df = pd.DataFrame([
+                {
+                    "Include": True,
+                    "Team": r["team_name"],
+                    "Tab": r["tab_name"],
+                    "Row": r["sheet_row_number"],
+                    "Cell": r["cell_a1"],
+                    "Target ID": r["target_id"],
+                    "Old Value": r["current_value"],
+                    "New Value": r["new_value"],
+                    "_spreadsheet_id": r["spreadsheet_id"],
+                }
+                for r in p_rows
+            ])
+            edited_prop_df = st.data_editor(
+                prop_editor_df.drop(columns=["_spreadsheet_id"]),
+                width="stretch",
+                hide_index=True,
+                disabled=["Team", "Tab", "Row", "Cell", "Target ID", "Old Value", "New Value"],
+                key=f"name_issues_prop_editor_{p_prev['fingerprint'][:12]}",
+            )
+            selected_by_sid: dict[str, list[str]] = {}
+            selected_total = 0
+            for idx, r_edit in enumerate(edited_prop_df.to_dict("records")):
+                if bool(r_edit.get("Include")):
+                    sid_val = str(prop_editor_df.iloc[idx]["_spreadsheet_id"])
+                    selected_by_sid.setdefault(sid_val, []).append(str(r_edit["Cell"]))
+                    selected_total += 1
+
+            prop_confirm = st.checkbox(
+                f"Confirm updating {selected_total} cell(s) across {len(selected_by_sid)} team spreadsheet(s)",
+                value=False,
+                key="name_issues_propagate_confirm_chk",
+            )
+            if st.button(
+                "Apply Cross-Team Name Updates & Re-scan",
+                type="primary",
+                disabled=(not prop_confirm or selected_total == 0),
+                key="name_issues_propagate_apply_btn",
+            ):
+                try:
+                    with st.status(
+                        f"Propagating {selected_total} cell update(s) across {len(selected_by_sid)} team(s)...",
+                        expanded=True,
+                    ) as apply_box:
+                        outcome = execute_cross_team_name_propagation(
+                            role=role,
+                            snapshot=snapshot,
+                            target_name_by_id=target_name_by_id,
+                            selected_cells_by_sid=selected_by_sid,
+                            expected_fingerprint=p_prev["fingerprint"],
+                            progress_callback=apply_box.write,
+                        )
+                        apply_box.update(label="Cross-team name propagation complete.", state="complete")
+                except Exception as error:
+                    st.error(f"Cross-team update failed ({type(error).__name__}): {error}")
+                    return
+
+                st.session_state.pop("name_issues_propagate_state", None)
+                st.session_state.pop("name_issues_preview_state", None)
+                st.session_state.pop("name_issues_error", None)
+                ures = outcome["update"]
+                blocked_cnt = int(ures.get("protected_blocked_count", 0) or 0)
+                blocked_cells = ures.get("protected_blocked_cells") or []
+                blocked_note = (
+                    f" ({blocked_cnt} protected cell(s) skipped: {', '.join(blocked_cells[:5])})"
+                    if blocked_cnt
+                    else ""
                 )
-                st.rerun()
-            elif outcome["status"] == "updated":
-                st.session_state["name_issues_feedback"] = (
-                    f"Updated {ures['updated_count']} name cell(s) in `{target_team}` and refreshed team snapshot.{blocked_note}"
-                )
-                if blocked_cnt > 0:
+                if outcome["status"] == "blocked_by_protection":
                     st.session_state["name_issues_warning"] = (
-                        f"Skipped {blocked_cnt} protected formula cell(s): {', '.join(blocked_cells[:5])}. "
-                        "Edit those directly in the Google Sheet."
+                        f"No cells were updated because Google Sheets blocked protected cell(s): "
+                        f"{', '.join(blocked_cells[:5])}."
                     )
-                st.session_state["_select_latest_snapshot"] = True
-                cache_clear_cb()
-                st.rerun()
-            else:
-                st.session_state["name_issues_warning"] = (
-                    f"Updated {ures['updated_count']} cell(s) in Google Sheets{blocked_note}, "
-                    f"but refreshing `{target_team}` failed: {outcome['refresh_error']}."
-                )
+                elif outcome["status"] == "updated":
+                    st.session_state["name_issues_feedback"] = (
+                        f"Propagated {ures['updated_count']} name cell(s) across "
+                        f"{len(ures['updated_teams'])} team(s): {', '.join(ures['updated_teams'])}.{blocked_note}"
+                    )
+                    if blocked_cnt > 0:
+                        st.session_state["name_issues_warning"] = (
+                            f"Skipped {blocked_cnt} protected cell(s): {', '.join(blocked_cells[:5])}."
+                        )
+                    st.session_state["_select_latest_snapshot"] = True
+                    cache_clear_cb()
+                else:
+                    ref_errs = "; ".join(
+                        f"{t}: {e}" for t, e in (outcome.get("refresh_errors") or {}).items()
+                    )
+                    st.session_state["name_issues_warning"] = (
+                        f"Updated {ures['updated_count']} cell(s) across {len(ures['updated_teams'])} team(s)"
+                        f"{blocked_note}, but snapshot refresh had errors: {ref_errs}"
+                    )
                 st.rerun()
 
 

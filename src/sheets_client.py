@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import time
+from typing import Callable
 from urllib.parse import quote
 
 from google.auth.exceptions import RefreshError
@@ -4822,6 +4823,364 @@ def repair_name_issue_cells(
         "updated_cells": updated_cells,
         "protected_blocked_count": len(protected_blocked_cells),
         "protected_blocked_cells": protected_blocked_cells,
+    }
+
+
+def find_cross_team_name_cells_for_targets(
+    gc: gspread.Client,
+    team_spreadsheets: dict[str, str],
+    target_name_by_id: dict[str, str],
+    *,
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Scan all team spreadsheets (team_member & master_evaluations) for cells differing from target_name_by_id."""
+    clean_targets: dict[str, str] = {}
+    for raw_id, raw_name in (target_name_by_id or {}).items():
+        norm_id = _normalize_roster_user_id(raw_id)
+        if not norm_id:
+            continue
+        if is_broken_formula_text(raw_name):
+            continue
+        norm_name = normalize_person_name(raw_name)
+        if not norm_name or norm_name.lower() == "(blank)":
+            continue
+        clean_targets[norm_id] = norm_name
+
+    if not clean_targets:
+        raise ValueError("At least one valid (ID -> non-blank name) target mapping is required.")
+
+    def _emit(msg: str) -> None:
+        if callable(progress_callback):
+            progress_callback(msg)
+
+    rows: list[dict] = []
+    affected_teams: set[str] = set()
+    scanned_teams: list[str] = []
+    scan_errors: list[dict[str, str]] = []
+
+    items = sorted(
+        (str(t).strip(), str(s).strip())
+        for t, s in (team_spreadsheets or {}).items()
+        if str(t).strip()
+    )
+    total = len(items)
+
+    for idx, (team_name, sid) in enumerate(items, start=1):
+        if not sid:
+            continue
+        try:
+            _assert_not_protected_system_spreadsheet(sid)
+        except PermissionError as exc:
+            scan_errors.append({
+                "team_name": team_name,
+                "spreadsheet_id": sid,
+                "error": str(exc),
+            })
+            continue
+
+        _emit(f"Scanning team {idx}/{total}: {team_name}...")
+        try:
+            resp = call_with_429_retry(
+                gc.http_client.request,
+                "get",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchGet"
+                "?ranges='team_member'!A:ZZ&ranges='master_evaluations'!A:ZZ",
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"read team_member & master_evaluations for cross-team name scan ({sid})",
+            )
+            resp.raise_for_status()
+            value_ranges = resp.json().get("valueRanges", [])
+            tm_values = value_ranges[0].get("values", []) if len(value_ranges) > 0 else []
+            me_values = value_ranges[1].get("values", []) if len(value_ranges) > 1 else []
+            scanned_teams.append(team_name)
+        except Exception as exc:
+            scan_errors.append({
+                "team_name": team_name,
+                "spreadsheet_id": sid,
+                "error": str(exc),
+            })
+            continue
+
+        # 1. team_member
+        if tm_values:
+            try:
+                tm_hdr_idx, tm_headers = _detect_worksheet_header(
+                    tm_values,
+                    required_headers=("user_id", "user_eng_name"),
+                    max_header_scan_rows=max_header_scan_rows,
+                    tab_label="team_member",
+                )
+                tm_uid_idx = tm_headers.index("user_id")
+                tm_name_idx = tm_headers.index("user_eng_name")
+                tm_name_col_letter = _col_index_to_letter(tm_name_idx)
+                for offset, raw_row in enumerate(tm_values[tm_hdr_idx + 1 :]):
+                    raw_uid = str(raw_row[tm_uid_idx] if tm_uid_idx < len(raw_row) else "").strip()
+                    if not raw_uid:
+                        continue
+                    norm_uid = _normalize_roster_user_id(raw_uid)
+                    desired = clean_targets.get(norm_uid)
+                    if desired is None:
+                        continue
+                    raw_name = str(raw_row[tm_name_idx] if tm_name_idx < len(raw_row) else "").strip()
+                    norm_cur = normalize_person_name(raw_name)
+                    if norm_cur.casefold() == desired.casefold():
+                        continue
+                    row_num = tm_hdr_idx + 2 + offset
+                    rows.append({
+                        "team_name": team_name,
+                        "spreadsheet_id": sid,
+                        "tab_name": "team_member",
+                        "sheet_row_number": row_num,
+                        "col_letter": tm_name_col_letter,
+                        "cell_a1": f"'team_member'!{tm_name_col_letter}{row_num}",
+                        "field": "user_eng_name",
+                        "target_id": norm_uid,
+                        "current_value": norm_cur or raw_name or "(blank)",
+                        "new_value": desired,
+                    })
+                    affected_teams.add(team_name)
+            except Exception as exc:
+                scan_errors.append({
+                    "team_name": team_name,
+                    "spreadsheet_id": sid,
+                    "error": f"team_member: {exc}",
+                })
+
+        # 2. master_evaluations
+        if me_values:
+            try:
+                me_hdr_idx, me_headers = _detect_worksheet_header(
+                    me_values,
+                    required_headers=("employee_user_id", "evaluator_user_id"),
+                    max_header_scan_rows=max_header_scan_rows,
+                    tab_label="master_evaluations",
+                )
+                emp_id_idx = me_headers.index("employee_user_id")
+                eval_id_idx = me_headers.index("evaluator_user_id")
+                emp_name_idx = me_headers.index("employee_name") if "employee_name" in me_headers else -1
+                eval_name_idx = me_headers.index("evaluator_name") if "evaluator_name" in me_headers else -1
+                emp_name_col = _col_index_to_letter(emp_name_idx) if emp_name_idx >= 0 else ""
+                eval_name_col = _col_index_to_letter(eval_name_idx) if eval_name_idx >= 0 else ""
+
+                for offset, raw_row in enumerate(me_values[me_hdr_idx + 1 :]):
+                    row_num = me_hdr_idx + 2 + offset
+                    if emp_name_idx >= 0:
+                        raw_emp_id = str(raw_row[emp_id_idx] if emp_id_idx < len(raw_row) else "").strip()
+                        norm_emp_id = _normalize_roster_user_id(raw_emp_id) if raw_emp_id else ""
+                        desired_emp = clean_targets.get(norm_emp_id)
+                        if desired_emp is not None:
+                            raw_emp_name = str(raw_row[emp_name_idx] if emp_name_idx < len(raw_row) else "").strip()
+                            norm_cur_emp = normalize_person_name(raw_emp_name)
+                            if norm_cur_emp.casefold() != desired_emp.casefold():
+                                rows.append({
+                                    "team_name": team_name,
+                                    "spreadsheet_id": sid,
+                                    "tab_name": "master_evaluations",
+                                    "sheet_row_number": row_num,
+                                    "col_letter": emp_name_col,
+                                    "cell_a1": f"'master_evaluations'!{emp_name_col}{row_num}",
+                                    "field": "employee_name",
+                                    "target_id": norm_emp_id,
+                                    "current_value": norm_cur_emp or raw_emp_name or "(blank)",
+                                    "new_value": desired_emp,
+                                })
+                                affected_teams.add(team_name)
+                    if eval_name_idx >= 0:
+                        raw_eval_id = str(raw_row[eval_id_idx] if eval_id_idx < len(raw_row) else "").strip()
+                        norm_eval_id = _normalize_roster_user_id(raw_eval_id) if raw_eval_id else ""
+                        desired_eval = clean_targets.get(norm_eval_id)
+                        if desired_eval is not None:
+                            raw_eval_name = str(raw_row[eval_name_idx] if eval_name_idx < len(raw_row) else "").strip()
+                            norm_cur_eval = normalize_person_name(raw_eval_name)
+                            if norm_cur_eval.casefold() != desired_eval.casefold():
+                                rows.append({
+                                    "team_name": team_name,
+                                    "spreadsheet_id": sid,
+                                    "tab_name": "master_evaluations",
+                                    "sheet_row_number": row_num,
+                                    "col_letter": eval_name_col,
+                                    "cell_a1": f"'master_evaluations'!{eval_name_col}{row_num}",
+                                    "field": "evaluator_name",
+                                    "target_id": norm_eval_id,
+                                    "current_value": norm_cur_eval or raw_eval_name or "(blank)",
+                                    "new_value": desired_eval,
+                                })
+                                affected_teams.add(team_name)
+            except Exception as exc:
+                scan_errors.append({
+                    "team_name": team_name,
+                    "spreadsheet_id": sid,
+                    "error": f"master_evaluations: {exc}",
+                })
+
+    fp_items = sorted(
+        (
+            str(r["spreadsheet_id"]),
+            str(r["cell_a1"]),
+            str(r["target_id"]),
+            str(r["current_value"]),
+            str(r["new_value"]),
+        )
+        for r in rows
+    )
+    fingerprint = hashlib.sha256(
+        json.dumps(fp_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "rows": rows,
+        "affected_teams": sorted(affected_teams),
+        "scanned_teams": scanned_teams,
+        "scan_errors": scan_errors,
+        "fingerprint": fingerprint,
+    }
+
+
+def propagate_name_updates_across_teams(
+    gc: gspread.Client,
+    team_spreadsheets: dict[str, str],
+    target_name_by_id: dict[str, str],
+    selected_cells_by_sid: dict[str, list[str] | tuple[str, ...] | set[str]],
+    expected_fingerprint: str,
+    *,
+    max_header_scan_rows: int = 25,
+    max_retries: int | None = 5,
+    retry_forever: bool = False,
+    initial_wait: float = 5.0,
+    max_wait: float = 65.0,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Propagate verified cross-team name updates with fingerprint validation and protected-cell fallback."""
+    if not str(expected_fingerprint or "").strip():
+        raise ValueError("expected_fingerprint must be non-empty.")
+
+    clean_selected: dict[str, list[str]] = {}
+    for raw_sid, cells in (selected_cells_by_sid or {}).items():
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            continue
+        unique_cells = list(dict.fromkeys(str(c).strip() for c in (cells or []) if str(c).strip()))
+        if unique_cells:
+            clean_selected[sid] = unique_cells
+
+    if not clean_selected:
+        raise ValueError("At least one target cell must be selected for cross-team propagation.")
+
+    def _emit(msg: str) -> None:
+        if callable(progress_callback):
+            progress_callback(msg)
+
+    _emit("Re-verifying live state across team spreadsheets...")
+    current = find_cross_team_name_cells_for_targets(
+        gc=gc,
+        team_spreadsheets=team_spreadsheets,
+        target_name_by_id=target_name_by_id,
+        max_header_scan_rows=max_header_scan_rows,
+        max_retries=max_retries,
+        retry_forever=retry_forever,
+        initial_wait=initial_wait,
+        max_wait=max_wait,
+        progress_callback=progress_callback,
+    )
+    if current["fingerprint"] != expected_fingerprint:
+        raise ValueError(
+            "Stale preview detected: one or more team sheets changed since preview was loaded. "
+            "Reload preview and try again."
+        )
+
+    valid_lookup: dict[tuple[str, str], dict] = {
+        (str(r["spreadsheet_id"]), str(r["cell_a1"])): r
+        for r in current["rows"]
+    }
+    for sid, cells in clean_selected.items():
+        for cell_a1 in cells:
+            if (sid, cell_a1) not in valid_lookup:
+                raise ValueError(
+                    f"Requested cell '{cell_a1}' in spreadsheet '{sid}' is not in the current preview."
+                )
+
+    updated_count = 0
+    updated_teams: list[str] = []
+    updated_sids: list[str] = []
+    protected_blocked_cells: list[str] = []
+    team_results: list[dict] = []
+
+    for sid, cells in clean_selected.items():
+        _assert_not_protected_system_spreadsheet(sid)
+        matched_rows = [valid_lookup[(sid, c)] for c in cells]
+        team_name = str(matched_rows[0]["team_name"])
+        batch_data = [{"range": r["cell_a1"], "values": [[r["new_value"]]]} for r in matched_rows]
+        team_updated: list[str] = []
+        team_blocked: list[str] = []
+
+        _emit(f"Updating {len(batch_data)} cell(s) in '{team_name}'...")
+        try:
+            resp = call_with_429_retry(
+                gc.http_client.request,
+                "post",
+                f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+                json={"valueInputOption": "USER_ENTERED", "data": batch_data},
+                max_retries=max_retries,
+                retry_forever=retry_forever,
+                initial_wait=initial_wait,
+                max_wait=max_wait,
+                context=f"propagate name updates ({sid})",
+            )
+            resp.raise_for_status()
+            team_updated.extend(e["range"] for e in batch_data)
+        except Exception as err:
+            if not _is_protected_cell_error(err):
+                raise
+            _emit(f"Protected cell detected in '{team_name}'; falling back to per-cell updates...")
+            for entry in batch_data:
+                try:
+                    c_resp = call_with_429_retry(
+                        gc.http_client.request,
+                        "post",
+                        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values:batchUpdate",
+                        json={"valueInputOption": "USER_ENTERED", "data": [entry]},
+                        max_retries=max_retries,
+                        retry_forever=retry_forever,
+                        initial_wait=initial_wait,
+                        max_wait=max_wait,
+                        context=f"propagate single name cell ({sid} {entry['range']})",
+                    )
+                    c_resp.raise_for_status()
+                    team_updated.append(entry["range"])
+                except Exception as cell_err:
+                    if not _is_protected_cell_error(cell_err):
+                        raise
+                    team_blocked.append(entry["range"])
+                    protected_blocked_cells.append(f"{team_name}:{entry['range']}")
+
+        if team_updated:
+            updated_count += len(team_updated)
+            updated_teams.append(team_name)
+            updated_sids.append(sid)
+        team_results.append({
+            "team_name": team_name,
+            "spreadsheet_id": sid,
+            "updated_count": len(team_updated),
+            "updated_cells": team_updated,
+            "protected_blocked_count": len(team_blocked),
+            "protected_blocked_cells": team_blocked,
+        })
+
+    return {
+        "updated_count": updated_count,
+        "updated_teams": updated_teams,
+        "updated_spreadsheet_ids": updated_sids,
+        "protected_blocked_count": len(protected_blocked_cells),
+        "protected_blocked_cells": protected_blocked_cells,
+        "team_results": team_results,
     }
 
 
