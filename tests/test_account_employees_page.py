@@ -15,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.account_data import (
     compute_account_diff_summary,
     delete_account_employee_rows,
+    list_source_spreadsheet_worksheets,
     sync_account_dataframe_to_google_sheet,
     sync_account_from_source_google_sheet,
     upsert_account_employee_row,
@@ -185,6 +186,24 @@ class TestAccountEmployeesPage(unittest.TestCase):
         self.assertEqual(src_res["source_spreadsheet_id"], source_id)
         self.assertEqual(src_res["source_worksheet"], "HR_Source")
         self.assertEqual(src_res["rows_written"], 2)
+
+        # Read-only source tab listing allows reading tabs from FINAL_MASTER_SPREADSHEET_ID
+        class _FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"sheets": [{"properties": {"title": "List For System"}}, {"properties": {"title": "Employees"}}]}
+
+        fake_read_gc = type(
+            "_ReadGc",
+            (),
+            {"http_client": type("_Http", (), {"request": staticmethod(lambda *a, **k: _FakeResp())})()},
+        )()
+        self.assertEqual(
+            list_source_spreadsheet_worksheets(fake_read_gc, master_id),
+            ["List For System", "Employees"],
+        )
 
     def test_account_page_ui_viewer_readonly_and_admin_controls(self):
         with patch("src.ui.page_account.get_dashboard_setting", return_value="ACCOUNT_TARGET_ID_12345"):

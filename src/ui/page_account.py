@@ -9,6 +9,7 @@ from src.account_data import (
     compute_account_diff_summary,
     delete_account_employee_rows,
     find_code_column,
+    list_source_spreadsheet_worksheets,
     load_account_employees_from_bytes,
     load_account_employees_from_sheet,
     sync_account_dataframe_to_google_sheet,
@@ -18,7 +19,6 @@ from src.account_data import (
 )
 from src.config import ACCOUNT_SPREADSHEET_ID, ACCOUNT_WORKSHEET_NAME
 from src.core.auth import assert_admin_role
-from src.formalize_dashboard import list_target_spreadsheet_worksheets
 from src.monitoring_dashboard import get_dashboard_setting
 from src.overview_collect_export import parse_spreadsheet_id
 from src.sheets_client import get_authenticated_gspread_client
@@ -296,7 +296,7 @@ def render_account_page(
                 else:
                     try:
                         gc = client_fn()
-                        tabs = list_target_spreadsheet_worksheets(gc, parsed_src_sid)
+                        tabs = list_source_spreadsheet_worksheets(gc, parsed_src_sid)
                         st.session_state["account_src_tabs"] = list(tabs)
                         st.session_state["account_src_tabs_sid"] = parsed_src_sid
                         st.success(f"Loaded {len(tabs)} tab(s) from source spreadsheet.")

@@ -945,3 +945,24 @@ def sync_account_from_source_google_sheet(
     sync_res["source_worksheet"] = loaded["worksheet_name"]
     sync_res["account_info"] = loaded
     return sync_res
+
+
+def list_source_spreadsheet_worksheets(gc, spreadsheet_id: str) -> list[str]:
+    """Read-only list of worksheet tab titles for a source Google Sheet (safe for any readable sheet)."""
+    from src.sheets_client import call_with_429_retry
+
+    sid = str(spreadsheet_id or "").strip()
+    if not sid:
+        raise ValueError("Source spreadsheet ID is required.")
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}?fields=sheets.properties.title",
+        context=f"list source worksheets ({sid})",
+    )
+    resp.raise_for_status()
+    return [
+        str(s["properties"]["title"])
+        for s in (resp.json().get("sheets") or [])
+        if isinstance(s, dict) and isinstance(s.get("properties"), dict) and s["properties"].get("title")
+    ]
