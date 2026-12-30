@@ -6,15 +6,18 @@ import pandas as pd
 import streamlit as st
 
 from src.account_data import (
+    build_source_preview_dataframe,
     compute_account_diff_summary,
     delete_account_employee_rows,
+    detect_header_row_index,
     find_code_column,
     list_source_spreadsheet_worksheets,
     load_account_employees_from_bytes,
     load_account_employees_from_sheet,
+    map_and_merge_account_dataframe,
+    read_raw_source_worksheet_values,
     sync_account_dataframe_to_google_sheet,
     sync_account_excel_to_google_sheet,
-    sync_account_from_source_google_sheet,
     upsert_account_employee_row,
 )
 from src.config import ACCOUNT_SPREADSHEET_ID, ACCOUNT_WORKSHEET_NAME
@@ -310,110 +313,196 @@ def render_account_page(
             )
             if isinstance(loaded_src_tabs, list) and loaded_src_tabs:
                 sel_src_tab = st.selectbox(
-                    "Source Worksheet Tab (optional)",
-                    options=[_CUSTOM_SOURCE_TAB, *loaded_src_tabs],
+                    "Source Worksheet Tab",
+                    options=loaded_src_tabs,
                     key="account_src_tab_select",
                 )
-                src_ws_name = None if sel_src_tab == _CUSTOM_SOURCE_TAB else str(sel_src_tab).strip()
+                src_ws_name = str(sel_src_tab).strip()
             else:
-                raw_src_ws = str(
+                src_ws_name = str(
                     st.text_input(
-                        "Source Worksheet Tab (optional — leave blank to auto-detect `Code` tab)",
+                        "Source Worksheet Tab (click 'Load Source Tabs' or type tab name)",
                         value="",
                         key="account_src_tab_text",
                     )
                     or ""
                 ).strip()
-                src_ws_name = raw_src_ws or None
 
             if src_sid_err:
                 st.warning(src_sid_err)
 
             if st.button(
-                "Preview Source Google Sheet",
+                "Load Source Sheet for Column Mapping",
                 key="account_preview_src_sheet_btn",
-                disabled=(not parsed_src_sid or bool(src_sid_err)),
+                disabled=(not parsed_src_sid or bool(src_sid_err) or not src_ws_name),
                 width="stretch",
             ):
                 assert_admin_role(role, "preview source Accounting Google Sheet")
                 try:
-                    with st.spinner("Reading source Google Sheet..."):
+                    with st.spinner(f"Reading raw rows from `{src_ws_name}`..."):
                         gc = client_fn()
-                        src_loaded = load_account_employees_from_sheet(
+                        raw_vals = read_raw_source_worksheet_values(
                             gc=gc,
                             spreadsheet_id=parsed_src_sid,
-                            target_worksheet=src_ws_name,
+                            worksheet_name=src_ws_name,
                         )
-                    st.session_state["account_src_preview"] = {
-                        "source_sid": parsed_src_sid,
-                        "source_ws": src_loaded["worksheet_name"],
-                        "loaded": src_loaded,
-                    }
+                    if not raw_vals:
+                        st.warning(f"Tab `{src_ws_name}` is empty.")
+                        st.session_state.pop("account_src_preview", None)
+                    else:
+                        detected_hdr = detect_header_row_index(raw_vals)
+                        st.session_state["account_src_preview"] = {
+                            "source_sid": parsed_src_sid,
+                            "source_ws": src_ws_name,
+                            "raw_values": raw_vals,
+                            "default_header_row": detected_hdr,
+                        }
                 except Exception as exc:
                     st.session_state.pop("account_src_preview", None)
                     st.error(f"Could not read source Google Sheet ({type(exc).__name__}): {exc}")
 
             src_prev = st.session_state.get("account_src_preview")
-            if isinstance(src_prev, dict) and src_prev.get("source_sid") == parsed_src_sid:
-                s_loaded = src_prev["loaded"]
-                s_df = s_loaded.get("df_table")
-                st.success(
-                    f"Source sheet tab `{s_loaded['worksheet_name']}` has **{len(s_loaded['working_ids']):,}** valid employee(s)."
+            if (
+                isinstance(src_prev, dict)
+                and src_prev.get("source_sid") == parsed_src_sid
+                and src_prev.get("source_ws") == src_ws_name
+            ):
+                raw_vals = src_prev["raw_values"]
+                hdr_row_num = int(
+                    st.number_input(
+                        "Header Row Number (1-based)",
+                        min_value=1,
+                        max_value=min(len(raw_vals), 20),
+                        value=min(int(src_prev.get("default_header_row", 1)), min(len(raw_vals), 20)),
+                        step=1,
+                        key=f"account_src_hdr_row_{parsed_src_sid}_{src_ws_name}",
+                        help="Set to row 2 if row 1 contains Khmer titles and row 2 contains English headers (e.g. 'Code', 'Name').",
+                    )
                 )
-                if current_working_ids:
-                    diff = compute_account_diff_summary(current_working_ids, s_loaded["working_ids"])
-                    render_kpi_strip([
-                        {"label": "+Added Working IDs", "value": len(diff["added_ids"])},
-                        {"label": "-Removed (Resigned) IDs", "value": len(diff["removed_ids"])},
-                        {"label": "Unchanged IDs", "value": diff["unchanged_count"]},
-                    ])
-                if isinstance(s_df, pd.DataFrame) and not s_df.empty:
-                    st.dataframe(s_df.head(50), width="stretch", hide_index=True)
+                df_src_raw = build_source_preview_dataframe(raw_vals, header_row_1based=hdr_row_num)
+                if df_src_raw.empty:
+                    st.warning("No data rows found below the selected header row.")
+                else:
+                    st.caption(
+                        f"Loaded **{len(df_src_raw):,}** raw row(s) and **{len(df_src_raw.columns)}** column(s) "
+                        f"from `{src_ws_name}` (preview of first 5 rows):"
+                    )
+                    st.dataframe(df_src_raw.head(5), width="stretch", hide_index=True)
 
-                confirm_src_sync = st.checkbox(
-                    f"Confirm replacing Accounting Google Sheet `{acc_sid}` with {len(s_df) if s_df is not None else 0:,} row(s) from `{src_prev['source_ws']}`",
-                    value=False,
-                    key="account_src_sync_confirm",
-                )
-                if st.button(
-                    "Sync Source Google Sheet to Accounting Sheet",
-                    key="account_src_sync_btn",
-                    type="primary",
-                    disabled=(not confirm_src_sync or not acc_sid),
-                    width="stretch",
-                ):
-                    assert_admin_role(role, "sync Accounting employees from source Google Sheet")
+                    target_cols = (
+                        list(df_current.columns)
+                        if isinstance(df_current, pd.DataFrame) and not df_current.empty
+                        else ["Code", "Name (Kh)", "Name (Eng)"]
+                    )
+                    src_col_options = ["(Skip)", *list(df_src_raw.columns)]
+
+                    def _guess_default_src_col(t_col: str) -> int:
+                        tl = t_col.strip().lower()
+                        for idx, opt in enumerate(src_col_options):
+                            if idx == 0:
+                                continue
+                            hdr_part = opt.split(": ", 1)[1].strip().lower() if ": " in opt else opt.lower()
+                            if tl == "code" and hdr_part == "code":
+                                return idx
+                            if tl == hdr_part and hdr_part and not hdr_part.startswith("(col "):
+                                return idx
+                        return 0
+
+                    st.markdown("**Match Source Columns → Accounting Sheet Columns**")
+                    col_mapping: dict[str, str] = {}
+                    map_cols = st.columns(2)
+                    for idx, t_col in enumerate(target_cols):
+                        with map_cols[idx % 2]:
+                            chosen = st.selectbox(
+                                f"Target `{t_col}` ← Source Column",
+                                options=src_col_options,
+                                index=_guess_default_src_col(t_col),
+                                key=f"account_col_map_{parsed_src_sid}_{src_ws_name}_{hdr_row_num}_{t_col}",
+                            )
+                            if chosen != "(Skip)":
+                                col_mapping[t_col] = str(chosen)
+
+                    _MODE_UPSERT = "Update existing & Add new (keep other existing rows)"
+                    _MODE_REPLACE = "Replace entire Accounting sheet (remove employees not in source)"
+                    merge_choice = st.radio(
+                        "Sync Action",
+                        options=[_MODE_UPSERT, _MODE_REPLACE],
+                        index=0,
+                        key="account_src_merge_mode",
+                    )
+                    merge_mode_val = "upsert" if merge_choice == _MODE_UPSERT else "replace"
+
                     try:
-                        with st.spinner("Syncing from source Google Sheet..."):
-                            gc = client_fn()
-                            sync_res = sync_account_from_source_google_sheet(
-                                gc=gc,
-                                source_spreadsheet_id_or_url=parsed_src_sid,
-                                source_worksheet=src_prev["source_ws"],
-                                target_spreadsheet_id=acc_sid,
-                                target_worksheet=acc_ws,
-                                role=role,
-                            )
-                            reloaded = load_account_employees_from_sheet(
-                                gc=gc,
-                                spreadsheet_id=acc_sid,
-                                target_worksheet=sync_res["worksheet_name"],
-                            )
-                        _store_loaded_account_data(reloaded)
-                        st.session_state.pop("account_src_preview", None)
-                        record_stage_audit_event(
-                            "account_sheet_sync",
-                            role,
-                            f"Synced {sync_res['rows_written']} rows ({sync_res['valid_employee_count']} valid IDs) "
-                            f"from {parsed_src_sid}/{src_prev['source_ws']} to {acc_sid}/{sync_res['worksheet_name']}",
+                        df_merged, merge_sum = map_and_merge_account_dataframe(
+                            df_source=df_src_raw,
+                            column_mapping=col_mapping,
+                            df_existing=df_current,
+                            target_columns=target_cols,
+                            merge_mode=merge_mode_val,
                         )
-                        st.session_state["account_page_feedback"] = (
-                            f"Synced **{sync_res['rows_written']:,}** row(s) from source Google Sheet "
-                            f"into Accounting tab `{sync_res['worksheet_name']}`."
+                        render_kpi_strip([
+                            {"label": "Valid Source IDs", "value": f"{merge_sum['incoming_valid']:,}"},
+                            {"label": "Updated Existing", "value": f"{merge_sum['updated_existing']:,}"},
+                            {"label": "+Added New", "value": f"{merge_sum['added_new']:,}"},
+                            {"label": "-Removed", "value": f"{merge_sum['removed']:,}"},
+                            {"label": "Output Rows", "value": f"{merge_sum['total_output_rows']:,}"},
+                        ])
+                        st.markdown("**Mapped Output Preview (first 30 rows)**")
+                        st.dataframe(df_merged.head(30), width="stretch", hide_index=True)
+
+                        confirm_src_sync = st.checkbox(
+                            f"Confirm writing {len(df_merged):,} row(s) ({merge_sum['updated_existing']} updated, "
+                            f"{merge_sum['added_new']} added) to Accounting Sheet `{acc_sid}`",
+                            value=False,
+                            key="account_src_sync_confirm",
                         )
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Source Google Sheet sync failed ({type(exc).__name__}): {exc}")
+                        if st.button(
+                            "Sync Mapped Data to Accounting Google Sheet",
+                            key="account_src_sync_btn",
+                            type="primary",
+                            disabled=(not confirm_src_sync or not acc_sid),
+                            width="stretch",
+                        ):
+                            assert_admin_role(role, "sync mapped Accounting employees from source Google Sheet")
+                            try:
+                                with st.spinner("Writing mapped data to Accounting Google Sheet..."):
+                                    gc = client_fn()
+                                    target_ws_name = (
+                                        str(acc_data.get("worksheet_name") or acc_ws or "").strip()
+                                        if isinstance(acc_data, dict)
+                                        else (acc_ws or "")
+                                    ) or None
+                                    sync_res = sync_account_dataframe_to_google_sheet(
+                                        gc=gc,
+                                        df_table=df_merged,
+                                        spreadsheet_id=acc_sid,
+                                        target_worksheet=target_ws_name,
+                                        role=role,
+                                    )
+                                    reloaded = load_account_employees_from_sheet(
+                                        gc=gc,
+                                        spreadsheet_id=acc_sid,
+                                        target_worksheet=sync_res["worksheet_name"],
+                                    )
+                                _store_loaded_account_data(reloaded)
+                                st.session_state.pop("account_src_preview", None)
+                                record_stage_audit_event(
+                                    "account_sheet_mapped_sync",
+                                    role,
+                                    f"Synced {sync_res['rows_written']} rows (mode={merge_mode_val}, "
+                                    f"updated={merge_sum['updated_existing']}, added={merge_sum['added_new']}) "
+                                    f"from {parsed_src_sid}/{src_ws_name} to {acc_sid}/{sync_res['worksheet_name']}",
+                                )
+                                st.session_state["account_page_feedback"] = (
+                                    f"Synced **{sync_res['rows_written']:,}** row(s) "
+                                    f"({merge_sum['updated_existing']} updated, {merge_sum['added_new']} added) "
+                                    f"into Accounting tab `{sync_res['worksheet_name']}`."
+                                )
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Mapped sync failed ({type(exc).__name__}): {exc}")
+                    except ValueError as map_err:
+                        st.info(str(map_err))
 
     # 3. Employee CRUD (Create / Update / Delete)
     st.divider()

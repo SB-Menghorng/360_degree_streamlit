@@ -966,3 +966,204 @@ def list_source_spreadsheet_worksheets(gc, spreadsheet_id: str) -> list[str]:
         for s in (resp.json().get("sheets") or [])
         if isinstance(s, dict) and isinstance(s.get("properties"), dict) and s["properties"].get("title")
     ]
+
+
+def _col_idx_to_a1(idx_0based: int) -> str:
+    letters: list[str] = []
+    n = int(idx_0based) + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(ord("A") + rem))
+    return "".join(reversed(letters))
+
+
+def read_raw_source_worksheet_values(
+    gc,
+    spreadsheet_id: str,
+    worksheet_name: str,
+) -> list[list[str]]:
+    """Read raw 2D grid values from a source Google Sheet tab (read-only)."""
+    from urllib.parse import quote
+
+    from src.sheets_client import call_with_429_retry
+
+    sid = str(spreadsheet_id or "").strip()
+    ws_name = str(worksheet_name or "").strip()
+    if not sid or not ws_name:
+        raise ValueError("Both source spreadsheet_id and worksheet_name are required.")
+    range_encoded = quote(f"'{ws_name}'!A:ZZ", safe="")
+    resp = call_with_429_retry(
+        gc.http_client.request,
+        "get",
+        f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/{range_encoded}",
+        context=f"read raw source values ({sid} / {ws_name})",
+    )
+    resp.raise_for_status()
+    return [
+        ["" if cell is None else str(cell) for cell in row]
+        for row in (resp.json().get("values") or [])
+    ]
+
+
+def detect_header_row_index(raw_values: list[list[str]], max_scan_rows: int = 10) -> int:
+    """Return 1-based header row index where 'Code' appears (defaults to 1 if not found)."""
+    limit = min(len(raw_values), max_scan_rows)
+    for idx in range(limit):
+        row = raw_values[idx]
+        if any(str(cell or "").strip().lower() == "code" for cell in row):
+            return idx + 1
+    return 1
+
+
+def build_source_preview_dataframe(
+    raw_values: list[list[str]],
+    header_row_1based: int = 1,
+) -> pd.DataFrame:
+    """Build a DataFrame from raw 2D sheet values with column-letter prefixed unique headers (e.g. 'C: Code', 'F: (Col F)')."""
+    if not raw_values:
+        return pd.DataFrame()
+    hdr_idx = max(0, min(int(header_row_1based) - 1, len(raw_values) - 1))
+    data_rows = raw_values[hdr_idx + 1 :]
+    max_cols = max([len(raw_values[hdr_idx])] + [len(r) for r in data_rows]) if (data_rows or raw_values[hdr_idx]) else 0
+    if max_cols == 0:
+        return pd.DataFrame()
+
+    hdr_row = raw_values[hdr_idx]
+    col_labels: list[str] = []
+    for c_idx in range(max_cols):
+        col_letter = _col_idx_to_a1(c_idx)
+        raw_hdr = str(hdr_row[c_idx]).strip() if c_idx < len(hdr_row) else ""
+        label = f"{col_letter}: {raw_hdr}" if raw_hdr else f"{col_letter}: (Col {col_letter})"
+        col_labels.append(label)
+
+    padded_rows = [
+        (list(r) + [""] * (max_cols - len(r)))[:max_cols]
+        for r in data_rows
+    ]
+    return pd.DataFrame(padded_rows, columns=col_labels)
+
+
+def map_and_merge_account_dataframe(
+    df_source: pd.DataFrame,
+    column_mapping: dict[str, str],
+    *,
+    df_existing: pd.DataFrame | None = None,
+    target_columns: list[str] | None = None,
+    merge_mode: str = "upsert",
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Map source columns to target Accounting columns and either upsert into df_existing or replace."""
+    if df_source is None or df_source.empty:
+        raise ValueError("Source DataFrame is empty.")
+
+    if target_columns:
+        out_cols = list(target_columns)
+    elif isinstance(df_existing, pd.DataFrame) and not df_existing.empty:
+        out_cols = list(df_existing.columns)
+    else:
+        out_cols = list(column_mapping.keys())
+
+    code_col = find_code_column(out_cols)
+    src_code_col = str(column_mapping.get(code_col, "") or "").strip()
+    if not src_code_col or src_code_col not in df_source.columns:
+        raise ValueError(f"You must map a source column to '{code_col}'.")
+
+    active_map = {
+        t_col: str(s_col).strip()
+        for t_col, s_col in column_mapping.items()
+        if t_col in out_cols and str(s_col or "").strip() in df_source.columns
+    }
+
+    incoming_by_code: dict[str, dict[str, str]] = {}
+    skipped_invalid = 0
+    for row in df_source.to_dict("records"):
+        raw_code = str(row.get(src_code_col, "") or "").strip()
+        norm_code, err = validate_employee_id(raw_code)
+        if err is not None or norm_code is None:
+            if raw_code:
+                skipped_invalid += 1
+            continue
+        rec: dict[str, str] = {code_col: norm_code}
+        for t_col, s_col in active_map.items():
+            if t_col == code_col:
+                continue
+            val = row.get(s_col, "")
+            rec[t_col] = "" if val is None else str(val).strip()
+        incoming_by_code[norm_code] = rec
+
+    if not incoming_by_code:
+        raise ValueError("No valid employee Code rows found in the mapped source column.")
+
+    existing_ids: set[str] = set()
+    if isinstance(df_existing, pd.DataFrame) and not df_existing.empty:
+        ex_code_col = find_code_column(df_existing.columns)
+        for v in df_existing[ex_code_col].fillna("").astype(str).tolist():
+            nid, err = validate_employee_id(v)
+            if err is None and nid is not None:
+                existing_ids.add(nid)
+
+    if merge_mode == "upsert" and isinstance(df_existing, pd.DataFrame) and not df_existing.empty:
+        df_out = df_existing.copy()
+        for col in out_cols:
+            if col not in df_out.columns:
+                df_out[col] = ""
+        df_out = df_out[out_cols].fillna("").astype(str)
+
+        existing_norm = df_out[code_col].apply(lambda v: (validate_employee_id(v)[0] or "").upper())
+        idx_by_code: dict[str, int] = {}
+        for i, code_val in enumerate(existing_norm.tolist()):
+            if code_val and code_val not in idx_by_code:
+                idx_by_code[code_val] = i
+
+        updated_count = 0
+        added_rows: list[dict[str, str]] = []
+        for norm_code, inc_rec in incoming_by_code.items():
+            if norm_code in idx_by_code:
+                row_i = idx_by_code[norm_code]
+                changed = False
+                for t_col, new_val in inc_rec.items():
+                    if t_col == code_col:
+                        continue
+                    if new_val and str(df_out.at[row_i, t_col]).strip() != new_val:
+                        df_out.at[row_i, t_col] = new_val
+                        changed = True
+                if changed:
+                    updated_count += 1
+            else:
+                new_row = {col: inc_rec.get(col, "") for col in out_cols}
+                new_row[code_col] = norm_code
+                added_rows.append(new_row)
+
+        if added_rows:
+            df_out = pd.concat(
+                [df_out, pd.DataFrame(added_rows, columns=out_cols)],
+                ignore_index=True,
+            )
+
+        summary = {
+            "mode": "upsert",
+            "incoming_valid": len(incoming_by_code),
+            "skipped_invalid": skipped_invalid,
+            "updated_existing": updated_count,
+            "added_new": len(added_rows),
+            "removed": 0,
+            "total_output_rows": len(df_out),
+        }
+        return df_out.reset_index(drop=True), summary
+
+    # Replace mode
+    out_rows = [
+        {col: inc_rec.get(col, "") for col in out_cols}
+        for inc_rec in incoming_by_code.values()
+    ]
+    df_out = pd.DataFrame(out_rows, columns=out_cols)
+    incoming_ids = set(incoming_by_code.keys())
+    summary = {
+        "mode": "replace",
+        "incoming_valid": len(incoming_ids),
+        "skipped_invalid": skipped_invalid,
+        "updated_existing": len(incoming_ids & existing_ids),
+        "added_new": len(incoming_ids - existing_ids),
+        "removed": len(existing_ids - incoming_ids),
+        "total_output_rows": len(df_out),
+    }
+    return df_out.reset_index(drop=True), summary

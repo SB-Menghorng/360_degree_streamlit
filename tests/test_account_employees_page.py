@@ -13,9 +13,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.account_data import (
+    build_source_preview_dataframe,
     compute_account_diff_summary,
     delete_account_employee_rows,
+    detect_header_row_index,
     list_source_spreadsheet_worksheets,
+    map_and_merge_account_dataframe,
     sync_account_dataframe_to_google_sheet,
     sync_account_from_source_google_sheet,
     upsert_account_employee_row,
@@ -204,6 +207,65 @@ class TestAccountEmployeesPage(unittest.TestCase):
             list_source_spreadsheet_worksheets(fake_read_gc, master_id),
             ["List For System", "Employees"],
         )
+
+    def test_multi_row_header_detection_column_mapping_and_upsert_merge(self):
+        # Matches Master List layout: Row 1 = Khmer, Row 2 = English with merged Name (E & blank F)
+        raw_values = [
+            ["លេខ", "អត្តលេខកាត", "អត្តលេខ", "Grade", "ឈ្មោះ", ""],
+            ["No", "FingerID", "Code", "Grade", "Name", ""],
+            ["1", "216", "KFP1-001", "G1", "កោះ សិលាបូព៌ា", "Koh Silabopear"],
+            ["2", "14", "KFP1-099", "G1", "យស វណ្ណិតា", "YOUS VANNITA"],
+        ]
+        self.assertEqual(detect_header_row_index(raw_values), 2)
+        df_src = build_source_preview_dataframe(raw_values, header_row_1based=2)
+        self.assertEqual(
+            list(df_src.columns),
+            ["A: No", "B: FingerID", "C: Code", "D: Grade", "E: Name", "F: (Col F)"],
+        )
+
+        df_existing = pd.DataFrame([
+            {"Code": "KFP1-001", "Name (Kh)": "OLD KH", "Name (Eng)": "OLD ENG"},
+            {"Code": "KFP1-002", "Name (Kh)": "KEEP KH", "Name (Eng)": "KEEP ENG"},
+        ])
+        mapping = {
+            "Code": "C: Code",
+            "Name (Kh)": "E: Name",
+            "Name (Eng)": "F: (Col F)",
+        }
+
+        # Upsert mode: updates KFP1-001 name, adds KFP1-099, keeps KFP1-002 intact
+        df_upserted, up_sum = map_and_merge_account_dataframe(
+            df_src,
+            mapping,
+            df_existing=df_existing,
+            merge_mode="upsert",
+        )
+        self.assertEqual(up_sum["updated_existing"], 1)
+        self.assertEqual(up_sum["added_new"], 1)
+        self.assertEqual(up_sum["removed"], 0)
+        self.assertEqual(len(df_upserted), 3)
+        self.assertEqual(
+            df_upserted.loc[df_upserted["Code"] == "KFP1-001", "Name (Eng)"].iloc[0],
+            "Koh Silabopear",
+        )
+        self.assertEqual(
+            df_upserted.loc[df_upserted["Code"] == "KFP1-002", "Name (Eng)"].iloc[0],
+            "KEEP ENG",
+        )
+        self.assertEqual(
+            df_upserted.loc[df_upserted["Code"] == "KFP1-099", "Name (Eng)"].iloc[0],
+            "YOUS VANNITA",
+        )
+
+        # Replace mode: removes KFP1-002
+        df_replaced, rep_sum = map_and_merge_account_dataframe(
+            df_src,
+            mapping,
+            df_existing=df_existing,
+            merge_mode="replace",
+        )
+        self.assertEqual(rep_sum["removed"], 1)
+        self.assertEqual(len(df_replaced), 2)
 
     def test_account_page_ui_viewer_readonly_and_admin_controls(self):
         with patch("src.ui.page_account.get_dashboard_setting", return_value="ACCOUNT_TARGET_ID_12345"):
