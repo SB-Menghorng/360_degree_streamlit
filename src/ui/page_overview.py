@@ -6,13 +6,18 @@ from typing import Any, Callable, Mapping
 import pandas as pd
 import streamlit as st
 
-from src.account_data import load_account_employees_from_sheet
+from src.account_data import (
+    list_source_spreadsheet_worksheets,
+    load_account_employees_from_sheet,
+)
 from src.config import (
     ACCOUNT_SPREADSHEET_ID,
     ACCOUNT_WORKSHEET_NAME,
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
     EXPORT_TARGET_SPREADSHEET_ID,
+    FINAL_MASTER_SPREADSHEET_ID,
+    FINAL_MASTER_WORKSHEET_GID,
 )
 from src.formalize_dashboard import list_target_spreadsheet_worksheets
 from src.monitoring_dashboard import get_dashboard_setting
@@ -22,6 +27,7 @@ from src.overview_collect_export import (
     find_missing_account_employees_in_export,
     parse_spreadsheet_id,
     write_relationships_to_google_sheet,
+    write_relationships_to_master_a_to_n,
 )
 from src.registry import load_spreadsheet_registry
 from src.sheets_client import get_authenticated_gspread_client
@@ -941,117 +947,209 @@ def render_overview_collect_export_panel(
         )
 
         st.markdown("**Export to Google Sheet**")
-        col_sid, col_load = st.columns([3.5, 1.0], vertical_alignment="bottom")
-        raw_target_sid = col_sid.text_input(
-            "Target Google Sheet (ID or URL)",
-            value=EXPORT_TARGET_SPREADSHEET_ID,
-            key="overview_ce_target_sid",
-        )
-        load_tabs_clicked = col_load.button(
-            "Load Sheet Tabs",
-            key="overview_ce_load_tabs_btn",
-            width="stretch",
+        _DEST_MASTER = "Guarded Master Sheet Upload (A2:N only — preserves O:Z formulas)"
+        _DEST_OTHER = "Other Google Sheet (non-Master target)"
+        dest_mode = st.radio(
+            "Export Destination Mode",
+            options=[_DEST_MASTER, _DEST_OTHER],
+            index=0,
+            horizontal=True,
+            key="overview_ce_export_dest_mode",
         )
 
-        parsed_target_sid = ""
-        target_sid_error = ""
-        if str(raw_target_sid or "").strip():
-            try:
-                parsed_target_sid = parse_spreadsheet_id(raw_target_sid)
-            except ValueError as exc:
-                target_sid_error = str(exc)
+        if dest_mode == _DEST_MASTER:
+            master_sid = str(
+                get_dashboard_setting("FINAL_MASTER_SPREADSHEET_ID") or FINAL_MASTER_SPREADSHEET_ID or ""
+            ).strip()
+            master_gid_raw = str(
+                get_dashboard_setting("FINAL_MASTER_WORKSHEET_GID") or FINAL_MASTER_WORKSHEET_GID or ""
+            ).strip()
+            master_gid = int(master_gid_raw) if master_gid_raw.isdigit() else int(FINAL_MASTER_WORKSHEET_GID)
 
-        if load_tabs_clicked:
-            assert_admin_role(role, "load target Google Sheet tabs")
-            if target_sid_error or not parsed_target_sid:
-                st.error(target_sid_error or "Please enter a valid target Google Sheet ID or URL.")
-            else:
+            st.info(
+                f"Master A2:N Guarded Mode — Target: `{master_sid}` (Default GID: `{master_gid}`). "
+                "Verifies exact 14-column `A1:N1` headers, updates **ONLY `A2:N`**, and leaves `O:Z` formulas untouched."
+            )
+            mc1, mc2 = st.columns([3.0, 1.2], vertical_alignment="bottom")
+            if mc2.button(
+                "Load Master Tabs",
+                key="overview_ce_load_master_tabs_btn",
+                disabled=not bool(master_sid),
+                width="stretch",
+            ):
+                assert_admin_role(role, "load Master Google Sheet tabs")
                 try:
                     gc = client_fn()
-                    tabs = list_target_spreadsheet_worksheets(gc, parsed_target_sid)
-                    st.session_state["overview_ce_tabs"] = list(tabs)
-                    st.session_state["overview_ce_tabs_sid"] = parsed_target_sid
-                    st.success(f"Loaded {len(tabs)} tab(s) from target spreadsheet.")
+                    m_tabs = list_source_spreadsheet_worksheets(gc, master_sid)
+                    st.session_state["overview_ce_master_tabs"] = list(m_tabs)
+                    st.success(f"Loaded {len(m_tabs)} tab(s) from Master Spreadsheet.")
                 except Exception as exc:
-                    st.session_state["overview_ce_tabs"] = []
-                    st.session_state["overview_ce_tabs_sid"] = ""
-                    st.error(f"Could not load sheet tabs ({type(exc).__name__}): {exc or repr(exc)}")
+                    st.error(f"Could not load Master tabs ({type(exc).__name__}): {exc}")
 
-        loaded_tabs = (
-            st.session_state.get("overview_ce_tabs")
-            if (
-                parsed_target_sid
-                and st.session_state.get("overview_ce_tabs_sid") == parsed_target_sid
+            loaded_m_tabs = st.session_state.get("overview_ce_master_tabs")
+            _DEFAULT_GID_OPT = f"(Default Master Tab — GID {master_gid})"
+            if isinstance(loaded_m_tabs, list) and loaded_m_tabs:
+                sel_m_tab = mc1.selectbox(
+                    "Master Worksheet Tab",
+                    options=[_DEFAULT_GID_OPT, *loaded_m_tabs],
+                    key="overview_ce_master_tab_select",
+                )
+                chosen_master_tab = "" if sel_m_tab == _DEFAULT_GID_OPT else str(sel_m_tab).strip()
+            else:
+                chosen_master_tab = str(
+                    mc1.text_input(
+                        "Master Worksheet Tab Name (leave blank for default Master GID)",
+                        value="",
+                        key="overview_ce_master_tab_text",
+                    )
+                    or ""
+                ).strip()
+
+            tab_display = chosen_master_tab or f"GID {master_gid}"
+            confirm_master = st.checkbox(
+                f"I confirm uploading {len(df_export):,} row(s) to Master Sheet `{master_sid}` → `{tab_display}` (A2:N only, O:Z preserved).",
+                value=False,
+                key="overview_ce_master_confirm",
             )
-            else None
-        )
-        if isinstance(loaded_tabs, list) and loaded_tabs:
-            tab_options = [*loaded_tabs, _CUSTOM_TAB_OPTION]
-            selected_tab = st.selectbox(
-                "Target Sheet (Tab) Name",
-                options=tab_options,
-                key="overview_ce_tab_select",
+            if st.button(
+                "Upload to Master Sheet (A2:N Only)",
+                key="overview_ce_master_upload_btn",
+                type="primary",
+                disabled=(not confirm_master or not master_sid),
+                width="stretch",
+            ):
+                assert_admin_role(role, "upload collected relationships to Master Sheet A2:N")
+                try:
+                    with st.spinner("Uploading A2:N to Master Google Sheet (preserving O:Z formulas)..."):
+                        gc = client_fn()
+                        export_res = write_relationships_to_master_a_to_n(
+                            gc=gc,
+                            df_export=df_export,
+                            spreadsheet_id=master_sid,
+                            worksheet_name=chosen_master_tab,
+                            worksheet_gid=master_gid,
+                        )
+                    st.session_state["overview_ce_export_result"] = export_res
+                    record_stage_audit_event(
+                        "overview_master_a2n_upload",
+                        role,
+                        f"Uploaded {export_res['rows_written']} row(s) (A2:N only) to Master "
+                        f"{export_res['spreadsheet_id']}::{export_res['worksheet_name']}",
+                    )
+                except Exception as exc:
+                    st.error(f"Master upload failed ({type(exc).__name__}): {exc or repr(exc)}")
+        else:
+            col_sid, col_load = st.columns([3.5, 1.0], vertical_alignment="bottom")
+            raw_target_sid = col_sid.text_input(
+                "Target Google Sheet (ID or URL)",
+                value=EXPORT_TARGET_SPREADSHEET_ID,
+                key="overview_ce_target_sid",
             )
-            if selected_tab == _CUSTOM_TAB_OPTION:
+            load_tabs_clicked = col_load.button(
+                "Load Sheet Tabs",
+                key="overview_ce_load_tabs_btn",
+                width="stretch",
+            )
+
+            parsed_target_sid = ""
+            target_sid_error = ""
+            if str(raw_target_sid or "").strip():
+                try:
+                    parsed_target_sid = parse_spreadsheet_id(raw_target_sid)
+                except ValueError as exc:
+                    target_sid_error = str(exc)
+
+            if load_tabs_clicked:
+                assert_admin_role(role, "load target Google Sheet tabs")
+                if target_sid_error or not parsed_target_sid:
+                    st.error(target_sid_error or "Please enter a valid target Google Sheet ID or URL.")
+                else:
+                    try:
+                        gc = client_fn()
+                        tabs = list_target_spreadsheet_worksheets(gc, parsed_target_sid)
+                        st.session_state["overview_ce_tabs"] = list(tabs)
+                        st.session_state["overview_ce_tabs_sid"] = parsed_target_sid
+                        st.success(f"Loaded {len(tabs)} tab(s) from target spreadsheet.")
+                    except Exception as exc:
+                        st.session_state["overview_ce_tabs"] = []
+                        st.session_state["overview_ce_tabs_sid"] = ""
+                        st.error(f"Could not load sheet tabs ({type(exc).__name__}): {exc or repr(exc)}")
+
+            loaded_tabs = (
+                st.session_state.get("overview_ce_tabs")
+                if (
+                    parsed_target_sid
+                    and st.session_state.get("overview_ce_tabs_sid") == parsed_target_sid
+                )
+                else None
+            )
+            if isinstance(loaded_tabs, list) and loaded_tabs:
+                tab_options = [*loaded_tabs, _CUSTOM_TAB_OPTION]
+                selected_tab = st.selectbox(
+                    "Target Sheet (Tab) Name",
+                    options=tab_options,
+                    key="overview_ce_tab_select",
+                )
+                if selected_tab == _CUSTOM_TAB_OPTION:
+                    target_tab_name = str(
+                        st.text_input(
+                            "New / Custom Tab Name",
+                            value="master_evaluations_export",
+                            key="overview_ce_target_tab",
+                        )
+                        or ""
+                    ).strip()
+                else:
+                    target_tab_name = str(selected_tab).strip()
+            else:
                 target_tab_name = str(
                     st.text_input(
-                        "New / Custom Tab Name",
+                        "Target Sheet (Tab) Name",
                         value="master_evaluations_export",
                         key="overview_ce_target_tab",
                     )
                     or ""
                 ).strip()
-            else:
-                target_tab_name = str(selected_tab).strip()
-        else:
-            target_tab_name = str(
-                st.text_input(
-                    "Target Sheet (Tab) Name",
-                    value="master_evaluations_export",
-                    key="overview_ce_target_tab",
-                )
-                or ""
-            ).strip()
 
-        if target_sid_error:
-            st.warning(target_sid_error)
+            if target_sid_error:
+                st.warning(target_sid_error)
 
-        confirm_export = st.checkbox(
-            f"I confirm exporting {len(df_export):,} row(s) to tab `{target_tab_name or '(blank)'}`.",
-            value=False,
-            key="overview_ce_export_confirm",
-        )
-        export_disabled = (
-            not confirm_export
-            or not parsed_target_sid
-            or not target_tab_name
-            or bool(target_sid_error)
-        )
-        if st.button(
-            "Export to Google Sheet",
-            key="overview_ce_export_btn",
-            type="primary",
-            disabled=export_disabled,
-            width="stretch",
-        ):
-            assert_admin_role(role, "export collected relationships")
-            try:
-                gc = client_fn()
-                export_res = write_relationships_to_google_sheet(
-                    gc=gc,
-                    df_export=df_export,
-                    spreadsheet_id_or_url=parsed_target_sid,
-                    worksheet_name=target_tab_name,
-                )
-                st.session_state["overview_ce_export_result"] = export_res
-                record_stage_audit_event(
-                    "overview_export",
-                    role,
-                    f"Exported {export_res['rows_written']} row(s) to "
-                    f"{export_res['spreadsheet_id']}::{export_res['worksheet_name']}",
-                )
-            except Exception as exc:
-                st.error(f"Export failed ({type(exc).__name__}): {exc or repr(exc)}")
+            confirm_export = st.checkbox(
+                f"I confirm exporting {len(df_export):,} row(s) to tab `{target_tab_name or '(blank)'}`.",
+                value=False,
+                key="overview_ce_export_confirm",
+            )
+            export_disabled = (
+                not confirm_export
+                or not parsed_target_sid
+                or not target_tab_name
+                or bool(target_sid_error)
+            )
+            if st.button(
+                "Export to Google Sheet",
+                key="overview_ce_export_btn",
+                type="primary",
+                disabled=export_disabled,
+                width="stretch",
+            ):
+                assert_admin_role(role, "export collected relationships")
+                try:
+                    gc = client_fn()
+                    export_res = write_relationships_to_google_sheet(
+                        gc=gc,
+                        df_export=df_export,
+                        spreadsheet_id_or_url=parsed_target_sid,
+                        worksheet_name=target_tab_name,
+                    )
+                    st.session_state["overview_ce_export_result"] = export_res
+                    record_stage_audit_event(
+                        "overview_export",
+                        role,
+                        f"Exported {export_res['rows_written']} row(s) to "
+                        f"{export_res['spreadsheet_id']}::{export_res['worksheet_name']}",
+                    )
+                except Exception as exc:
+                    st.error(f"Export failed ({type(exc).__name__}): {exc or repr(exc)}")
 
         export_res = st.session_state.get("overview_ce_export_result")
         if isinstance(export_res, dict):

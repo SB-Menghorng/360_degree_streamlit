@@ -20,6 +20,7 @@ from src.overview_collect_export import (
     find_missing_account_employees_in_export,
     parse_spreadsheet_id,
     write_relationships_to_google_sheet,
+    write_relationships_to_master_a_to_n,
 )
 
 
@@ -292,6 +293,54 @@ class TestOverviewCollectExport(unittest.TestCase):
         self.assertEqual(res_new["worksheet_name"], "new_export_tab")
         ws_new = fake_gc.open_by_key("TARGET_SHEET_ID_12345").worksheet("new_export_tab")
         self.assertEqual(len(ws_new.updates), 2)
+
+    def test_write_relationships_to_master_a_to_n_clears_and_writes_only_a2_to_n(self):
+        class _FakeMasterWs(_FakeWorksheet):
+            def __init__(self, title: str, ws_id: int, headers: list[str]):
+                super().__init__(title=title, rows=5, cols=26)
+                self.id = ws_id
+                self._headers = headers
+
+            def get(self, rng: str, **_kwargs):
+                if rng == "A1:N1":
+                    return [self._headers]
+                return []
+
+            def add_rows(self, n: int) -> None:
+                self.row_count += n
+
+        class _FakeMasterBook(_FakeSpreadsheet):
+            def get_worksheet_by_id(self, gid: int):
+                for ws in self._worksheets.values():
+                    if getattr(ws, "id", None) == gid:
+                        return ws
+                return None
+
+        master_id = FINAL_MASTER_SPREADSHEET_ID or "MASTER_TEST_ID_12345"
+        ws_master = _FakeMasterWs("list Name 360-Degree V2 Jan", 1255188154, list(FINAL_MASTER_EXPORT_COLUMNS))
+        fake_gc = _FakeGspreadClient({
+            master_id: _FakeMasterBook("List Name 360 Evaluation", {"list Name 360-Degree V2 Jan": ws_master})
+        })
+        df_export = pd.DataFrame(
+            [[f"v_{i}" for i in range(14)]],
+            columns=list(FINAL_MASTER_EXPORT_COLUMNS),
+        )
+
+        with patch("src.export_builder.time.sleep"):
+            res = write_relationships_to_master_a_to_n(
+                fake_gc,  # type: ignore[arg-type]
+                df_export,
+                spreadsheet_id=master_id,
+                worksheet_gid=1255188154,
+            )
+
+        self.assertEqual(res["mode"], "master_a2_to_n")
+        self.assertEqual(res["rows_written"], 1)
+        self.assertEqual(res["columns_written"], 14)
+        # Strictly A2:N cleared and A2:N2 written — row 1 headers and O:Z untouched
+        self.assertEqual(ws_master.cleared_ranges, [["A2:N5"]])
+        self.assertEqual(len(ws_master.updates), 1)
+        self.assertEqual(ws_master.updates[0][0], "A2:N2")
 
     def test_viewer_sees_readonly_notice_without_collect_button(self):
         at = AppTest.from_function(_app_render_collect_export_viewer, default_timeout=10).run()

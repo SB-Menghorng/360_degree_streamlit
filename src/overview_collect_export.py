@@ -13,10 +13,15 @@ from src.config import (
     EVALUATION_COLUMNS,
     FINAL_MASTER_EXPORT_COLUMNS,
     FINAL_MASTER_SPREADSHEET_ID,
+    FINAL_MASTER_WORKSHEET_GID,
     UPLOAD_BATCH_SIZE,
 )
 from src.core.identifiers import normalize_relationship_type, validate_employee_id
-from src.export_builder import assert_not_master_spreadsheet, build_master_export_dataframe
+from src.export_builder import (
+    assert_not_master_spreadsheet,
+    build_master_export_dataframe,
+    upload_master_export_a_to_n,
+)
 from src.formalize_dashboard import (
     collect_teams_with_progress,
     fetch_team_member_profiles_across_teams,
@@ -508,6 +513,56 @@ def write_relationships_to_google_sheet(
         "worksheet_name": ws.title,
         "rows_written": total_rows,
         "columns_written": col_count,
+    }
+
+
+def write_relationships_to_master_a_to_n(
+    gc: gspread.Client,
+    df_export: pd.DataFrame,
+    *,
+    spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    worksheet_name: str = "",
+    worksheet_gid: int = FINAL_MASTER_WORKSHEET_GID,
+    batch_size: int = UPLOAD_BATCH_SIZE,
+) -> dict[str, Any]:
+    """Guarded Master Sheet upload: updates ONLY A2:N after verifying exact A1:N1 headers (O:Z untouched)."""
+    sid = parse_spreadsheet_id(spreadsheet_id)
+    if df_export is None or df_export.empty:
+        raise ValueError("No collected rows available to upload to Master Sheet.")
+    if list(df_export.columns) != list(FINAL_MASTER_EXPORT_COLUMNS):
+        raise ValueError(
+            "Master upload requires exact 14-column FINAL_MASTER_EXPORT_COLUMNS schema "
+            f"(got {len(df_export.columns)} column(s))."
+        )
+
+    sh = gc.open_by_key(sid)
+    ws_title = str(worksheet_name or "").strip()
+    if ws_title:
+        ws = sh.worksheet(ws_title)
+        resolved_gid = int(ws.id)
+        resolved_title = str(ws.title)
+    else:
+        resolved_gid = int(worksheet_gid)
+        ws = sh.get_worksheet_by_id(resolved_gid)
+        if ws is None:
+            raise ValueError(f"Worksheet GID {resolved_gid} not found in Master Spreadsheet '{sid}'.")
+        resolved_title = str(ws.title)
+
+    upload_master_export_a_to_n(
+        gc=gc,
+        df_export=df_export,
+        spreadsheet_id=sid,
+        worksheet_gid=resolved_gid,
+        batch_size=batch_size,
+    )
+    return {
+        "spreadsheet_id": sid,
+        "spreadsheet_title": str(sh.title),
+        "worksheet_name": resolved_title,
+        "worksheet_gid": resolved_gid,
+        "rows_written": len(df_export),
+        "columns_written": 14,
+        "mode": "master_a2_to_n",
     }
 
 
