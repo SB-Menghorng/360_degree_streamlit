@@ -509,3 +509,79 @@ def write_relationships_to_google_sheet(
         "rows_written": total_rows,
         "columns_written": col_count,
     }
+
+
+def find_missing_account_employees_in_export(
+    df_export: pd.DataFrame | None,
+    account_working_ids: set[str] | list[str] | tuple[str, ...],
+    *,
+    account_records_by_id: dict[str, dict[str, str]] | None = None,
+    df_account_table: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Return working Account employees who do not appear as an evaluated employee in df_export."""
+    working_norm = {
+        (validate_employee_id(str(uid))[0] or str(uid).strip().upper())
+        for uid in (account_working_ids or ())
+        if str(uid).strip()
+    }
+    if not working_norm:
+        return pd.DataFrame(columns=["Code"])
+
+    exported_ids: set[str] = set()
+    if isinstance(df_export, pd.DataFrame) and not df_export.empty:
+        id_col = None
+        for cand in ("ID", "employee_user_id"):
+            if cand in df_export.columns:
+                id_col = cand
+                break
+        if id_col is not None:
+            for raw_val in df_export[id_col].fillna("").astype(str).tolist():
+                norm_id, err = validate_employee_id(raw_val)
+                if err is None and norm_id is not None:
+                    exported_ids.add(norm_id)
+                elif raw_val.strip():
+                    exported_ids.add(raw_val.strip().upper())
+
+    missing_set = working_norm - exported_ids
+    if not missing_set:
+        if isinstance(df_account_table, pd.DataFrame) and not df_account_table.empty:
+            return pd.DataFrame(columns=list(df_account_table.columns))
+        return pd.DataFrame(columns=["Code"])
+
+    if isinstance(df_account_table, pd.DataFrame) and not df_account_table.empty:
+        code_col = next(
+            (c for c in df_account_table.columns if str(c).strip().lower() == "code"),
+            None,
+        )
+        if code_col is not None:
+            df_acc = df_account_table.copy()
+            df_acc["_norm_code"] = df_acc[code_col].fillna("").astype(str).apply(
+                lambda v: (validate_employee_id(v)[0] or v.strip().upper())
+            )
+            df_missing = (
+                df_acc[df_acc["_norm_code"].isin(missing_set)]
+                .drop_duplicates(subset=["_norm_code"])
+                .sort_values("_norm_code")
+                .drop(columns=["_norm_code"])
+                .reset_index(drop=True)
+            )
+            return df_missing
+
+    recs = account_records_by_id or {}
+    rows: list[dict[str, str]] = []
+    for uid in sorted(missing_set):
+        rec = recs.get(uid) or {}
+        row = {"Code": uid}
+        for key, label in (
+            ("name_eng", "Name (Eng)"),
+            ("name_kh", "Name (Kh)"),
+            ("role", "Position"),
+            ("unit", "Unit"),
+            ("club", "Club"),
+            ("team", "Team"),
+            ("supervisor_id", "Supervisor ID"),
+        ):
+            if key in rec or any(key in r for r in recs.values() if isinstance(r, dict)):
+                row[label] = str(rec.get(key, "") or "").strip()
+        rows.append(row)
+    return pd.DataFrame(rows)

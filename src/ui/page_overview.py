@@ -6,15 +6,20 @@ from typing import Any, Callable, Mapping
 import pandas as pd
 import streamlit as st
 
+from src.account_data import load_account_employees_from_sheet
 from src.config import (
+    ACCOUNT_SPREADSHEET_ID,
+    ACCOUNT_WORKSHEET_NAME,
     DEFAULT_EVALUATION_ROUND,
     DEFAULT_EVALUATION_YEAR,
     EXPORT_TARGET_SPREADSHEET_ID,
 )
 from src.formalize_dashboard import list_target_spreadsheet_worksheets
+from src.monitoring_dashboard import get_dashboard_setting
 from src.overview_collect_export import (
     RELATIONSHIP_TYPES,
     collect_and_filter_team_relationships,
+    find_missing_account_employees_in_export,
     parse_spreadsheet_id,
     write_relationships_to_google_sheet,
 )
@@ -580,6 +585,25 @@ def render_overview_collect_export_panel(
                     progress_bar.empty()
                     st.session_state["overview_ce_result"] = result
                     st.session_state["overview_ce_export_result"] = None
+                    if not isinstance(st.session_state.get("account_page_data"), dict):
+                        acc_sid = (
+                            str(get_dashboard_setting("ACCOUNT_SPREADSHEET_ID") or "").strip()
+                            or str(ACCOUNT_SPREADSHEET_ID or "").strip()
+                        )
+                        acc_ws = (
+                            str(get_dashboard_setting("ACCOUNT_WORKSHEET_NAME") or "").strip()
+                            or str(ACCOUNT_WORKSHEET_NAME or "").strip()
+                            or None
+                        )
+                        if acc_sid:
+                            try:
+                                st.session_state["overview_ce_account_data"] = load_account_employees_from_sheet(
+                                    gc=gc,
+                                    spreadsheet_id=acc_sid,
+                                    target_worksheet=acc_ws,
+                                )
+                            except Exception:
+                                pass
                     summary = result["summary"]
                     record_stage_audit_event(
                         "overview_collect",
@@ -596,7 +620,33 @@ def render_overview_collect_export_panel(
             return
 
         summary = ce_result.get("summary") or {}
-        render_kpi_strip([
+        df_export_for_check = ce_result.get("df_export")
+        acc_source_data = (
+            st.session_state.get("account_page_data")
+            if isinstance(st.session_state.get("account_page_data"), dict)
+            else st.session_state.get("overview_ce_account_data")
+        )
+        acc_working_ids: set[str] = set()
+        acc_records_by_id: dict[str, dict[str, str]] | None = None
+        df_acc_table: pd.DataFrame | None = None
+        if isinstance(acc_source_data, dict) and acc_source_data.get("working_ids"):
+            acc_working_ids = set(acc_source_data["working_ids"])
+            acc_records_by_id = acc_source_data.get("records_by_id")
+            df_acc_table = acc_source_data.get("df_table")
+        elif st.session_state.get("tab2_accounting_working_ids"):
+            acc_working_ids = set(st.session_state["tab2_accounting_working_ids"])
+            acc_records_by_id = st.session_state.get("tab2_accounting_records")
+
+        df_missing_acc: pd.DataFrame | None = None
+        if acc_working_ids:
+            df_missing_acc = find_missing_account_employees_in_export(
+                df_export=df_export_for_check,
+                account_working_ids=acc_working_ids,
+                account_records_by_id=acc_records_by_id,
+                df_account_table=df_acc_table,
+            )
+
+        kpi_items = [
             {
                 "label": "Teams Collected",
                 "value": f"{summary.get('teams_succeeded', 0)} / {summary.get('teams_attempted', 0)}",
@@ -604,12 +654,59 @@ def render_overview_collect_export_panel(
             {"label": "Clean Rows", "value": f"{summary.get('clean_rows', 0):,}"},
             {"label": "Issues / Duplicates", "value": f"{summary.get('issue_rows', 0):,}"},
             {"label": "Team Errors", "value": f"{summary.get('teams_failed', 0):,}"},
-        ])
+        ]
+        if df_missing_acc is not None:
+            kpi_items.append({
+                "label": "Missing from Export (Account)",
+                "value": f"{len(df_missing_acc):,}",
+            })
+        render_kpi_strip(kpi_items)
 
         rel_counts = summary.get("relationship_counts") or {}
         rel_summary_parts = [f"{rel}: `{cnt:,}`" for rel, cnt in rel_counts.items() if cnt]
         if rel_summary_parts:
             st.caption("Relationship Breakdown — " + " • ".join(rel_summary_parts))
+
+        if df_missing_acc is not None:
+            if df_missing_acc.empty:
+                st.caption(
+                    f"Account Coverage: all **{len(acc_working_ids):,}** working Account employee(s) "
+                    "are present in this export."
+                )
+            else:
+                with st.expander(
+                    f"Working Account Employees Missing from Export ({len(df_missing_acc):,})",
+                    expanded=False,
+                ):
+                    st.caption(
+                        "These employees are listed as working in the Accounting Google Sheet "
+                        "but have 0 rows in the collected `master_evaluations` export below."
+                    )
+                    miss_q = str(
+                        st.text_input(
+                            "Filter Missing Account Employees (Code, Name, Team, etc.)",
+                            placeholder="e.g., G4A-054 or Laboratory...",
+                            key="overview_ce_missing_acc_search",
+                        )
+                        or ""
+                    ).strip()
+                    df_miss_view = df_missing_acc
+                    if miss_q:
+                        mq = miss_q.lower()
+                        m_mask = pd.Series(False, index=df_missing_acc.index)
+                        for col in df_missing_acc.columns:
+                            m_mask = m_mask | df_missing_acc[col].fillna("").astype(str).str.lower().str.contains(mq, regex=False)
+                        df_miss_view = df_missing_acc.loc[m_mask]
+                        st.caption(
+                            f"Showing **{len(df_miss_view):,}** of **{len(df_missing_acc):,}** missing employee(s) matching `{miss_q}`."
+                        )
+                    st.dataframe(df_miss_view, width="stretch", hide_index=True)
+                    render_csv_download(
+                        "Download Missing Account Employees CSV",
+                        df_miss_view,
+                        file_name=f"missing_account_employees_{eval_year}_R{eval_round}.csv",
+                        key="overview_ce_download_missing_acc_csv_btn",
+                    )
 
         df_issues = ce_result.get("df_issues")
         if isinstance(df_issues, pd.DataFrame) and not df_issues.empty:

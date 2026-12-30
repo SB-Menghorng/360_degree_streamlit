@@ -17,6 +17,7 @@ from src.config import EVALUATION_COLUMNS, FINAL_MASTER_EXPORT_COLUMNS, FINAL_MA
 from src.overview_collect_export import (
     _col_index_to_letter,
     collect_and_filter_team_relationships,
+    find_missing_account_employees_in_export,
     parse_spreadsheet_id,
     write_relationships_to_google_sheet,
 )
@@ -113,11 +114,13 @@ def _app_render_collect_export_viewer() -> None:
     render_overview_collect_export_panel(snapshot=None, role="viewer")
 
 
-def _app_render_collect_export_admin_with_result(ce_result: dict) -> None:
+def _app_render_collect_export_admin_with_result(ce_result: dict, account_data: dict | None = None) -> None:
     import streamlit as st
     from src.ui.page_overview import render_overview_collect_export_panel
 
     st.session_state["overview_ce_result"] = ce_result
+    if account_data is not None:
+        st.session_state["overview_ce_account_data"] = account_data
     render_overview_collect_export_panel(snapshot=None, role="admin")
 
 
@@ -313,12 +316,39 @@ class TestOverviewCollectExport(unittest.TestCase):
                 fetch_profiles=False,
             )
 
+        account_data = {
+            "working_ids": {"KFP1-001", "KFP1-999"},
+            "records_by_id": {
+                "KFP1-001": {"name_eng": "Emp One", "team": "Alpha"},
+                "KFP1-999": {"name_eng": "Missing Person", "team": "Laboratory"},
+            },
+            "df_table": pd.DataFrame([
+                {"Code": "KFP1-001", "Name (Eng)": "Emp One", "Team": "Alpha"},
+                {"Code": "KFP1-999", "Name (Eng)": "Missing Person", "Team": "Laboratory"},
+            ]),
+        }
+        # Pure helper verification
+        df_miss = find_missing_account_employees_in_export(
+            ce_result["df_export"],
+            account_data["working_ids"],
+            account_records_by_id=account_data["records_by_id"],
+            df_account_table=account_data["df_table"],
+        )
+        self.assertEqual(df_miss["Code"].tolist(), ["KFP1-999"])
+        self.assertEqual(df_miss["Team"].tolist(), ["Laboratory"])
+
         at = AppTest.from_function(
             _app_render_collect_export_admin_with_result,
-            args=(ce_result,),
+            args=(ce_result, account_data),
             default_timeout=10,
         ).run()
         self.assertEqual(at.exception, [])
+        self.assertTrue(
+            any(m.label == "Missing from Export (Account)" and m.value == "1" for m in at.metric)
+        )
+        at.text_input(key="overview_ce_missing_acc_search").set_value("KFP1-999").run()
+        self.assertEqual(at.exception, [])
+        self.assertTrue(any("KFP1-999" in c.value for c in at.caption))
 
         # 1. Select duplicate pair via 1-click dropdown (handles 'Peer' vs 'peer' normalization)
         at.selectbox(key="overview_ce_dup_pair_select").set_value("KFP1-001 -> KFP1-002 (Peer)").run()
@@ -343,7 +373,7 @@ class TestOverviewCollectExport(unittest.TestCase):
         # 3. Issues filter box filters to DUPLICATE_RELATIONSHIP for KFP1-002
         at.text_input(key="overview_ce_issues_search").set_value("KFP1-002").run()
         self.assertEqual(at.exception, [])
-        issues_df = at.dataframe[0].value
+        issues_df = next(d.value for d in at.dataframe if "Issue Type" in d.value.columns)
         self.assertEqual(len(issues_df), 1)
         self.assertEqual(issues_df.iloc[0]["Issue Type"], "DUPLICATE_RELATIONSHIP")
 
