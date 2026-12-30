@@ -741,6 +741,7 @@ def load_account_employees_from_sheet(
         "working_ids": working_ids,
         "records_by_id": records_by_id,
         "detected_columns": list(supporting_cols.keys()),
+        "df_table": selected_df.copy(),
         "source_file": f"Google Sheet: {sheet_title} ({spreadsheet_id})",
         "worksheet_name": selected_tab,
         "header_row_index": 0,
@@ -748,3 +749,199 @@ def load_account_employees_from_sheet(
         "counts": counts,
         "issues": issues,
     }
+
+
+def find_code_column(columns) -> str:
+    """Return the exact 'Code' column name (case-insensitive) or raise ValueError."""
+    for col in columns:
+        if str(col).strip().lower() == "code":
+            return str(col)
+    raise ValueError("Accounting table must contain a 'Code' column.")
+
+
+def compute_account_diff_summary(
+    current_ids: set[str] | list[str] | tuple[str, ...],
+    incoming_ids: set[str] | list[str] | tuple[str, ...],
+) -> dict:
+    """Compute added, removed, and unchanged employee ID sets between current and incoming rosters."""
+    cur = {str(x).strip().upper() for x in (current_ids or ()) if str(x).strip()}
+    inc = {str(x).strip().upper() for x in (incoming_ids or ()) if str(x).strip()}
+    return {
+        "added_ids": sorted(inc - cur),
+        "removed_ids": sorted(cur - inc),
+        "unchanged_count": len(cur & inc),
+    }
+
+
+def upsert_account_employee_row(
+    df_table: pd.DataFrame,
+    employee_row: dict[str, object],
+) -> tuple[pd.DataFrame, str]:
+    """Create or update a single employee row in the Accounting DataFrame by normalized Code."""
+    if df_table is None:
+        raise ValueError("df_table must be a DataFrame.")
+    df = df_table.copy()
+    code_col = find_code_column(df.columns)
+
+    raw_code = employee_row.get(code_col)
+    if raw_code is None:
+        for k, v in employee_row.items():
+            if str(k).strip().lower() == "code":
+                raw_code = v
+                break
+    norm_code, issue_code = validate_employee_id(str(raw_code or ""))
+    if issue_code is not None or norm_code is None:
+        raise ValueError(f"Invalid employee Code {raw_code!r} ({issue_code}).")
+
+    clean_row: dict[str, str] = {}
+    for col in df.columns:
+        if col == code_col:
+            clean_row[col] = norm_code
+        else:
+            val = employee_row.get(col, "")
+            clean_row[col] = "" if val is None else str(val).strip()
+
+    existing_norm = df[code_col].fillna("").astype(str).apply(
+        lambda v: (validate_employee_id(v)[0] or "").upper()
+    )
+    match_indices = df.index[existing_norm == norm_code].tolist()
+    if match_indices:
+        target_idx = match_indices[0]
+        for col, val in clean_row.items():
+            df.at[target_idx, col] = val
+        return df.reset_index(drop=True), "updated"
+
+    new_df = pd.DataFrame([clean_row], columns=list(df.columns))
+    return pd.concat([df, new_df], ignore_index=True), "created"
+
+
+def delete_account_employee_rows(
+    df_table: pd.DataFrame,
+    employee_codes: list[str] | tuple[str, ...] | set[str],
+) -> tuple[pd.DataFrame, int]:
+    """Delete employee rows whose normalized Code is in employee_codes."""
+    if df_table is None:
+        raise ValueError("df_table must be a DataFrame.")
+    df = df_table.copy()
+    code_col = find_code_column(df.columns)
+
+    targets = {
+        (validate_employee_id(str(c))[0] or str(c).strip().upper())
+        for c in (employee_codes or ())
+        if str(c).strip()
+    }
+    if not targets:
+        return df.reset_index(drop=True), 0
+
+    existing_norm = df[code_col].fillna("").astype(str).apply(
+        lambda v: (validate_employee_id(v)[0] or "").upper()
+    )
+    keep_mask = ~existing_norm.isin(targets)
+    deleted_count = int((~keep_mask).sum())
+    return df.loc[keep_mask].reset_index(drop=True), deleted_count
+
+
+def sync_account_dataframe_to_google_sheet(
+    gc,
+    df_table: pd.DataFrame,
+    *,
+    spreadsheet_id: str = ACCOUNT_SPREADSHEET_ID,
+    target_worksheet: str | None = None,
+    role: str | None = "admin",
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    report_spreadsheet_id: str = REPORT_SPREADSHEET_ID,
+) -> dict:
+    """Admin-only sync of a validated Accounting DataFrame to the Accounting Google Sheet."""
+    from src.export_builder import assert_not_master_spreadsheet
+    from src.formalize_dashboard import assert_admin_role, replace_worksheet_snapshot
+    from src.sheets_client import call_with_429_retry
+
+    assert_admin_role(role, "sync Accounting employees to Google Sheet")
+
+    sid = str(spreadsheet_id or ACCOUNT_SPREADSHEET_ID or "").strip()
+    if not sid:
+        raise ValueError("Accounting Google Sheet ID must be configured before syncing.")
+    assert_not_master_spreadsheet(sid, master_spreadsheet_id=master_spreadsheet_id)
+    if report_spreadsheet_id and sid == str(report_spreadsheet_id).strip():
+        raise PermissionError(
+            "Refusing to overwrite REPORT_SPREADSHEET_ID during Accounting Google Sheet sync."
+        )
+
+    if df_table is None or df_table.empty:
+        raise ValueError("Accounting DataFrame is empty; refusing to overwrite Accounting Google Sheet.")
+
+    df_sync = df_table.copy().fillna("").astype(str)
+    code_col = find_code_column(df_sync.columns)
+    valid_ids: set[str] = set()
+    for raw_val in df_sync[code_col].tolist():
+        norm_id, err = validate_employee_id(raw_val)
+        if err is None and norm_id is not None:
+            valid_ids.add(norm_id)
+    if not valid_ids:
+        raise ValueError("Accounting DataFrame contains no valid employee rows with a 'Code' ID.")
+
+    sh = call_with_429_retry(
+        gc.open_by_key,
+        sid,
+        context=f"open Accounting spreadsheet {sid} for sync",
+    )
+    ws_title = str(target_worksheet or "").strip()
+    if not ws_title:
+        try:
+            existing_ws = call_with_429_retry(
+                sh.worksheets,
+                context=f"list worksheets in Accounting spreadsheet {sid}",
+            )
+            if existing_ws:
+                ws_title = str(existing_ws[0].title).strip()
+        except Exception:
+            ws_title = ""
+    if not ws_title:
+        ws_title = "Sheet1"
+
+    rep = replace_worksheet_snapshot(sh, ws_title, df_sync)
+    return {
+        "status": "synced",
+        "spreadsheet_id": sid,
+        "worksheet_name": ws_title,
+        "rows_written": int(rep.get("rows_written", len(df_sync))),
+        "valid_employee_count": len(valid_ids),
+        "columns": list(df_sync.columns),
+    }
+
+
+def sync_account_from_source_google_sheet(
+    gc,
+    source_spreadsheet_id_or_url: str,
+    *,
+    source_worksheet: str | None = None,
+    target_spreadsheet_id: str = ACCOUNT_SPREADSHEET_ID,
+    target_worksheet: str | None = None,
+    role: str | None = "admin",
+    master_spreadsheet_id: str = FINAL_MASTER_SPREADSHEET_ID,
+    report_spreadsheet_id: str = REPORT_SPREADSHEET_ID,
+) -> dict:
+    """Admin-only sync from another Google Sheet into the authoritative Accounting Google Sheet."""
+    from src.formalize_dashboard import assert_admin_role
+    from src.overview_collect_export import parse_spreadsheet_id
+
+    assert_admin_role(role, "sync Accounting employees from source Google Sheet")
+    source_sid = parse_spreadsheet_id(source_spreadsheet_id_or_url)
+    loaded = load_account_employees_from_sheet(
+        gc=gc,
+        spreadsheet_id=source_sid,
+        target_worksheet=source_worksheet or None,
+    )
+    sync_res = sync_account_dataframe_to_google_sheet(
+        gc=gc,
+        df_table=loaded["df_table"],
+        spreadsheet_id=target_spreadsheet_id,
+        target_worksheet=target_worksheet,
+        role=role,
+        master_spreadsheet_id=master_spreadsheet_id,
+        report_spreadsheet_id=report_spreadsheet_id,
+    )
+    sync_res["source_spreadsheet_id"] = source_sid
+    sync_res["source_worksheet"] = loaded["worksheet_name"]
+    sync_res["account_info"] = loaded
+    return sync_res

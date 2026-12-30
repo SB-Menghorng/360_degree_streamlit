@@ -31,6 +31,7 @@ from src.ui.components import (
     render_readonly_notice,
     render_section_header,
 )
+from src.ui.page_account import render_account_page
 from src.ui.page_home import render_home_page
 from src.ui.page_overview import render_overview_page
 from src.ui.theme import inject_global_styles, stage_status_icon
@@ -242,6 +243,8 @@ def _main() -> None:
             report_id=report_id,
             on_cache_clear=_clear_snapshot_caches,
         )
+    elif active_section == "Account Employees":
+        render_account_page(role=role)
     else:
         render_home_page(snapshot, role)
 

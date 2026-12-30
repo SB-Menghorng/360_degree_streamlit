@@ -1080,6 +1080,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                     [
                         "nav_btn_home",
                         "nav_btn_overview",
+                        "nav_btn_account_employees",
                     ],
                 )
 
@@ -1102,6 +1103,7 @@ class TestMonitoringDashboardApp(unittest.TestCase):
                     [
                         "nav_btn_home",
                         "nav_btn_overview",
+                        "nav_btn_account_employees",
                     ],
                 )
 

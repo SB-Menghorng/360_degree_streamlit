@@ -29,6 +29,12 @@ _ROADMAP_NODES: list[dict[str, str]] = [
         "title": "Overview",
         "subtitle": "Team Progress, Manual Cleanup & Collect/Export",
     },
+    {
+        "section": "Account Employees",
+        "step": "Stage 2",
+        "title": "Account Employees",
+        "subtitle": "Maintain Working/Resigned List (Sheet, Excel & CRUD)",
+    },
 ]
 
 
@@ -630,7 +636,7 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
 
     if not is_admin_role(role):
         st.info(
-            "Read-Only Mode (Viewer): You can inspect Home and Overview and workflow progress. "
+            "Read-Only Mode (Viewer): You can inspect Home, Overview, and Account Employees. "
             "Administrative actions require Admin sign-in."
         )
 
@@ -666,28 +672,30 @@ def render_home_page(snapshot: dict | None, role: str | None) -> None:
             st.rerun()
 
     st.markdown("### Workflow Workspace")
-    st.caption("Open Overview for live monitoring, manual cleanup, and final collection/export.")
+    st.caption("Open Overview for live monitoring & export, or Account Employees to maintain working staff.")
 
-    for node in _ROADMAP_NODES:
+    node_cols = st.columns(len(_ROADMAP_NODES))
+    for col, node in zip(node_cols, _ROADMAP_NODES):
         section_name = node["section"]
         stage_info = stages[section_name]
         is_current = section_name == current_stage
 
-        with st.container(border=True):
-            active_tag = " • **Active**" if is_current else ""
-            st.caption(f"{node['step']}{active_tag}")
-            st.markdown(f"**{node['title']}**")
-            st.markdown(format_status_badge(stage_info["status"]))
-            st.caption(f"{node['subtitle']} — {stage_info['detail']}")
-            btn_key = f"home_node_{section_name.lower().replace(' ', '_')}_btn"
-            if st.button(
-                f"Open {node['title']}",
-                key=btn_key,
-                type="primary",
-                width="stretch",
-            ):
-                navigate_to_section(section_name)
-                st.rerun()
+        with col:
+            with st.container(border=True):
+                active_tag = " • **Active**" if is_current else ""
+                st.caption(f"{node['step']}{active_tag}")
+                st.markdown(f"**{node['title']}**")
+                st.markdown(format_status_badge(stage_info["status"]))
+                st.caption(f"{node['subtitle']} — {stage_info['detail']}")
+                btn_key = f"home_node_{section_name.lower().replace(' ', '_')}_btn"
+                if st.button(
+                    f"Open {node['title']}",
+                    key=btn_key,
+                    type="primary" if section_name == "Overview" else "secondary",
+                    width="stretch",
+                ):
+                    navigate_to_section(section_name)
+                    st.rerun()
 
     _render_most_selected_peers_section(snapshot, summary)
 

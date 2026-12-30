@@ -1273,6 +1273,108 @@ def execute_cross_team_name_propagation(
     }
 
 
+def execute_register_unregistered_team(
+    role: str | None,
+    snapshot: dict,
+    team_name: str,
+    spreadsheet_id: str = "",
+    *,
+    evaluation_year: str | None = None,
+    evaluation_round: int | str | None = None,
+    verify_cycle: bool = True,
+    registry_path=None,
+    cycles_path=None,
+    gc=None,
+    client_fn: Callable[[], Any] | None = None,
+    rescan_fn: Callable[..., dict] | None = None,
+) -> dict:
+    """Admin-gated Quick Action to register a discovered team in team_spreadsheets.json & spreadsheet_cycles.json."""
+    import json
+    from pathlib import Path
+
+    from src.config import (
+        DEFAULT_EVALUATION_ROUND,
+        DEFAULT_EVALUATION_YEAR,
+        REGISTRY_JSON_FILE,
+        SPREADSHEET_CYCLES_FILE,
+        TEAM_SPREADSHEET_PREFIX,
+        now_phnom_penh,
+    )
+    from src.sheets_client import _assert_not_protected_system_spreadsheet
+
+    resolved_sid, client = _prepare_action(
+        role, snapshot, "Register Team Spreadsheet", team_name, spreadsheet_id, gc, client_fn=client_fn
+    )
+    _assert_not_protected_system_spreadsheet(resolved_sid)
+
+    clean_team = str(team_name or "").strip()
+    if not clean_team:
+        raise ValueError("team_name must be non-empty.")
+
+    eff_year = str(
+        evaluation_year
+        or (snapshot.get("summary") or {}).get("Evaluation Year")
+        or DEFAULT_EVALUATION_YEAR
+    ).strip()
+    eff_round_raw = (
+        evaluation_round
+        if evaluation_round is not None
+        else (snapshot.get("summary") or {}).get("Evaluation Round", DEFAULT_EVALUATION_ROUND)
+    )
+    eff_round = int(str(eff_round_raw).strip() or DEFAULT_EVALUATION_ROUND)
+    title = f"{TEAM_SPREADSHEET_PREFIX}{clean_team}"
+
+    reg_file = Path(registry_path) if registry_path is not None else REGISTRY_JSON_FILE
+    reg = load_spreadsheet_registry(reg_file)
+    reg[clean_team] = {
+        "spreadsheet_id": resolved_sid,
+        "spreadsheet_title": title,
+    }
+    save_spreadsheet_registry(reg, reg_file)
+
+    cycle_verified = False
+    if verify_cycle:
+        cyc_file = Path(cycles_path) if cycles_path is not None else SPREADSHEET_CYCLES_FILE
+        cycles: dict[str, Any] = {}
+        if cyc_file.exists():
+            with cyc_file.open("r", encoding="utf-8") as fh:
+                cycles = json.load(fh)
+        today_str = now_phnom_penh().strftime("%Y-%m-%d")
+        cycles[resolved_sid] = {
+            "team_name": clean_team,
+            "spreadsheet_title": title,
+            "evaluation_year": eff_year,
+            "evaluation_round": eff_round,
+            "contains_multiple_rounds": False,
+            "verified": True,
+            "notes": f"Registered & verified via Admin Quick Action on {today_str}",
+        }
+        with cyc_file.open("w", encoding="utf-8") as fh:
+            json.dump(cycles, fh, indent=4, ensure_ascii=False)
+        cycle_verified = True
+
+    reg_result = {
+        "team_name": clean_team,
+        "spreadsheet_id": resolved_sid,
+        "spreadsheet_title": title,
+        "registry_updated": True,
+        "cycle_verified": cycle_verified,
+        "evaluation_year": eff_year,
+        "evaluation_round": eff_round,
+    }
+    return _refresh_after_mutation(
+        snapshot=snapshot,
+        team_name=clean_team,
+        resolved_sid=resolved_sid,
+        client=client,
+        mutation_key="register",
+        mutation_result=reg_result,
+        success_status="registered",
+        failure_prefix="registered",
+        rescan_fn=rescan_fn,
+    )
+
+
 def _extract_expected_teams_from_snapshot(snapshot: dict | None) -> dict[str, str]:
     """Build {employee_id: team_name} from snapshot member_progress."""
     teams: dict[str, str] = {}

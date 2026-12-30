@@ -34,6 +34,7 @@ class TestEndToEndWorkflowUi(unittest.TestCase):
 
                 for btn_key, expected_section in [
                     ("nav_btn_overview", "Overview"),
+                    ("nav_btn_account_employees", "Account Employees"),
                     ("nav_btn_home", "Home"),
                 ]:
                     at.sidebar.button(key=btn_key).click().run()

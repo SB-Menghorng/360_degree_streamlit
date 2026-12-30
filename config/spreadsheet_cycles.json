@@ -592,5 +592,14 @@
         "contains_multiple_rounds": false,
         "verified": true,
         "notes": "Verified by user as 2026 Round 2 on 2026-12-07"
+    },
+    "1QClzKwukFMv_FWymS6FhXZF1Smh0fjBWUbK_Kz8Biy4": {
+        "team_name": "Laboratory",
+        "spreadsheet_title": "KFP_Team_Evaluations2_Laboratory",
+        "evaluation_year": "2026",
+        "evaluation_round": 2,
+        "contains_multiple_rounds": false,
+        "verified": true,
+        "notes": "Registered & verified as 2026 Round 2 on 2026-12-30"
     }
 }

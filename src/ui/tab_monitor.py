@@ -755,6 +755,32 @@ def execute_cross_team_name_propagation(
     )
 
 
+def execute_register_unregistered_team(
+    role,
+    snapshot,
+    team_name,
+    spreadsheet_id="",
+    *,
+    evaluation_year=None,
+    evaluation_round=None,
+    verify_cycle=True,
+    gc=None,
+) -> dict:
+    """Register a discovered team in team_spreadsheets.json & spreadsheet_cycles.json and re-scan."""
+    return _qa_svc.execute_register_unregistered_team(
+        role=role,
+        snapshot=snapshot,
+        team_name=team_name,
+        spreadsheet_id=spreadsheet_id,
+        evaluation_year=evaluation_year,
+        evaluation_round=evaluation_round,
+        verify_cycle=verify_cycle,
+        gc=gc,
+        client_fn=lambda: get_authenticated_gspread_client(),
+        rescan_fn=rescan_single_team_into_snapshot,
+    )
+
+
 def load_duplicate_evaluator_pair_preview(
     role,
     snapshot,
@@ -1519,6 +1545,20 @@ def _render_detail_panel_fragment(
                             role=role,
                             snapshot=snapshot,
                             dup_pair_issues=dup_pair_issues,
+                            selected_sid=selected_sid,
+                            cache_clear_cb=on_cache_clear or (lambda: None),
+                        )
+                    unreg_issues = filtered_issues[
+                        filtered_issues["Issue Type"]
+                        .astype(str)
+                        .str.strip()
+                        .isin({"UNREGISTERED_TEAM_SPREADSHEET", "UNVERIFIED_EVALUATION_ROUND"})
+                    ]
+                    if not unreg_issues.empty:
+                        _render_register_team_spreadsheet_panel(
+                            role=role,
+                            snapshot=snapshot,
+                            unreg_issues=unreg_issues,
                             selected_sid=selected_sid,
                             cache_clear_cb=on_cache_clear or (lambda: None),
                         )
@@ -5074,6 +5114,115 @@ def _render_name_issues_resolution_panel(
                         f"{blocked_note}, but snapshot refresh had errors: {ref_errs}"
                     )
                 st.rerun()
+
+
+def _render_register_team_spreadsheet_panel(
+    role: str,
+    snapshot: dict,
+    unreg_issues: pd.DataFrame,
+    selected_sid: str = "",
+    cache_clear_cb: Callable[[], None] = lambda: None,
+) -> None:
+    """Admin-only quick action to register an unregistered team spreadsheet & verify its cycle."""
+    teams = sorted({
+        str(t).strip()
+        for t in unreg_issues["Team"].tolist()
+        if str(t).strip()
+    })
+    if not teams:
+        return
+
+    with st.expander(
+        f"Quick Action: Register Team Spreadsheet & Verify Cycle ({len(teams)})",
+        expanded=(len(teams) == 1),
+    ):
+        fb_msg = st.session_state.pop("reg_team_feedback", None)
+        if fb_msg:
+            st.success(fb_msg)
+        warn_msg = st.session_state.pop("reg_team_warning", None)
+        if warn_msg:
+            st.warning(warn_msg)
+
+        st.caption(
+            "Adds the discovered team spreadsheet to `config/team_spreadsheets.json` and optionally "
+            "verifies its evaluation year/round in `config/spreadsheet_cycles.json`, then re-scans the team."
+        )
+        target_team = st.selectbox(
+            "Team to Register",
+            options=teams,
+            index=0,
+            key="reg_team_select",
+        )
+        team_issue_rows = unreg_issues[unreg_issues["Team"].astype(str).str.strip() == target_team]
+        detected_sid = str(selected_sid or "").strip()
+        if not detected_sid:
+            for r in team_issue_rows.to_dict("records"):
+                if str(r.get("Issue Type", "")).strip() == "UNREGISTERED_TEAM_SPREADSHEET":
+                    cand = str(r.get("Actual Value", "") or "").strip()
+                    if cand:
+                        detected_sid = cand
+                        break
+        if not detected_sid:
+            try:
+                detected_sid = _qa_svc.resolve_team_spreadsheet_id(snapshot, target_team)
+            except Exception:
+                detected_sid = ""
+
+        eval_year = str(
+            (snapshot.get("summary") or {}).get("Evaluation Year") or DEFAULT_EVALUATION_YEAR
+        ).strip()
+        eval_round = int(
+            str((snapshot.get("summary") or {}).get("Evaluation Round") or DEFAULT_EVALUATION_ROUND).strip()
+        )
+        st.caption(f"Spreadsheet ID: `{detected_sid or '(resolved from tracker)'}`")
+        verify_cycle = st.checkbox(
+            f"Also verify evaluation cycle (Year {eval_year} Round {eval_round}) in `spreadsheet_cycles.json`",
+            value=True,
+            key="reg_team_verify_cycle_chk",
+        )
+        confirm = st.checkbox(
+            f"Confirm registering `{target_team}` and re-scanning its snapshot",
+            value=False,
+            key="reg_team_confirm_chk",
+        )
+        if st.button(
+            "Register Team & Re-scan",
+            type="primary",
+            disabled=(not confirm),
+            key="reg_team_apply_btn",
+        ):
+            try:
+                with st.spinner(f"Registering '{target_team}' and re-scanning..."):
+                    outcome = execute_register_unregistered_team(
+                        role=role,
+                        snapshot=snapshot,
+                        team_name=target_team,
+                        spreadsheet_id=detected_sid,
+                        evaluation_year=eval_year,
+                        evaluation_round=eval_round,
+                        verify_cycle=bool(verify_cycle),
+                    )
+            except Exception as exc:
+                st.error(f"Registration failed ({type(exc).__name__}): {exc}")
+                return
+
+            if outcome["status"] == "registered":
+                st.session_state["reg_team_feedback"] = (
+                    f"Registered `{target_team}` (`{outcome['register']['spreadsheet_id']}`)"
+                    + (
+                        f" and verified {eval_year} R{eval_round}"
+                        if outcome["register"]["cycle_verified"]
+                        else ""
+                    )
+                    + "; team snapshot refreshed."
+                )
+                st.session_state["_select_latest_snapshot"] = True
+                cache_clear_cb()
+            else:
+                st.session_state["reg_team_warning"] = (
+                    f"Registered `{target_team}`, but re-scan failed: {outcome.get('refresh_error')}."
+                )
+            st.rerun()
 
 
 def _render_duplicate_evaluator_pair_resolution_panel(

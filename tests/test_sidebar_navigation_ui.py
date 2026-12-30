@@ -37,9 +37,9 @@ class TestSidebarNavigationAndHomeUi(unittest.TestCase):
                 self.assertEqual(at.exception, [])
                 self.assertEqual(at.session_state["nav_active_section"], "Home")
 
-                # Only 2 sidebar navigation buttons are visible to Viewer
+                # Only 3 sidebar navigation buttons are visible to Viewer
                 nav_keys = [b.key for b in at.sidebar.button if b.key and b.key.startswith("nav_btn_")]
-                self.assertEqual(nav_keys, ["nav_btn_home", "nav_btn_overview"])
+                self.assertEqual(nav_keys, ["nav_btn_home", "nav_btn_overview", "nav_btn_account_employees"])
 
                 # Clicking Home Overview card navigates directly to Overview
                 at.button(key="home_node_overview_btn").click().run()

@@ -65,10 +65,11 @@ def render_pipeline_stepper(
     stages: Mapping[str, Mapping[str, str]],
     active_section: str,
 ) -> None:
-    """Render a compact 2-section navigation bar across workflow sections."""
+    """Render a compact 3-section navigation bar across workflow sections."""
     ordered = [
         ("1", "Home"),
         ("2", "Overview"),
+        ("3", "Account Employees"),
     ]
     items_html: list[str] = []
     for num, sec in ordered:

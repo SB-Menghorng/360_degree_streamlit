@@ -158,6 +158,7 @@ NAV_SECTIONS: tuple[str, ...] = (
 SIDEBAR_NAV_SECTIONS: tuple[str, ...] = (
     "Home",
     "Overview",
+    "Account Employees",
 )
 
 STAGE_STATUS_PENDING = "Pending"
@@ -175,14 +176,14 @@ _SECTION_TO_DEFAULT_STEP: dict[str, int] = {
 def init_workflow_state() -> None:
     """Initialize navigation and audit metadata keys in Streamlit session state."""
     st.session_state.setdefault("nav_active_section", "Home")
-    if st.session_state.get("nav_active_section") not in NAV_SECTIONS:
+    if st.session_state.get("nav_active_section") not in (*NAV_SECTIONS, *SIDEBAR_NAV_SECTIONS):
         st.session_state["nav_active_section"] = "Home"
     st.session_state.setdefault("workflow_audit_meta", {})
 
 
 def navigate_to_section(section: str) -> None:
     """Switch the active sidebar section and align legacy wizard step if needed."""
-    if section not in NAV_SECTIONS:
+    if section not in NAV_SECTIONS and section not in SIDEBAR_NAV_SECTIONS:
         raise ValueError(f"Unknown navigation section: {section!r}")
     st.session_state["nav_active_section"] = section
     if section == "Collect Updates":
@@ -386,6 +387,18 @@ def compute_workflow_stage_statuses(
     else:
         home_status = STAGE_STATUS_PENDING
 
+    acc_page_data = s.get("account_page_data")
+    acc_working = s.get("tab2_accounting_working_ids")
+    if isinstance(acc_page_data, dict) and acc_page_data.get("working_ids"):
+        account_status = STAGE_STATUS_COMPLETED
+        account_detail = f"{len(acc_page_data['working_ids']):,} working employee(s) loaded."
+    elif acc_working:
+        account_status = STAGE_STATUS_COMPLETED
+        account_detail = f"{len(acc_working):,} working employee(s) loaded."
+    else:
+        account_status = STAGE_STATUS_PENDING
+        account_detail = "Maintain working employees in the Accounting Google Sheet."
+
     stages = {
         "Home": {
             "status": home_status,
@@ -394,6 +407,10 @@ def compute_workflow_stage_statuses(
         "Overview": {
             "status": overview_status,
             "detail": overview_detail,
+        },
+        "Account Employees": {
+            "status": account_status,
+            "detail": account_detail,
         },
         "Collect Updates": {
             "status": collect_status,
