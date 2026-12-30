@@ -15,6 +15,7 @@ from src.account_data import (
     load_account_employees_from_bytes,
     load_account_employees_from_sheet,
     map_and_merge_account_dataframe,
+    parse_pasted_employee_codes,
     read_raw_source_worksheet_values,
     sync_account_dataframe_to_google_sheet,
     sync_account_excel_to_google_sheet,
@@ -619,11 +620,42 @@ def render_account_page(
                         if str(v).strip()
                     }
                 )
-                codes_to_delete = st.multiselect(
-                    "Select Employee Code(s) to Remove (Resigned / Inactive)",
+                existing_by_upper = {c.upper(): c for c in existing_codes}
+
+                pasted_raw = str(
+                    st.text_area(
+                        "Paste Employee Codes to Remove (space, comma, tab, or newline separated)",
+                        placeholder="e.g., G4B-1932 G4B-1920 G4B-1829 G4B-1759...",
+                        height=90,
+                        key="account_delete_paste_text",
+                    )
+                    or ""
+                )
+                pasted_tokens = parse_pasted_employee_codes(pasted_raw)
+                pasted_matched = [existing_by_upper[t] for t in pasted_tokens if t in existing_by_upper]
+                pasted_missing = [t for t in pasted_tokens if t not in existing_by_upper]
+
+                if pasted_tokens:
+                    if pasted_matched:
+                        st.success(
+                            f"Matched **{len(pasted_matched)}** pasted ID(s) in Accounting Sheet: "
+                            f"`{', '.join(pasted_matched[:30])}`"
+                            + (f" (+{len(pasted_matched) - 30} more)" if len(pasted_matched) > 30 else "")
+                        )
+                    if pasted_missing:
+                        st.warning(
+                            f"**{len(pasted_missing)}** pasted ID(s) not found in Accounting Sheet: "
+                            f"`{', '.join(pasted_missing[:30])}`"
+                            + (f" (+{len(pasted_missing) - 30} more)" if len(pasted_missing) > 30 else "")
+                        )
+
+                selected_codes = st.multiselect(
+                    "Or Select Individual Employee Code(s) to Remove (Resigned / Inactive)",
                     options=existing_codes,
                     key="account_delete_codes",
                 )
+                codes_to_delete = list(dict.fromkeys([*pasted_matched, *selected_codes]))
+
                 confirm_delete = st.checkbox(
                     f"Confirm permanently removing {len(codes_to_delete)} employee(s) from Accounting Google Sheet `{acc_sid}`",
                     value=False,

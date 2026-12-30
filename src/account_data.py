@@ -815,6 +815,27 @@ def upsert_account_employee_row(
     return pd.concat([df, new_df], ignore_index=True), "created"
 
 
+def parse_pasted_employee_codes(raw_text: str) -> list[str]:
+    """Parse pasted employee codes (space, newline, tab, comma, or semicolon separated) into unique uppercase IDs."""
+    import re
+
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+    # Normalize accidental spaces around hyphens/underscores (e.g. "G4B- 1920" -> "G4B-1920")
+    normalized = re.sub(r"\s*-\s*", "-", text)
+    tokens = re.split(r"[\s,;]+", normalized)
+    seen: set[str] = set()
+    result: list[str] = []
+    for tok in tokens:
+        cleaned = tok.strip().upper()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(cleaned)
+    return result
+
+
 def delete_account_employee_rows(
     df_table: pd.DataFrame,
     employee_codes: list[str] | tuple[str, ...] | set[str],

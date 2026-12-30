@@ -19,6 +19,7 @@ from src.account_data import (
     detect_header_row_index,
     list_source_spreadsheet_worksheets,
     map_and_merge_account_dataframe,
+    parse_pasted_employee_codes,
     sync_account_dataframe_to_google_sheet,
     sync_account_from_source_google_sheet,
     upsert_account_employee_row,
@@ -94,6 +95,10 @@ class TestAccountEmployeesPage(unittest.TestCase):
         df_deleted, deleted_cnt = delete_account_employee_rows(df_updated, ["kfp1-002", "NONEXISTENT"])
         self.assertEqual(deleted_cnt, 1)
         self.assertEqual(df_deleted["Code"].tolist(), ["KFP1-001", "KFP1-003"])
+
+        # Paste parser handles spaces, stray hyphen spaces, commas, newlines, and duplicates
+        parsed = parse_pasted_employee_codes("G4B-1932 G4B- 1920, g4b-1932\nG4B-1829;\tG4B-1759")
+        self.assertEqual(parsed, ["G4B-1932", "G4B-1920", "G4B-1829", "G4B-1759"])
 
         # Diff summary
         diff = compute_account_diff_summary({"KFP1-001", "KFP1-002"}, {"KFP1-002", "KFP1-003"})
@@ -292,6 +297,12 @@ class TestAccountEmployeesPage(unittest.TestCase):
             self.assertEqual(at_a.exception, [])
             self.assertTrue(any(b.key == "account_delete_btn" for b in at_a.button))
             self.assertTrue(any(b.key == "account_preview_src_sheet_btn" for b in at_a.button))
+
+            # Pasting space-separated IDs matches existing KFP1-001 and warns on missing G4B-9999
+            at_a.text_area(key="account_delete_paste_text").set_value("kfp1-001  KFP1- 002 G4B-9999").run()
+            self.assertEqual(at_a.exception, [])
+            self.assertTrue(any("Matched **2** pasted ID(s)" in s.value for s in at_a.success))
+            self.assertTrue(any("G4B-9999" in w.value for w in at_a.warning))
 
 
 if __name__ == "__main__":
